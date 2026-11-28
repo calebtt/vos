@@ -411,5 +411,23 @@ public class UiAgentBridgeTest {
         assertFalse("row 2 reformatted phone must remain redacted", obsAfter.contains("555"));
         assertFalse("row 2 reformatted phone must remain redacted", obsAfter.contains("4567"));
         assertTrue(obsAfter.contains("[vault_filled]"));
+
+        // Form scrolls / IME resizes: both rows shift vertically to brand-new bounds;
+        // values must STILL stay redacted by hash match regardless of bounds!
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(13).captureEpoch(4).foregroundPackage("com.example.form").pageTitle("Profile")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 50, 900, 150))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("alice@example.com").build())
+                .addNode(UiNode.builder("e2", new UiRect(100, 180, 900, 280))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("(555) 123-4567").build())
+                .build();
+        String obsScrolled = bridge.observe("t1", scope);
+        assertFalse("scrolled row 1 email must remain redacted", obsScrolled.contains("alice@example.com"));
+        assertFalse("scrolled row 2 reformatted phone must remain redacted", obsScrolled.contains("555"));
+        assertFalse("scrolled row 2 reformatted phone must remain redacted", obsScrolled.contains("4567"));
+        assertTrue(obsScrolled.contains("[vault_filled]"));
     }
 }

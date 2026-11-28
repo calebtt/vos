@@ -341,6 +341,7 @@ public final class UiAgentBridge {
         try {
             String rawHash = textChars == null ? "" : sha256Hex(textChars, false);
             String alnumHash = textChars == null ? "" : sha256Hex(textChars, true);
+            String pkg = n.windowPkg == null ? "" : n.windowPkg;
             Iterator<FilledTarget> it = filledTargets.iterator();
             while (it.hasNext()) {
                 FilledTarget t = it.next();
@@ -358,6 +359,17 @@ public final class UiAgentBridge {
                     }
                     it.remove();
                     return false;
+                }
+            }
+            // Also redact any node in the same package whose text matches a recorded filled-value
+            // hash regardless of bounds — survives scrolling, IME resize, and layout shifts.
+            if (!text.isEmpty()) {
+                for (FilledTarget t : filledTargets) {
+                    if (t.windowPkg.equals(pkg)
+                            && (rawHash.equals(t.rawSha256)
+                            || (!t.alnumSha256.isEmpty() && alnumHash.equals(t.alnumSha256)))) {
+                        return true;
+                    }
                 }
             }
             return false;
