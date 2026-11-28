@@ -50,7 +50,11 @@ public class ModelPolicyTest {
     @Test
     public void anUnavailableBackendIsSkippedAndNothingLeftIsNull() throws Exception {
         assertNull(shipped().pick("chat_voice", null, false, x -> false));
-        assertNull(shipped().pick("ui_step", null, true, x -> true));
+        assertNull(shipped().pick("unmapped_future_class", null, true, x -> true));
+        assertEquals("xai:grok-4.20-0309-non-reasoning", shipped().pick("ui_step", null, false, x -> true).id);
+        assertEquals("debug:scripted_ui", shipped().pick("ui_step", "debug:scripted_ui", true, x -> true).id);
+        assertEquals("xai:grok-4.20-0309-non-reasoning",
+                shipped().pick("ui_step", "debug:scripted_ui", false, x -> true).id);
     }
 
     @Test

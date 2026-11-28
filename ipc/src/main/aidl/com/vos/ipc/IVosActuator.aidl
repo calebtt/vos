@@ -41,4 +41,19 @@ interface IVosActuator {
      * audited, so the session cannot post into the owner's thread on its own.
      */
     oneway void typedReply(String turnId, String text);
+
+    /**
+     * Captures a redacted screen observation for the open turn {@code turnId}: pruned semantic tree
+     * ({@code e1..eN}), window attribution, {@code screen_sig}, settle state, AppMemory hints, and
+     * the redacted OwnerVault directory (opaque {@code vault://} handles only, zero secrets).
+     */
+    String observeScreen(String turnId, String scopeJson);
+
+    /**
+     * Validates and executes one typed computer-use action (including blind {@code fill_vault}) for
+     * the open turn {@code turnId} under {@code UiSafetyGate}, {@code CoordTransform}, and
+     * {@code OwnerVault}. Returns JSON with {@code status} (VERIFIED, UNVERIFIED, VETOED,
+     * NEEDS_USER, or FAILED), oracle detail, and any typed Q23 veto.
+     */
+    String executeUiAction(String turnId, String actionJson, String scopeJson);
 }

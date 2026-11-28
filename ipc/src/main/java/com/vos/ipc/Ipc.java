@@ -9,9 +9,10 @@ public final class Ipc {
      * Bumped on any incompatible change to IVosActuator or IVosSession. 2: voice turns. 3: callTool.
      * 4: modelCallStarted/modelCallEnded (the generating indicator). 5: typed turns
      * (onTypedTurn, recentThread, typedReply). 6: onTurnClosed ends a typed turn (the owner's stop),
-     * and the session answers it with endTurn.
+     * and the session answers it with endTurn. 7: observeScreen and executeUiAction for the modern
+     * computer-use and zero-knowledge vault bridge.
      */
-    public static final int PROTOCOL_VERSION = 6;
+    public static final int PROTOCOL_VERSION = 7;
 
     /** Turn audio on both pipes: mono, signed 16-bit little-endian, at this rate (§3.2). */
     public static final int TURN_SAMPLE_RATE = 16000;
