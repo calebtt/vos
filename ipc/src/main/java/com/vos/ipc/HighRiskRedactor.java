@@ -28,14 +28,19 @@ public final class HighRiskRedactor {
     private static final int MAX_APP_LABEL = 32;
 
     /**
-     * Matches 4–8 digit OTP-like codes with optional single internal space/dash (e.g. "482-913",
-     * "482 913", "482913"), bounded against adjacent digits, dashes, dots, slashes, or currency
-     * symbols so 10-digit phone numbers ("555-123-4567"), ISO dates ("2026-11-28"), and prices
-     * ("$12.99") are not misclassified as OTP codes.
+     * Matches maximal digit-group runs separated by single spaces, dashes, dots, or slashes so we
+     * inspect the whole numeric token (e.g. rejecting 10-digit phone numbers like "555 123 4567" or
+     * "555-123-4567", ISO/slash dates, and currency amounts while keeping "G-482913", "482-913.",
+     * "482.913", and "482 913").
      */
-    private static final Pattern OTP_CODE_PATTERN =
-            Pattern.compile("(?<![\\d\\-/$€£])(?<!\\d\\.)(\\d(?:[ \\-\u2010-\u2015]?\\d){3,7})(?!\\d|[\\-/]\\d|\\.\\d)");
-    private static final Pattern ISO_DATE_PATTERN = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
+    private static final Pattern DIGIT_RUN_PATTERN =
+            Pattern.compile("\\d+(?:[ \\-.\u2010-\u2015/]\\d+)*");
+    private static final Pattern DATE_PATTERN =
+            Pattern.compile("\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}");
+    private static final Pattern AREA_CODE_PREFIX =
+            Pattern.compile(".*\\(\\d{3}\\)\\s*$");
+    private static final Pattern DECIMAL_PRICE =
+            Pattern.compile("\\d+\\.\\d{2}");
 
     /** One released string: its surface text and the app label it was released from (decision 32). */
     public record Released(String text, String sourceApp) {
@@ -99,6 +104,9 @@ public final class HighRiskRedactor {
     /**
      * Extracts 4–8 digit OTP-like candidate codes from untrusted text released from a high-risk
      * source app (comms, finance, authenticator) for decision 32 tainting & decision 46 redaction.
+     * Supports Google-style ({@code G-482913}), hyphen/space/dot-separated ({@code 482-913},
+     * {@code 482.913}, {@code 482 913}), and bare 4–8 digit codes while skipping phone numbers
+     * ({@code 555-123-4567}, {@code 555 123 4567}, {@code (555) 123-4567}), dates, and prices.
      */
     public static List<Released> extractOtpCodes(String text, String sourceApp) {
         if (text == null || text.isBlank()) {
@@ -106,10 +114,23 @@ public final class HighRiskRedactor {
         }
         Set<String> seenNorm = new LinkedHashSet<>();
         List<Released> out = new ArrayList<>();
-        Matcher m = OTP_CODE_PATTERN.matcher(text);
+        Matcher m = DIGIT_RUN_PATTERN.matcher(text);
         while (m.find()) {
-            String raw = m.group(1).trim();
-            if (ISO_DATE_PATTERN.matcher(raw).matches()) {
+            String raw = m.group();
+            int start = m.start();
+            if (start > 0) {
+                char prev = text.charAt(start - 1);
+                if (prev == '$' || prev == '€' || prev == '£') {
+                    continue;
+                }
+                if (AREA_CODE_PREFIX.matcher(text.substring(Math.max(0, start - 8), start)).matches()) {
+                    continue; // local part of "(555) 123-4567"
+                }
+            }
+            if (raw.indexOf('/') >= 0 || DATE_PATTERN.matcher(raw).matches()) {
+                continue;
+            }
+            if (DECIMAL_PRICE.matcher(raw).matches()) {
                 continue;
             }
             String norm = normalize(raw);

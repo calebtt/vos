@@ -182,6 +182,8 @@ public class UiTaskContextTest {
         releaseSummarizer.countDown();
         fitThread.join(5000);
         redactThread.join(5000);
+        assertFalse("fitThread must finish within join window", fitThread.isAlive());
+        assertFalse("redactThread must finish within join window", redactThread.isAlive());
         assertFalse("in-flight compaction summary must be redacted once redactHighRisk finishes",
                 raceCtx.renderConductorContext().contains("482-913"));
     }
