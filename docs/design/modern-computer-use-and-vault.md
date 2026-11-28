@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Date | 2026-11-28 |
-| Status | **Active foundation.** Core pure-JVM actuator modules (`com.vos.actuator.vault.*`, `com.vos.actuator.ui.*`) built and unit-tested; Android `HandsService` quiescence hook wired; Binder/session wiring and emulator integration follow next. |
+| Status | **Phase 1 & 2 implemented.** Core actuator modules (`com.vos.actuator.vault.*`, `com.vos.actuator.ui.*`), live `AndroidScreenPlatform` + `VaultActivity`, IPC Protocol v7 (`observeScreen`/`executeUiAction`), session `UiStepRunner`/`UiStepCodec`, and keyless API 36 emulator pre-checks (`eval/m3/ui-vault-smoke.sh`) are implemented and verified. Trusted-path confirmation UI, full `FLAG_SECURE` window-flag detection (Tier F `F5`), and §5.7 hardware owner presence follow in M2/M3. |
 | Relates to | `docs/TARGET-PLAN.md` (§3.5, §3.8–§3.13, §5.4–§5.8, decisions 22–39, 44, 46), `research/app-use-workflow-2026-10-18.md`, `research/agentic-nav-workflow-2026-10-17.md`, `docs/runbooks/emulator-first-testing.md` |
 
 ---
@@ -34,19 +34,19 @@ Owner turn (voice or typed) ──► Conductor (session) ──► Planner writ
 │    FastTools · VTB providers · Notification RemoteInput · MediaController · Autofill/CredMgr     │
 │                                      │ (only if no typed/duplex path applies)                    │
 │                                      ▼                                                           │
-│  Layer 1 — Event-Driven Observation (`ScreenSettler` + `ScreenSnapshot` + `TreePruner`)          │
+│  Layer 1 — Event-Driven Observation (`ScreenSettler` + `ScreenSnapshot.pruneForModel`)           │
 │    Accessibility quiescence (300 ms) · busy indicators (10 s notice / 30 s stop) ·               │
 │    moving-region tracking (>3 s video/map mask) · one-epoch tree + window attribution + insets   │
 │                                      │                                                           │
 │                                      ▼                                                           │
 │  Layer 2 — Zero-LLM Short-Circuits (`DoneOracle` + `AppMemory` Route Replay)                     │
 │    a) Evaluate `success_when` predicate BEFORE any model call → VERIFIED / SATISFIED             │
-│    b) Fuzzy `screen_sig` lookup (Jaccard ≥ 0.6) → replay actuator-authored/taught multi-locator  │
-│       route with zero LLM calls (invalidated on 2 mismatches or 1 oracle fail, never version)    │
+│    b) Fuzzy `ScreenSnapshot.Signature` lookup (Jaccard ≥ 0.6) → replay actuator-authored/taught  │
+│       multi-locator route with zero LLM calls (invalidated on 2 mismatches or 1 oracle fail)     │
 │                                      │ (on miss)                                                 │
 │                                      ▼                                                           │
-│  Layer 3 — Hybrid Grounding (`TreePruner` + `CoordTransform` vos.img_xform/0)                    │
-│    • Compact semantic tree (≤80 pruned nodes, e1..eN, role/state/window_pkg, secure=[secure])    │
+│  Layer 3 — Hybrid Grounding (`ScreenSnapshot.PrunedObservation` + `CoordTransform` vos.img_xform)│
+│    • Compact semantic tree (≤80 pruned nodes, e1..eN, role/state/window_pkg, secret=[secure])    │
 │    • Compressed screenshot crops (JPEG q80 / WebP q75, 1000 px long edge, ≤60 KB typ / 150 KB    │
 │      cap) ONLY for TREE_PARTIAL / TREE_BLIND, escalation, or ui_verify — masked pre-scale        │
 │    • Bidirectional CoordTransform (display↔image↔natural, rot 0/90/180/270, norm1000/image_px,   │
@@ -58,8 +58,8 @@ Owner turn (voice or typed) ──► Conductor (session) ──► Planner writ
 │    • Element-id first: tap, long_press, type, set_toggle, tap_seq, act_seq (≤5),                 │
 │      scroll(toward=end|start|next|prev, RTL-aware + displacement-sign verified), pan, zoom       │
 │    • Blind credential/profile injection: `fill_vault(element_id, ref, field)`                    │
-│    • Safety veto (Q23 closed set): Paused · TaskScope + window-owner · blocked areas ·           │
-│      CommitDetector (lexicon + finance/comms) · exact-copy taint · Vault package/field binding   │
+│    • Safety veto (Q23 closed set): Paused · pinned TaskScope + window-owner · blocked areas ·    │
+│      `UiSafetyGate` commit detection · exact-copy taint · Vault package/domain/field binding     │
 │    • StuckDetector (3× repeat / 3× unchanged / ≥3 in 8 oscillation) → Conductor escalation (≤2)  │
 │                                      │                                                           │
 │                                      ▼                                                           │
@@ -116,15 +116,18 @@ A modern phone agent must handle logins, addresses, and 2FA without ever becomin
      - A prompt-injected webpage or rogue app can never trick VOS into filling `vault://login/bank` into `com.evil.phish` or a chat app.
      - Browser domain matching is strict exact-host or explicit subdomain suffix after scheme/host parsing (never substring matching, so `evil-bank.com` or `bank.com.evil.org` is rejected).
    - **Field-type binding (anti-exfil):**
-     - Any field marked `secret` (`password`, `pin`, `cvv`, `card_number`, `ssn`, `totp`, `recovery_code`) may **only** be injected into a target `UiNode` where `editable == true` AND (`password == true` OR the field carries an explicit secret autofill hint).
-     - Attempting to inject a password into a search bar, URL bar, public comment box, or chat message composer is vetoed as `blocked_area` and audited.
+     - Any field marked `secret` (`password`, `pin`, `cvv`, `card_number`, `ssn`, `recovery_code`) may **only** be injected into a target `UiNode` where `editable == true` AND (`password == true` OR `secretAutofillHint == true`).
+     - Live `totp` codes may **only** be injected into an editable `UiNode` where `password == true`, `secretAutofillHint == true`, or `otpHint == true` (OTP/2FA hint or short numeric input) — never into an ordinary chat composer or search bar.
+     - After any vault fill (including `PII` and `LOW_PROFILE`), `UiAgentBridge` records the target node slot + SHA-256 hash of the filled value (never plaintext) and redacts that node as `[vault_filled]` on subsequent `observeScreen` calls until the field's text changes, so filled values never echo back to the session/cloud.
+     - Note on `FLAG_SECURE`: stock Android `AccessibilityWindowInfo` does not expose `WindowManager.LayoutParams.FLAG_SECURE` to non-privileged apps. Currently `UiNode.safeLabel()` redacts `password`, `secretAutofillHint`, `otpHint`, and blocked/finance-flagged windows, while `UiAgentBridge.observe()` suppresses `BLOCKED_PACKAGES` surfaces entirely; true `FLAG_SECURE` window-flag detection lands with Tier F patch `F5`.
+     - Note on browser domain extraction: `AndroidScreenPlatform` extracts `activeDomain` strictly from known browser-owned URL-bar view IDs (`url_bar`, `mozac_browser_toolbar_url_view`, `location_bar_edit_text`) normalized through `VaultEntry.normalizeDomain()`, failing closed to `null` otherwise.
 4. **Tiered confirmation policy:**
    - `LOW_PROFILE` (e.g., first name, city, loyalty number): allowed in `owner_turn` with scope match.
    - `PII` (street address, phone, email, DOB): requires presence + trusted announcement (`ANNOUNCE` / text card).
    - `LOGIN_SECRET` (passwords, TOTP): requires presence + package/domain binding + trusted announcement (or owner biometric confirmation when `require_biometric` is set on the entry).
    - `FINANCIAL_SECRET` (payment cards, bank routing, SSN): requires presence + catastrophic "yes" (§5.5 step 6 / 6b) or device biometric unlock (`BiometricPrompt`) every time.
 5. **Direct injection without clipboard leakage:**
-   - Actuator injects directly via `AccessibilityNodeInfo.ACTION_SET_TEXT` (or `AutofillService` `FillResponse` when running as the system autofill provider), zeroes the plaintext `char[]`/`byte[]` buffer immediately, and returns `{status: "VERIFIED", detail: "filled vault://login/spotify#password [redacted]"}` to the session.
+   - Actuator injects directly via `AccessibilityNodeInfo.ACTION_SET_TEXT` (or `AutofillService` `FillResponse` when running as the system autofill provider), zeroes the plaintext `char[]`/`byte[]` buffer immediately, and returns `{status: "UNVERIFIED", detail: "filled vault://login/spotify#password [redacted]"}` to the session (or `VERIFIED` only when a post-action oracle confirms the task outcome).
    - Clipboard is **never** used (prevents background clipboard snooping and keyboard history leaks).
    - Secrets are **never** written to `AuditChain`, `TaskRecords`, `AppMemory`, `Conversation`, or logcat.
 
@@ -145,18 +148,18 @@ VOS should work *with* modern Android credential infrastructure, not fight it:
 Everything that does not need physical hardware is built as pure-JVM, deterministic, fail-closed Java in `actuator`:
 - `com.vos.actuator.vault`: `VaultEntry`, `VaultSealer`, `AesGcmVaultSealer`, `OwnerVault`, `Totp` + full unit tests (`OwnerVaultTest`, `TotpTest`).
 - `com.vos.actuator.ui`:
-  - `UiNode`, `ScreenSnapshot`, `TreePruner`, `ScreenSignature` (fuzzy Jaccard matching + secure redaction)
+  - `UiNode`, `ScreenSnapshot` (including `ScreenSnapshot.PrunedObservation` / `pruneForModel` and fuzzy Jaccard `ScreenSnapshot.Signature` + secret redaction)
   - `CoordTransform` (`vos.img_xform/0` + all 34 M3-COORD-01 test cases + 1,000-point property test)
   - `ScreenSettler` (300 ms quiescence, busy indicators, always-moving region tracking)
   - `DoneOracle` (`success_when` predicate DSL evaluated before LLM calls)
-  - `TaskScope`, `CommitDetector`, `UiSafetyGate` (window-owner, blocked areas, commit lexicon, exact-copy taint, vault gate)
+  - `TaskScope`, `UiSafetyGate` (window-owner, blocked areas, commit-button lexicon, exact-copy taint, vault gate)
   - `StuckDetector` (repeat / unchanged / oscillation signals)
   - `AppMemory` (cards, screen notes, transitions, scored tips, tree trust, actuator-authored/taught parameterized routes)
-  - `UiAction`, `UiLoopController` (full modern step loop: settle → capture → done check → route replay → observe → step/escalate → transform → safety gate → execute/blind-vault-fill → verify → stuck/write-back)
-- `HandsService`: live accessibility event hook into `ScreenSettler` + interactive window retrieval in `hands_service.xml`.
+  - `UiAction`, `UiActionCodec`, `UiAgentBridge`, `UiLoopController` (serialized capture→gate→act, stale-observation checks, per-turn pinned `TaskScope`, vault-fill echo redaction, oracle-over-confession status codes)
+- `HandsService`, `AndroidScreenPlatform`, `VaultActivity` (`FLAG_SECURE`, non-exported), IPC Protocol v7 (`IVosActuator.observeScreen` / `executeUiAction`), session `UiStepCodec` & `UiStepRunner`, and `eval/m3/ui-vault-smoke.sh`.
 - `docs/TESTS.md`: canonical test registry with `device:` / `sound:` / `vendor:` / `replayable:` tags.
 
-### Phase 2 — Android Accessibility Bridge & Emulator-First Verification (Next; zero Phone B needed)
+### Phase 2 — Screenshots, Trusted-Path UI & Expanded Emulator Suite (Next; zero Phone B needed)
 Wire `com.vos.actuator.ui` and `OwnerVault` to live Android APIs and verify on `vos_emu_lane_api36`:
 1. **`AndroidScreenPlatform`**: translates live `AccessibilityService.getWindows()` + `AccessibilityNodeInfo` + `WindowManager.getCurrentWindowMetrics()` into `ScreenSnapshot`, captures screenshots via `AccessibilityService.takeScreenshot()` (with pre-scale solid-fill masking of IME, status/nav insets, other packages' windows, and `FLAG_SECURE` wireframe fallback), executes `dispatchGesture` / `ACTION_SET_TEXT` / `performGlobalAction`.
 2. **`ActuatorKeystoreKeys`**: StrongBox-backed Android Keystore `SecretKey` wrapping `AesGcmVaultSealer` (same proven pattern as `session`'s `KeystoreKeys`, in actuator CE storage).

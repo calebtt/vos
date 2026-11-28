@@ -55,6 +55,14 @@ public final class UiLoopController {
 
         boolean setText(String elementId, char[] text);
 
+        /**
+         * Epoch-verified variant: implementations with live Android node caches override this to
+         * verify the checked {@link ScreenSnapshot#captureEpoch} and node identity before writing.
+         */
+        default boolean setText(ScreenSnapshot snap, UiNode node, char[] text) {
+            return setText(node.id, text);
+        }
+
         boolean scrollVector(int startX, int startY, int endX, int endY);
 
         boolean globalBack();
@@ -331,7 +339,7 @@ public final class UiLoopController {
                 }
                 char[] chars = action.text == null ? new char[0] : action.text.toCharArray();
                 try {
-                    boolean ok = platform.setText(n.id, chars);
+                    boolean ok = platform.setText(snap, n, chars);
                     workLog.add("Typed into \"" + n.safeLabel() + "\"");
                     yield new ExecOutcome(ok, ok ? "typed" : "setText failed", null);
                 } finally {
@@ -399,7 +407,7 @@ public final class UiLoopController {
         OwnerVault.FillRequest req = new OwnerVault.FillRequest(
                 action.vaultRef, action.vaultField, origin, ownerPresent, pausedMode,
                 scope == null ? Set.of() : scope.apps, pkg, snap.activeDomain,
-                n.editable, n.password, n.secretAutofillHint);
+                n.editable, n.password, n.secretAutofillHint, n.otpHint);
         try (OwnerVault.FillResolution res = vault.resolveForFill(req)) {
             if (!res.allowed) {
                 return new ExecOutcome(false, res.detail,
@@ -413,7 +421,7 @@ public final class UiLoopController {
             }
             char[] secretChars = res.valueChars();
             try {
-                boolean ok = platform.setText(n.id, secretChars);
+                boolean ok = platform.setText(snap, n, secretChars);
                 workLog.add("Vault filled " + action.vaultRef + "#" + action.vaultField + " [redacted]");
                 return new ExecOutcome(ok, ok ? "vault filled [redacted]" : "vault setText failed", null);
             } finally {

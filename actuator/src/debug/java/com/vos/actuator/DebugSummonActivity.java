@@ -206,11 +206,12 @@ public final class DebugSummonActivity extends Activity {
         String pkg = in.getStringExtra("pkg");
         String domain = in.getStringExtra("domain");
         boolean isPassword = in.getBooleanExtra("password", true);
+        boolean isOtp = in.getBooleanExtra("otp", false);
         OwnerVault.FillRequest req = new OwnerVault.FillRequest(
                 ref, field, "owner_turn:debug-ui", true,
                 "paused".equals(app.ownerSettings().get("agent_mode")),
                 pkg == null ? Set.of() : Set.of(pkg),
-                pkg, domain, true, isPassword, isPassword);
+                pkg, domain, true, isPassword, isPassword, isOtp);
         try (OwnerVault.FillResolution res = app.ownerVault().resolveForFill(req)) {
             char[] val = res.valueChars();
             int len = val == null ? 0 : val.length;

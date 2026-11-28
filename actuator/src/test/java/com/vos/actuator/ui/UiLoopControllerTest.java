@@ -80,7 +80,7 @@ public class UiLoopControllerTest {
                                 .windowPkg("com.spotify.music").role("edit").editable(true).password(true)
                                 .text(passField[0]).contentDesc("Password").build())
                         .addNode(UiNode.builder("t", new UiRect(50, 540, 1030, 640))
-                                .windowPkg("com.spotify.music").role("edit").editable(true)
+                                .windowPkg("com.spotify.music").role("edit").editable(true).otpHint(true)
                                 .text(totpField[0]).contentDesc("2FA code").build())
                         .addNode(UiNode.builder("go", new UiRect(50, 660, 1030, 760))
                                 .windowPkg("com.spotify.music").role("button").clickable(true)

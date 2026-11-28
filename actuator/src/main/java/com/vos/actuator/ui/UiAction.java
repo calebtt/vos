@@ -52,6 +52,10 @@ public final class UiAction {
     public final String vaultRef; // FILL_VAULT
     public final String vaultField; // FILL_VAULT
     public final boolean confirmedByTrustedPath;
+    /** Optional freshness guard: observation tree_gen the model acted on. */
+    public final Long expectedTreeGen;
+    /** Optional freshness guard: observation screen_sig the model acted on. */
+    public final String expectedScreenSig;
 
     private UiAction(Builder b) {
         this.kind = b.kind;
@@ -68,6 +72,14 @@ public final class UiAction {
         this.vaultRef = b.vaultRef;
         this.vaultField = b.vaultField;
         this.confirmedByTrustedPath = b.confirmedByTrustedPath;
+        this.expectedTreeGen = b.expectedTreeGen;
+        this.expectedScreenSig = b.expectedScreenSig;
+    }
+
+    /** True if this action references an element id from a prior observation. */
+    public boolean referencesElementId() {
+        return elementId != null || !elementIds.isEmpty()
+                || batch.stream().anyMatch(UiAction::referencesElementId);
     }
 
     public boolean changesState() {
@@ -159,6 +171,8 @@ public final class UiAction {
         private String vaultRef;
         private String vaultField;
         private boolean confirmedByTrustedPath;
+        private Long expectedTreeGen;
+        private String expectedScreenSig;
 
         public Builder(Kind kind) {
             this.kind = kind;
@@ -177,6 +191,8 @@ public final class UiAction {
         public Builder vaultRef(String v) { this.vaultRef = v; return this; }
         public Builder vaultField(String v) { this.vaultField = v; return this; }
         public Builder confirmedByTrustedPath(boolean v) { this.confirmedByTrustedPath = v; return this; }
+        public Builder expectedTreeGen(Long v) { this.expectedTreeGen = v; return this; }
+        public Builder expectedScreenSig(String v) { this.expectedScreenSig = v; return this; }
 
         public UiAction build() {
             return new UiAction(this);

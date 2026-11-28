@@ -8,8 +8,10 @@ import android.graphics.Insets;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.Surface;
@@ -22,11 +24,15 @@ import com.vos.actuator.ui.ScreenSnapshot;
 import com.vos.actuator.ui.UiLoopController;
 import com.vos.actuator.ui.UiNode;
 import com.vos.actuator.ui.UiRect;
+import com.vos.actuator.ui.UiSafetyGate;
 import com.vos.actuator.vault.OwnerVault;
+import com.vos.actuator.vault.VaultEntry;
+import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,19 +42,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link com.vos.actuator.ui.UiAgentBridge} and {@link UiLoopController}.
  *
  * <p>Captures multi-window accessibility trees with per-window package ownership (decision 32),
- * display metrics/insets/rotation, and {@code FLAG_SECURE} markers. Executes direct
- * {@code ACTION_SET_TEXT} (never clipboard) and {@code dispatchGesture} taps/swipes.
+ * display metrics/insets/rotation, monotonic {@code captureEpoch} binding for safe {@code setText},
+ * and browser URL-bar host extraction for strict domain matching. Note: stock Android's
+ * {@link AccessibilityWindowInfo} does not expose {@code FLAG_SECURE}; blocked/sensitive packages
+ * are marked secure at the window level here, and full {@code FLAG_SECURE} detection lands with
+ * Tier F patch {@code F5}.
  */
 final class AndroidScreenPlatform implements UiLoopController.Platform {
     private static final int MAX_NODES_WALKED = 400;
     private static final long GESTURE_TIMEOUT_MS = 1500L;
 
+    /** Known browser URL-bar resource ID suffixes (owned by the browser package, never web content). */
+    private static final Set<String> BROWSER_URL_BAR_IDS = Set.of(
+            "url_bar",
+            "mozac_browser_toolbar_url_view",
+            "location_bar_edit_text");
+
     private final Context appContext;
+    private final Set<String> securePackages;
     private final Map<String, AccessibilityNodeInfo> liveNodes = new HashMap<>();
     private final AtomicBoolean tookOver = new AtomicBoolean(false);
+    private long liveEpoch = 0;
 
     AndroidScreenPlatform(Context appContext) {
+        this(appContext, Set.of());
+    }
+
+    AndroidScreenPlatform(Context appContext, Set<String> extraSecurePackages) {
         this.appContext = appContext.getApplicationContext();
+        this.securePackages = extraSecurePackages == null ? Set.of() : Set.copyOf(extraSecurePackages);
     }
 
     @Override
@@ -58,6 +80,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
             return null;
         }
         clearLiveNodes();
+        long epoch = ++liveEpoch;
         ActuatorApp app = (ActuatorApp) appContext;
         long now = SystemClock.uptimeMillis();
 
@@ -81,6 +104,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
 
         ScreenSnapshot.Builder sb = ScreenSnapshot.builder()
                 .treeGen(app.screenSettler().treeGeneration())
+                .captureEpoch(epoch)
                 .capturedUptimeMs(now)
                 .naturalSize(natW, natH)
                 .rotation(rotation)
@@ -95,6 +119,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
 
         String activePkg = "";
         String pageTitle = "";
+        String[] activeDomain = {null};
         List<AccessibilityWindowInfo> windows = hands.getWindows();
         int[] counter = {0};
 
@@ -110,6 +135,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                     sb.addMask(new ScreenSnapshot.MaskRect(new UiRect(wr.left, wr.top, wr.right, wr.bottom), "ime"));
                     continue; // IME window nodes are never exposed
                 }
+                boolean secureWin = isSecurePackage(pkg);
                 if (w.isActive() && !pkg.isEmpty()
                         && (activePkg.isEmpty() || w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION)) {
                     activePkg = pkg;
@@ -119,24 +145,33 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                 }
                 sb.addWindow(new ScreenSnapshot.WindowInfo(
                         w.getId(), pkg.isEmpty() ? null : pkg, wType,
-                        new UiRect(wr.left, wr.top, wr.right, wr.bottom), false, w.getLayer()));
+                        new UiRect(wr.left, wr.top, wr.right, wr.bottom), secureWin, w.getLayer()));
                 if (root != null) {
-                    walkNode(root, null, w.getId(), pkg, false, sb, counter);
+                    walkNode(root, null, w.getId(), pkg, secureWin, w.isActive(), activeDomain, sb, counter);
                 }
             }
         } else {
             AccessibilityNodeInfo root = hands.getRootInActiveWindow();
             if (root != null) {
                 activePkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
-                walkNode(root, null, 0, activePkg, false, sb, counter);
+                boolean secureWin = isSecurePackage(activePkg);
+                walkNode(root, null, 0, activePkg, secureWin, true, activeDomain, sb, counter);
             }
         }
         sb.foregroundPackage(activePkg).pageTitle(pageTitle);
+        if (UiSafetyGate.BROWSER_PACKAGES.contains(activePkg) && activeDomain[0] != null) {
+            sb.activeDomain(activeDomain[0]);
+        }
         return sb.build();
     }
 
+    private boolean isSecurePackage(String pkg) {
+        return UiSafetyGate.BLOCKED_PACKAGES.contains(pkg) || securePackages.contains(pkg);
+    }
+
     private void walkNode(AccessibilityNodeInfo node, String parentId, int windowId, String windowPkg,
-            boolean secureWin, ScreenSnapshot.Builder sb, int[] counter) {
+            boolean secureWin, boolean activeWin, String[] activeDomain,
+            ScreenSnapshot.Builder sb, int[] counter) {
         if (node == null || counter[0] >= MAX_NODES_WALKED) {
             return;
         }
@@ -148,14 +183,21 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         if (cls.endsWith("ProgressBar") && node.isVisibleToUser()) {
             sb.busyIndicatorVisible(true);
         }
+        String resId = node.getViewIdResourceName();
+        String nodeText = node.getText() == null ? "" : node.getText().toString();
+        if (activeWin && activeDomain[0] == null && UiSafetyGate.BROWSER_PACKAGES.contains(windowPkg)
+                && isBrowserUrlBar(windowPkg, resId) && !nodeText.isBlank()) {
+            activeDomain[0] = extractHostFromUrlBar(nodeText);
+        }
         boolean isSecretHint = hasSecretHint(node);
+        boolean isOtpHint = hasOtpHint(node);
         UiNode uiNode = UiNode.builder(id, new UiRect(r.left, r.top, r.right, r.bottom))
                 .parentId(parentId)
                 .windowId(windowId)
                 .windowPkg(windowPkg)
                 .role(role)
-                .resourceId(node.getViewIdResourceName())
-                .text(node.getText() == null ? "" : node.getText().toString())
+                .resourceId(resId)
+                .text(nodeText)
                 .contentDesc(node.getContentDescription() == null ? "" : node.getContentDescription().toString())
                 .clickable(node.isClickable())
                 .longClickable(node.isLongClickable())
@@ -168,12 +210,13 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                 .password(node.isPassword())
                 .secureWindow(secureWin)
                 .secretAutofillHint(isSecretHint)
+                .otpHint(isOtpHint)
                 .build();
         sb.addNode(uiNode);
         liveNodes.put(id, node);
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount && counter[0] < MAX_NODES_WALKED; i++) {
-            walkNode(node.getChild(i), id, windowId, windowPkg, secureWin, sb, counter);
+            walkNode(node.getChild(i), id, windowId, windowPkg, secureWin, activeWin, activeDomain, sb, counter);
         }
     }
 
@@ -202,6 +245,32 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         if (node == null) {
             return false;
         }
+        return performSetText(node, text);
+    }
+
+    /**
+     * Epoch- and identity-verified {@code ACTION_SET_TEXT}: refuses to write if {@code liveNodes}
+     * was replaced since {@code snap} was captured or if the live node's package, editability, or
+     * password bit no longer matches the gate-checked {@link UiNode}.
+     */
+    @Override
+    public synchronized boolean setText(ScreenSnapshot snap, UiNode checkedNode, char[] text) {
+        if (snap == null || checkedNode == null || snap.captureEpoch != liveEpoch) {
+            return false;
+        }
+        AccessibilityNodeInfo node = liveNodes.get(checkedNode.id);
+        if (node == null || !node.isEditable() || node.isPassword() != checkedNode.password) {
+            return false;
+        }
+        String livePkg = node.getPackageName() == null ? "" : node.getPackageName().toString();
+        String wantPkg = checkedNode.windowPkg == null ? "" : checkedNode.windowPkg;
+        if (!wantPkg.isEmpty() && !wantPkg.equals(livePkg)) {
+            return false;
+        }
+        return performSetText(node, text);
+    }
+
+    private static boolean performSetText(AccessibilityNodeInfo node, char[] text) {
         Bundle args = new Bundle();
         args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                 java.nio.CharBuffer.wrap(text));
@@ -252,9 +321,50 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
 
     @Override
     public boolean confirmVaultFill(OwnerVault.Confirmation level, String announcementSummary) {
-        // Trusted-path voice/biometric confirmation UI lands in M2-TP/M2-CHAT-02;
-        // fail safe (false) in release builds until wired, so sensitive vault fills never bypass confirmation.
-        return BuildConfig.DEBUG && level == OwnerVault.Confirmation.TRUSTED_ANNOUNCE;
+        // Trusted-path voice/biometric confirmation UI lands in M2-TP/M2-CHAT-02.
+        // Fail closed (false) on all release builds AND on physical devices running debug builds;
+        // allow TRUSTED_ANNOUNCE only on headless emulator pre-check builds.
+        return BuildConfig.DEBUG && isEmulator() && level == OwnerVault.Confirmation.TRUSTED_ANNOUNCE;
+    }
+
+    private static boolean isEmulator() {
+        String fp = Build.FINGERPRINT == null ? "" : Build.FINGERPRINT.toLowerCase(Locale.ROOT);
+        String hw = Build.HARDWARE == null ? "" : Build.HARDWARE.toLowerCase(Locale.ROOT);
+        return fp.contains("generic") || fp.contains("emulator")
+                || hw.contains("ranchu") || hw.contains("goldfish");
+    }
+
+    /** Strictly parses a bare host from a browser URL bar string; returns null on any ambiguity. */
+    static String extractHostFromUrlBar(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty() || s.contains(" ") || s.contains("@")) {
+            return null;
+        }
+        String candidate = s.contains("://") ? s : ("https://" + s);
+        try {
+            URI uri = URI.create(candidate);
+            String scheme = uri.getScheme();
+            if (scheme == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))) {
+                return null;
+            }
+            if (uri.getUserInfo() != null) {
+                return null;
+            }
+            return VaultEntry.normalizeDomain(uri.getHost());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static boolean isBrowserUrlBar(String browserPkg, String resourceId) {
+        if (resourceId == null || !resourceId.startsWith(browserPkg + ":id/")) {
+            return false;
+        }
+        String suffix = resourceId.substring((browserPkg + ":id/").length());
+        return BROWSER_URL_BAR_IDS.contains(suffix);
     }
 
     private static boolean dispatchSync(HandsService hands, GestureDescription gd) {
@@ -332,5 +442,22 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
             }
         }
         return false;
+    }
+
+    private static boolean hasOtpHint(AccessibilityNodeInfo n) {
+        if (!n.isEditable()) {
+            return false;
+        }
+        int inputClass = n.getInputType() & InputType.TYPE_MASK_CLASS;
+        int maxLen = n.getMaxTextLength();
+        if (inputClass == InputType.TYPE_CLASS_NUMBER && maxLen >= 4 && maxLen <= 8) {
+            return true;
+        }
+        String combined = ((n.getHintText() == null ? "" : n.getHintText().toString()) + " "
+                + (n.getContentDescription() == null ? "" : n.getContentDescription().toString()) + " "
+                + (n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName())).toLowerCase(Locale.ROOT);
+        return combined.contains("otp") || combined.contains("one-time") || combined.contains("onetime")
+                || combined.contains("2fa") || combined.contains("verification code")
+                || combined.contains("auth code") || combined.contains("totp");
     }
 }

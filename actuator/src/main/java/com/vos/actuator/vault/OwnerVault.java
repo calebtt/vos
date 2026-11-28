@@ -60,11 +60,20 @@ public final class OwnerVault {
         public final boolean targetEditable;
         public final boolean targetPasswordField;
         public final boolean targetSecretHint;
+        public final boolean targetOtpField;
 
         public FillRequest(String ref, String fieldName, String origin, boolean ownerPresent,
                 boolean pausedMode, Set<String> scopePackages, String targetPackage,
                 String targetDomain, boolean targetEditable, boolean targetPasswordField,
                 boolean targetSecretHint) {
+            this(ref, fieldName, origin, ownerPresent, pausedMode, scopePackages, targetPackage,
+                    targetDomain, targetEditable, targetPasswordField, targetSecretHint, false);
+        }
+
+        public FillRequest(String ref, String fieldName, String origin, boolean ownerPresent,
+                boolean pausedMode, Set<String> scopePackages, String targetPackage,
+                String targetDomain, boolean targetEditable, boolean targetPasswordField,
+                boolean targetSecretHint, boolean targetOtpField) {
             this.ref = ref;
             this.fieldName = fieldName;
             this.origin = origin;
@@ -76,6 +85,7 @@ public final class OwnerVault {
             this.targetEditable = targetEditable;
             this.targetPasswordField = targetPasswordField;
             this.targetSecretHint = targetSecretHint;
+            this.targetOtpField = targetOtpField;
         }
     }
 
@@ -279,7 +289,13 @@ public final class OwnerVault {
         boolean isSecretField = wantsTotp || field.secret
                 || entry.sensitivity == VaultEntry.Sensitivity.FINANCIAL_SECRET;
 
-        // Anti-exfil field-type check: secret fields only inject into password or secret-hinted fields.
+        // Anti-exfil field-type check: secret fields only inject into password/secret-hinted fields,
+        // and TOTP codes only inject into password, secret-hinted, or OTP-hinted input fields
+        // (never into an ordinary chat composer or search box).
+        if (wantsTotp && !(req.targetPasswordField || req.targetSecretHint || req.targetOtpField)) {
+            return vetoAudit(req, "blocked_area",
+                    "totp vault field can only fill a password, secret, or OTP input field");
+        }
         if (isSecretField && !wantsTotp && !(req.targetPasswordField || req.targetSecretHint)) {
             return vetoAudit(req, "blocked_area",
                     "secret vault field can only fill a password or secret input field");

@@ -36,12 +36,12 @@ public class UiStepRunnerTest {
     }
 
     @Test
-    public void runsMultiStepTaskAndReportsIndicatorCalls() {
+    public void runsMultiStepTaskStampsObservationEpochAndReportsIndicatorCalls() {
         FakeActuator act = new FakeActuator();
-        act.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"sig1\",\"observation_text\":\"[e1] Login\"}");
-        act.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"sig2\",\"observation_text\":\"Welcome\"}");
-        act.execResponses.add("{\"status\":\"VERIFIED\",\"detail\":\"tapped Login\"}");
-        act.execResponses.add("{\"status\":\"VERIFIED\",\"detail\":\"logged in\"}");
+        act.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"tree_gen\":7,\"screen_sig\":\"sig1\",\"observation_text\":\"[e1] Login\"}");
+        act.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"tree_gen\":8,\"screen_sig\":\"sig2\",\"observation_text\":\"Welcome\"}");
+        act.execResponses.add("{\"status\":\"UNVERIFIED\",\"detail\":\"dispatched tap on Login\"}");
+        act.execResponses.add("{\"status\":\"UNVERIFIED\",\"detail\":\"model reported goal_reached\"}");
 
         Queue<String> replies = new ArrayDeque<>(List.of(
                 "{\"reflect\":\"tap login\",\"checklist\":[\"verify\"],\"action\":{\"action\":\"tap\",\"id\":\"e1\"}}",
@@ -58,10 +58,14 @@ public class UiStepRunnerTest {
         });
 
         UiStepRunner.Result r = runner.run("t1", "Sign in", "{\"apps\":[\"com.example\"]}", new TurnGate());
-        assertEquals(UiStepRunner.Status.VERIFIED, r.status);
+        assertEquals(UiStepRunner.Status.SATISFIED, r.status);
         assertEquals(2, r.steps);
         assertEquals(List.of("ui-1", "ui-2"), act.startedCalls);
         assertEquals(List.of("ui-1", "ui-2"), act.endedCalls);
+        assertTrue("runner must stamp tree_gen onto executed action",
+                act.executedActions.get(0).contains("\"tree_gen\":7"));
+        assertTrue("runner must stamp screen_sig onto executed action",
+                act.executedActions.get(0).contains("\"screen_sig\":\"sig1\""));
     }
 
     @Test

@@ -6,6 +6,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -60,12 +61,18 @@ public final class UiActionCodec {
         if (depth > 1) {
             throw new IllegalArgumentException("nested act_seq is not allowed");
         }
+        Long expectedTreeGen = o.has("tree_gen") && !o.isNull("tree_gen") ? o.getLong("tree_gen") : null;
+        String expectedSig = o.isNull("screen_sig") ? null : o.optString("screen_sig", "").trim();
+        if (expectedSig != null && expectedSig.isEmpty()) {
+            expectedSig = null;
+        }
         String rawKind = o.optString("action", o.optString("kind", "")).trim().toLowerCase(Locale.ROOT);
-        return switch (rawKind) {
-            case "tap" -> UiAction.tap(reqString(o, "id"));
+        UiAction.Builder b = switch (rawKind) {
+            case "tap" -> new UiAction.Builder(UiAction.Kind.TAP).elementId(reqString(o, "id"));
             case "long_press" -> new UiAction.Builder(UiAction.Kind.LONG_PRESS)
-                    .elementId(reqString(o, "id")).build();
-            case "type" -> UiAction.type(reqString(o, "id"), o.optString("text", ""));
+                    .elementId(reqString(o, "id"));
+            case "type" -> new UiAction.Builder(UiAction.Kind.TYPE)
+                    .elementId(reqString(o, "id")).text(o.optString("text", ""));
             case "set_toggle" -> {
                 String id = reqString(o, "id");
                 if (!o.has("on") && !o.has("state")) {
@@ -73,7 +80,7 @@ public final class UiActionCodec {
                 }
                 boolean on = o.has("on") ? o.getBoolean("on")
                         : "on".equalsIgnoreCase(o.getString("state"));
-                yield UiAction.setToggle(id, on);
+                yield new UiAction.Builder(UiAction.Kind.SET_TOGGLE).elementId(id).wantToggleOn(on);
             }
             case "tap_seq" -> {
                 JSONArray arr = o.getJSONArray("ids");
@@ -84,7 +91,7 @@ public final class UiActionCodec {
                 for (int i = 0; i < arr.length(); i++) {
                     ids.add(arr.getString(i));
                 }
-                yield UiAction.tapSeq(ids);
+                yield new UiAction.Builder(UiAction.Kind.TAP_SEQ).elementIds(ids);
             }
             case "act_seq" -> {
                 JSONArray arr = o.getJSONArray("actions");
@@ -95,7 +102,7 @@ public final class UiActionCodec {
                 for (int i = 0; i < arr.length(); i++) {
                     batch.add(parseActionObject(arr.getJSONObject(i), depth + 1));
                 }
-                yield UiAction.actSeq(batch);
+                yield new UiAction.Builder(UiAction.Kind.ACT_SEQ).batch(batch);
             }
             case "scroll" -> {
                 String toward = reqString(o, "toward").toLowerCase(Locale.ROOT);
@@ -111,7 +118,7 @@ public final class UiActionCodec {
                     default -> throw new IllegalArgumentException("invalid scroll toward: " + toward);
                 };
                 String id = o.isNull("id") ? null : o.optString("id", null);
-                yield UiAction.scroll(id, dir);
+                yield new UiAction.Builder(UiAction.Kind.SCROLL).elementId(id).scrollToward(dir);
             }
             case "pan" -> {
                 String rev = reqString(o, "reveal").toLowerCase(Locale.ROOT);
@@ -122,36 +129,52 @@ public final class UiActionCodec {
                     case "w", "west" -> UiAction.PanReveal.W;
                     default -> throw new IllegalArgumentException("invalid pan reveal: " + rev);
                 };
-                yield new UiAction.Builder(UiAction.Kind.PAN).panReveal(p).build();
+                yield new UiAction.Builder(UiAction.Kind.PAN).panReveal(p);
             }
-            case "back" -> new UiAction.Builder(UiAction.Kind.BACK).build();
-            case "home" -> new UiAction.Builder(UiAction.Kind.HOME).build();
-            case "open_app" -> UiAction.openApp(reqString(o, "pkg"));
-            case "tap_point" -> UiAction.tapPoint(reqString(o, "image_id"), o.getDouble("x"), o.getDouble("y"));
-            case "fill_vault" -> UiAction.fillVault(reqString(o, "id"), reqString(o, "ref"), reqString(o, "field"));
-            case "answer" -> UiAction.answer(reqString(o, "text"));
+            case "back" -> new UiAction.Builder(UiAction.Kind.BACK);
+            case "home" -> new UiAction.Builder(UiAction.Kind.HOME);
+            case "open_app" -> new UiAction.Builder(UiAction.Kind.OPEN_APP).targetPackage(reqString(o, "pkg"));
+            case "tap_point" -> new UiAction.Builder(UiAction.Kind.TAP_POINT)
+                    .imageId(reqString(o, "image_id"))
+                    .coords(new double[]{o.getDouble("x"), o.getDouble("y")});
+            case "fill_vault" -> new UiAction.Builder(UiAction.Kind.FILL_VAULT)
+                    .elementId(reqString(o, "id"))
+                    .vaultRef(reqString(o, "ref"))
+                    .vaultField(reqString(o, "field"));
+            case "answer" -> new UiAction.Builder(UiAction.Kind.ANSWER).text(reqString(o, "text"));
             case "goal_reached" -> new UiAction.Builder(UiAction.Kind.GOAL_REACHED)
-                    .text(o.optString("why", "")).build();
-            case "needs_user" -> UiAction.needsUser(reqString(o, "reason"));
-            case "give_up" -> UiAction.giveUp(reqString(o, "reason"));
+                    .text(o.optString("why", ""));
+            case "needs_user" -> new UiAction.Builder(UiAction.Kind.NEEDS_USER).text(reqString(o, "reason"));
+            case "give_up" -> new UiAction.Builder(UiAction.Kind.GIVE_UP).text(reqString(o, "reason"));
             default -> throw new IllegalArgumentException("unknown action: " + rawKind);
         };
+        return b.expectedTreeGen(expectedTreeGen).expectedScreenSig(expectedSig).build();
     }
 
     /** Serializes a redacted screen observation + vault handles + memory hints for {@code com.vos.session}. */
     public static String encodeObservation(ScreenSnapshot snap, ScreenSettler.State settledState,
             Set<String> allowedPackages, AppMemory.LookupResult memoryHints,
             List<VaultEntry.Handle> vaultHandles) {
+        return encodeObservation(snap, settledState, allowedPackages, memoryHints, vaultHandles, null, false);
+    }
+
+    /**
+     * Serializes a redacted screen observation, redacting vault-filled nodes via
+     * {@code vaultFilledRedactor} and suppressing all content when {@code blockedSurface} is true.
+     */
+    public static String encodeObservation(ScreenSnapshot snap, ScreenSettler.State settledState,
+            Set<String> allowedPackages, AppMemory.LookupResult memoryHints,
+            List<VaultEntry.Handle> vaultHandles, Predicate<UiNode> vaultFilledRedactor,
+            boolean blockedSurface) {
         try {
-            ScreenSnapshot.PrunedObservation pruned = snap.pruneForModel(allowedPackages);
             JSONObject root = new JSONObject();
             root.put("status", "OK");
             root.put("settled", settledState.name());
             root.put("tree_gen", snap.treeGen);
-            root.put("foreground_pkg", snap.foregroundPackage);
-            root.put("activity", snap.activityName);
-            root.put("title", snap.pageTitle);
-            if (snap.activeDomain != null) {
+            root.put("foreground_pkg", blockedSurface ? "[blocked]" : snap.foregroundPackage);
+            root.put("activity", blockedSurface ? "" : snap.activityName);
+            root.put("title", blockedSurface ? "" : snap.pageTitle);
+            if (!blockedSurface && snap.activeDomain != null) {
                 root.put("active_domain", snap.activeDomain);
             }
             root.put("screen_sig", snap.signature.hash);
@@ -159,11 +182,19 @@ public final class UiActionCodec {
             root.put("disp_h", snap.dispH);
             root.put("rotation", snap.rotation);
             root.put("density_dpi", snap.densityDpi);
-            root.put("element_count", pruned.elements.size());
-            root.put("dropped_count", pruned.droppedCount);
-            root.put("observation_text", pruned.promptText);
+            if (blockedSurface) {
+                root.put("element_count", 0);
+                root.put("dropped_count", 0);
+                root.put("observation_text", "[blocked_surface]\n");
+            } else {
+                ScreenSnapshot.PrunedObservation pruned =
+                        snap.pruneForModel(allowedPackages, vaultFilledRedactor);
+                root.put("element_count", pruned.elements.size());
+                root.put("dropped_count", pruned.droppedCount);
+                root.put("observation_text", pruned.promptText);
+            }
             root.put("tree_trust", memoryHints == null ? "TREE_PARTIAL" : memoryHints.treeTrust().name());
-            root.put("memory_snippet", memoryHints == null ? "" : memoryHints.toPromptSnippet());
+            root.put("memory_snippet", blockedSurface || memoryHints == null ? "" : memoryHints.toPromptSnippet());
             JSONArray va = new JSONArray();
             if (vaultHandles != null) {
                 for (VaultEntry.Handle h : vaultHandles) {

@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 /**
  * One-epoch screen observation captured by the actuator after {@link ScreenSettler} reports settled
@@ -171,6 +172,8 @@ public final class ScreenSnapshot {
     }
 
     public final long treeGen;
+    /** Monotonic actuator capture epoch used to bind {@code setText} to the exact checked snapshot. */
+    public final long captureEpoch;
     public final long capturedUptimeMs;
     public final String foregroundPackage;
     /** Verified browser hostname when foreground is Vanadium/browser, else null. */
@@ -194,6 +197,7 @@ public final class ScreenSnapshot {
 
     private ScreenSnapshot(Builder b) {
         this.treeGen = b.treeGen;
+        this.captureEpoch = b.captureEpoch;
         this.capturedUptimeMs = b.capturedUptimeMs;
         this.foregroundPackage = b.foregroundPackage == null ? "" : b.foregroundPackage;
         this.activeDomain = b.activeDomain;
@@ -240,6 +244,17 @@ public final class ScreenSnapshot {
      * text lines, redacts secure/password text, and formats with coarse screen buckets.
      */
     public PrunedObservation pruneForModel(Set<String> allowedPackages) {
+        return pruneForModel(allowedPackages, null);
+    }
+
+    /**
+     * Builds the compact observation text for {@code ui_step}: filters to {@code allowedPackages},
+     * removes invisible/empty container noise, deduplicates identical text lines, redacts
+     * secure/password/OTP nodes and any node matched by {@code vaultFilledRedactor} (so filled vault
+     * values never echo back to the session), and formats with coarse screen buckets.
+     */
+    public PrunedObservation pruneForModel(Set<String> allowedPackages,
+            Predicate<UiNode> vaultFilledRedactor) {
         List<UiNode> kept = new ArrayList<>();
         Set<String> dedupe = new HashSet<>();
         int dropped = 0;
@@ -251,11 +266,13 @@ public final class ScreenSnapshot {
                     && (n.windowPkg == null || !allowedPackages.contains(n.windowPkg))) {
                 continue;
             }
-            boolean meaningful = n.isInteractive() || n.scrollable || !n.safeLabel().isEmpty();
+            String label = (vaultFilledRedactor != null && vaultFilledRedactor.test(n))
+                    ? "[vault_filled]" : n.safeLabel();
+            boolean meaningful = n.isInteractive() || n.scrollable || !label.isEmpty();
             if (!meaningful) {
                 continue;
             }
-            String dedupeKey = n.role + "|" + n.safeLabel() + "|" + n.bounds + "|" + n.isInteractive();
+            String dedupeKey = n.role + "|" + label + "|" + n.bounds + "|" + n.isInteractive();
             if (!dedupe.add(dedupeKey)) {
                 continue;
             }
@@ -276,7 +293,8 @@ public final class ScreenSnapshot {
         sb.append(" sig=").append(signature.hash).append('\n');
         for (UiNode n : kept) {
             sb.append('[').append(n.id).append("] ").append(n.role);
-            String label = n.safeLabel();
+            String label = (vaultFilledRedactor != null && vaultFilledRedactor.test(n))
+                    ? "[vault_filled]" : n.safeLabel();
             if (!label.isEmpty()) {
                 sb.append(" \"").append(label.replace('\n', ' ')).append('"');
             }
@@ -284,7 +302,8 @@ public final class ScreenSnapshot {
                 sb.append(n.checked ? " [checked=on]" : " [checked=off]");
             }
             if (n.editable) {
-                sb.append(n.password ? " [editable,password]" : " [editable]");
+                sb.append(n.password ? " [editable,password]"
+                        : (n.otpHint ? " [editable,otp]" : " [editable]"));
             }
             if (!n.enabled) {
                 sb.append(" [disabled]");
@@ -345,6 +364,7 @@ public final class ScreenSnapshot {
 
     public static final class Builder {
         private long treeGen = 1;
+        private long captureEpoch = 0;
         private long capturedUptimeMs;
         private String foregroundPackage = "";
         private String activeDomain;
@@ -364,6 +384,7 @@ public final class ScreenSnapshot {
         private String mediaState;
 
         public Builder treeGen(long v) { this.treeGen = v; return this; }
+        public Builder captureEpoch(long v) { this.captureEpoch = v; return this; }
         public Builder capturedUptimeMs(long v) { this.capturedUptimeMs = v; return this; }
         public Builder foregroundPackage(String v) { this.foregroundPackage = v; return this; }
         public Builder activeDomain(String v) { this.activeDomain = v; return this; }

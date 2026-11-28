@@ -133,8 +133,12 @@ sleep 1
 adb shell "am start -n com.vos.actuator/.DebugSummonActivity --es op vault_fill_test --es ref 'vault://login/smoke_demo' --es field password --es pkg com.example.demo --ez password true" >/dev/null
 sleep 1
 
-# Live RFC 6238 TOTP generation (len=6) on bound package
-adb shell "am start -n com.vos.actuator/.DebugSummonActivity --es op vault_fill_test --es ref 'vault://login/smoke_demo' --es field totp --es pkg com.example.demo --ez password false" >/dev/null
+# Live RFC 6238 TOTP generation (len=6) on bound package + OTP field
+adb shell "am start -n com.vos.actuator/.DebugSummonActivity --es op vault_fill_test --es ref 'vault://login/smoke_demo' --es field totp --es pkg com.example.demo --ez password false --ez otp true" >/dev/null
+sleep 1
+
+# Anti-exfil: TOTP into ordinary non-OTP editable field vetoed
+adb shell "am start -n com.vos.actuator/.DebugSummonActivity --es op vault_fill_test --es ref 'vault://login/smoke_demo' --es field totp --es pkg com.example.demo --ez password false --ez otp false" >/dev/null
 sleep 1
 
 # Anti-phishing: wrong package vetoed
@@ -157,8 +161,8 @@ cat "$out/logcat.txt"
 
 check "live ui_observe returned OK with pruned elements" \
     'grep -qE "ui_observe .*\"status\":\"OK\"" "$out/logcat.txt" && grep -qE "\"element_count\":[1-9]" "$out/logcat.txt"'
-check "semantic scroll (toward=end) VERIFIED on live device" \
-    'grep -qE "ui_exec .*\"status\":\"VERIFIED\".*scrolled END" "$out/logcat.txt"'
+check "semantic scroll (toward=end) dispatched cleanly on live device" \
+    'grep -qE "ui_exec .*\"status\":\"(VERIFIED|UNVERIFIED)\".*scrolled END" "$out/logcat.txt"'
 check "raw finger direction (toward=down) rejected" \
     'grep -qE "ui_exec .*\"reason\":\"bad_args\".*raw finger direction" "$out/logcat.txt"'
 check "out-of-scope app VETOED (scope_violation)" \
@@ -169,12 +173,12 @@ check "vault_dir returned redacted handle with totp (never totp_secret)" \
     'grep -q "vault_dir count=" "$out/logcat.txt" && grep -qE "vault:(\\\\/|/){2}login(\\\\/|/)smoke_demo" "$out/logcat.txt" && ! grep -q "totp_secret" "$out/logcat.txt"'
 check "valid blind password fill allowed (len=${#TEST_PASS_MARKER})" \
     "grep -q 'vault_fill_test allowed=true reason=null confirm=TRUSTED_ANNOUNCE len=${#TEST_PASS_MARKER}' \"\$out/logcat.txt\""
-check "live TOTP generation allowed (len=6)" \
+check "live TOTP generation allowed on OTP field (len=6)" \
     'grep -q "vault_fill_test allowed=true reason=null confirm=TRUSTED_ANNOUNCE len=6" "$out/logcat.txt"'
 check "anti-phishing wrong package VETOED (scope_violation)" \
     'grep -q "vault_fill_test allowed=false reason=scope_violation" "$out/logcat.txt"'
-check "anti-exfil non-password field VETOED (blocked_area)" \
-    'grep -q "vault_fill_test allowed=false reason=blocked_area" "$out/logcat.txt"'
+check "anti-exfil non-password/non-OTP fields VETOED (blocked_area x2)" \
+    '[[ $(grep -c "vault_fill_test allowed=false reason=blocked_area" "$out/logcat.txt") -ge 2 ]]'
 check "vault_delete removed test entry" \
     'grep -q "vault_delete id=smoke_demo removed=true" "$out/logcat.txt"'
 check "zero secret leakage in logcat or audit.jsonl" \

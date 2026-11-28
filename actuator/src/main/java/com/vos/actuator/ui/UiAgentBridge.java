@@ -2,8 +2,14 @@ package com.vos.actuator.ui;
 
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -16,11 +22,30 @@ import org.json.JSONObject;
 
 /**
  * Actuator-side bridge backing {@code IVosActuator.observeScreen} and
- * {@code IVosActuator.executeUiAction}. Enforces open-turn authorization, Paused mode,
- * {@link UiSafetyGate}, {@link OwnerVault} blind injection, fail-closed auditing, and the acting
- * indicator. Pure JVM so every security and execution path is unit-tested without Android.
+ * {@code IVosActuator.executeUiAction}.
+ *
+ * <p>Security & correctness guarantees:
+ * <ul>
+ *   <li>All {@link #observe} and {@link #execute} calls are serialized on {@link #execLock} so no
+ *       concurrent Binder thread can swap live accessibility nodes between capture, safety check,
+ *       and {@code setText}.
+ *   <li>Pins {@link TaskScope} on first use per {@code turnId}, strips {@link UiSafetyGate#BLOCKED_PACKAGES},
+ *       and vetoes any later attempt to widen the scope.
+ *   <li>Never exposes {@link UiSafetyGate#BLOCKED_PACKAGES} windows (such as {@code com.vos.actuator}
+ *       chat/vault windows or {@code PermissionController}) in {@link #observe}.
+ *   <li>Detects stale observations ({@code tree_gen} / {@code screen_sig} mismatch) and relocates
+ *       multi-step targets by node identity rather than walk-order counters.
+ *   <li>Tracks SHA-256 hashes (never plaintext) of vault-filled inputs and redacts matching nodes in
+ *       subsequent observations as {@code [vault_filled]} until their text changes.
+ *   <li>Follows oracle-over-confession: returns {@code VERIFIED} only when a post-action check
+ *       proves the target state, {@code UNVERIFIED} on unverified dispatch, and {@code SATISFIED} on
+ *       model answers.
+ * </ul>
  */
 public final class UiAgentBridge {
+    private static final int MAX_TRACKED_TURNS = 16;
+    private static final int MAX_FILLED_TARGETS = 32;
+
     /** Acting-indicator hook for state-changing UI calls. */
     public interface ActingHook {
         void started(String turnId);
@@ -28,6 +53,57 @@ public final class UiAgentBridge {
         void ended(String turnId);
     }
 
+    private record ObservedEpoch(long treeGen, String screenSig) { }
+
+    private record NodeIdentity(int windowId, String windowPkg, String resourceId,
+            String role, UiRect bounds, String safeLabel) {
+        static NodeIdentity of(UiNode n) {
+            return new NodeIdentity(n.windowId, n.windowPkg == null ? "" : n.windowPkg,
+                    n.resourceId == null ? "" : n.resourceId, n.role, n.bounds, n.safeLabel());
+        }
+
+        UiNode relocate(ScreenSnapshot snap) {
+            if (snap == null) {
+                return null;
+            }
+            for (UiNode c : snap.nodes) {
+                if (!c.visible || !c.enabled) {
+                    continue;
+                }
+                String cPkg = c.windowPkg == null ? "" : c.windowPkg;
+                if (!windowPkg.equals(cPkg) || !role.equals(c.role)) {
+                    continue;
+                }
+                if (!resourceId.isEmpty() && !resourceId.equals(c.resourceId)) {
+                    continue;
+                }
+                if (!bounds.equals(c.bounds)) {
+                    continue;
+                }
+                if (resourceId.isEmpty() && !safeLabel.equals(c.safeLabel())) {
+                    continue;
+                }
+                return c;
+            }
+            return null;
+        }
+    }
+
+    private record FilledTarget(String windowPkg, String resourceId, String role,
+            UiRect bounds, String valueSha256) {
+        boolean matchesSlot(UiNode n) {
+            String pkg = n.windowPkg == null ? "" : n.windowPkg;
+            if (!windowPkg.equals(pkg) || !role.equals(n.role)) {
+                return false;
+            }
+            if (!resourceId.isEmpty()) {
+                return resourceId.equals(n.resourceId);
+            }
+            return bounds.equals(n.bounds);
+        }
+    }
+
+    private final Object execLock = new Object();
     private final UiLoopController.Platform platform;
     private final ScreenSettler settler;
     private final UiSafetyGate safetyGate;
@@ -40,6 +116,9 @@ public final class UiAgentBridge {
     private final Consumer<Map<String, Object>> audit;
     private final ActingHook actingHook;
     private final LongSupplier clockUptimeMs;
+    private final Map<String, TaskScope> pinnedScopes = new LinkedHashMap<>();
+    private final Map<String, ObservedEpoch> lastObserved = new LinkedHashMap<>();
+    private final List<FilledTarget> filledTargets = new ArrayList<>();
 
     public UiAgentBridge(UiLoopController.Platform platform, ScreenSettler settler,
             UiSafetyGate safetyGate, OwnerVault vault, AppMemory appMemory,
@@ -62,82 +141,192 @@ public final class UiAgentBridge {
 
     /** Captures a redacted observation + vault directory for an authorized open owner turn. */
     public String observe(String turnId, String scopeJson) {
-        if (pausedMode.getAsBoolean()) {
-            return errorJson("VETOED", "mode_paused", "agent is paused");
-        }
-        if (turnId == null || !turnAuthorized.test(turnId)) {
-            return errorJson("FAILED", "permission_denied", "no open owner turn " + turnId);
-        }
-        TaskScope scope;
-        try {
-            scope = UiActionCodec.parseScope(scopeJson);
-        } catch (IllegalArgumentException e) {
-            return errorJson("FAILED", "bad_args", e.getMessage());
-        }
-        ScreenSnapshot snap = platform.capture();
-        if (snap == null) {
-            return errorJson("FAILED", "accessibility_off",
-                    "VOS accessibility service is off or no active window is available");
-        }
-        ScreenSettler.State st = settler.state(clockUptimeMs.getAsLong());
-        Set<String> allowed = scope.apps.isEmpty() && !snap.foregroundPackage.isEmpty()
-                ? Set.of(snap.foregroundPackage) : scope.apps;
-        AppMemory.LookupResult hints = appMemory == null ? null : appMemory.lookup(snap.foregroundPackage, snap.signature);
-        List<VaultEntry.Handle> handles = vault == null ? List.of() : vault.listDirectory();
-        String payload = UiActionCodec.encodeObservation(snap, st, allowed, hints, handles);
+        synchronized (execLock) {
+            if (pausedMode.getAsBoolean()) {
+                return errorJson("VETOED", "mode_paused", "agent is paused");
+            }
+            if (turnId == null || !turnAuthorized.test(turnId)) {
+                return errorJson("FAILED", "permission_denied", "no open owner turn " + turnId);
+            }
+            TaskScope requested;
+            try {
+                requested = UiActionCodec.parseScope(scopeJson);
+            } catch (IllegalArgumentException e) {
+                return errorJson("FAILED", "bad_args", e.getMessage());
+            }
+            TaskScope scope = resolvePinnedScope(turnId, requested);
+            if (scope == null) {
+                return auditAndReturn(turnId, "OBSERVE", "VETOED", "scope_violation",
+                        "cannot widen pinned task_scope for turn",
+                        new UiSafetyGate.Veto("scope_violation", "scope", "OBSERVE",
+                                "cannot widen pinned task_scope for turn"));
+            }
+            ScreenSnapshot snap = platform.capture();
+            if (snap == null) {
+                return errorJson("FAILED", "accessibility_off",
+                        "VOS accessibility service is off or no active window is available");
+            }
+            ScreenSettler.State st = settler.state(clockUptimeMs.getAsLong());
+            boolean blockedSurface = UiSafetyGate.BLOCKED_PACKAGES.contains(snap.foregroundPackage);
+            Set<String> allowed = new LinkedHashSet<>(scope.apps);
+            if (allowed.isEmpty() && !snap.foregroundPackage.isEmpty() && !blockedSurface) {
+                allowed.add(snap.foregroundPackage);
+            }
+            allowed.removeAll(UiSafetyGate.BLOCKED_PACKAGES);
 
-        Map<String, Object> line = new LinkedHashMap<>();
-        line.put("event", "ui.observe");
-        line.put("turnId", turnId);
-        line.put("foreground_pkg", snap.foregroundPackage);
-        line.put("screen_sig", snap.signature.hash);
-        line.put("settled", st.name());
-        line.put("vault_handles", handles.size());
-        line.put("text_bytes", payload.length());
-        audit.accept(line);
-        return payload;
+            AppMemory.LookupResult hints = (appMemory == null || blockedSurface)
+                    ? null : appMemory.lookup(snap.foregroundPackage, snap.signature);
+            List<VaultEntry.Handle> handles = vault == null ? List.of() : vault.listDirectory();
+            Predicate<UiNode> redactor = this::shouldRedactFilledNode;
+            String payload = UiActionCodec.encodeObservation(
+                    snap, st, allowed, hints, handles, redactor, blockedSurface);
+
+            putBounded(lastObserved, turnId, new ObservedEpoch(snap.treeGen, snap.signature.hash));
+
+            Map<String, Object> line = new LinkedHashMap<>();
+            line.put("event", "ui.observe");
+            line.put("turnId", turnId);
+            line.put("foreground_pkg", blockedSurface ? "[blocked]" : snap.foregroundPackage);
+            line.put("screen_sig", snap.signature.hash);
+            line.put("settled", st.name());
+            line.put("blocked_surface", blockedSurface);
+            line.put("vault_handles", handles.size());
+            line.put("text_bytes", payload.length());
+            audit.accept(line);
+            return payload;
+        }
     }
 
     /** Validates and executes one UI or blind-vault action for an authorized open owner turn. */
     public String execute(String turnId, String actionJson, String scopeJson) {
-        if (pausedMode.getAsBoolean()) {
-            return auditAndReturn(turnId, "unknown", "VETOED", "mode_paused", "agent is paused", null);
-        }
-        if (turnId == null || !turnAuthorized.test(turnId)) {
-            return auditAndReturn(turnId, "unknown", "FAILED", "permission_denied",
-                    "no open owner turn " + turnId, null);
-        }
-        TaskScope scope;
-        UiAction action;
-        try {
-            scope = UiActionCodec.parseScope(scopeJson);
-            action = UiActionCodec.parseAction(actionJson);
-        } catch (IllegalArgumentException e) {
-            return auditAndReturn(turnId, "bad_action", "FAILED", "bad_args", e.getMessage(), null);
-        }
-        ScreenSnapshot snap = platform.capture();
-        if (snap == null) {
-            return auditAndReturn(turnId, action.actId(), "FAILED", "accessibility_off",
-                    "VOS accessibility service is off", null);
-        }
-        String origin = "owner_turn:" + turnId;
-        UiSafetyGate.Veto veto = safetyGate.check(action, snap, scope, origin,
-                ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
-        if (veto != null) {
-            return auditAndReturn(turnId, action.actId(), "VETOED", veto.reason(), veto.detail(), veto);
-        }
+        synchronized (execLock) {
+            if (pausedMode.getAsBoolean()) {
+                return auditAndReturn(turnId, "unknown", "VETOED", "mode_paused", "agent is paused", null);
+            }
+            if (turnId == null || !turnAuthorized.test(turnId)) {
+                return auditAndReturn(turnId, "unknown", "FAILED", "permission_denied",
+                        "no open owner turn " + turnId, null);
+            }
+            TaskScope requested;
+            UiAction action;
+            try {
+                requested = UiActionCodec.parseScope(scopeJson);
+                action = UiActionCodec.parseAction(actionJson);
+            } catch (IllegalArgumentException e) {
+                return auditAndReturn(turnId, "bad_action", "FAILED", "bad_args", e.getMessage(), null);
+            }
+            TaskScope scope = resolvePinnedScope(turnId, requested);
+            if (scope == null) {
+                UiSafetyGate.Veto v = new UiSafetyGate.Veto("scope_violation", "scope", action.actId(),
+                        "cannot widen pinned task_scope for turn");
+                return auditAndReturn(turnId, action.actId(), "VETOED", v.reason(), v.detail(), v);
+            }
+            ScreenSnapshot snap = platform.capture();
+            if (snap == null) {
+                return auditAndReturn(turnId, action.actId(), "FAILED", "accessibility_off",
+                        "VOS accessibility service is off", null);
+            }
+            String staleWhy = checkFreshness(turnId, action, snap);
+            if (staleWhy != null) {
+                return auditAndReturn(turnId, action.actId(), "FAILED", "stale_observation", staleWhy, null);
+            }
 
-        boolean acts = action.changesState();
-        if (acts && actingHook != null) {
-            actingHook.started(turnId);
-        }
-        try {
-            return runAction(turnId, action, snap, scope, origin);
-        } finally {
+            String origin = "owner_turn:" + turnId;
+            UiSafetyGate.Veto veto = safetyGate.check(action, snap, scope, origin,
+                    ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
+            if (veto != null) {
+                return auditAndReturn(turnId, action.actId(), "VETOED", veto.reason(), veto.detail(), veto);
+            }
+
+            boolean acts = action.changesState();
             if (acts && actingHook != null) {
-                actingHook.ended(turnId);
+                actingHook.started(turnId);
+            }
+            try {
+                return runAction(turnId, action, snap, scope, origin);
+            } finally {
+                if (acts && actingHook != null) {
+                    actingHook.ended(turnId);
+                }
             }
         }
+    }
+
+    private String checkFreshness(String turnId, UiAction action, ScreenSnapshot live) {
+        if (action.expectedTreeGen != null && live.treeGen != action.expectedTreeGen) {
+            return "tree_gen changed (" + action.expectedTreeGen + " -> " + live.treeGen + ")";
+        }
+        if (action.expectedScreenSig != null && !live.signature.hash.equals(action.expectedScreenSig)) {
+            return "screen_sig changed (" + action.expectedScreenSig + " -> " + live.signature.hash + ")";
+        }
+        if (action.referencesElementId() && action.expectedTreeGen == null && action.expectedScreenSig == null) {
+            ObservedEpoch obs = lastObserved.get(turnId);
+            if (obs != null && (live.treeGen != obs.treeGen || !live.signature.hash.equals(obs.screenSig))) {
+                return "screen changed since last observeScreen (gen " + obs.treeGen + " -> " + live.treeGen + ")";
+            }
+        }
+        return null;
+    }
+
+    private TaskScope resolvePinnedScope(String turnId, TaskScope requested) {
+        TaskScope sanitized = stripBlockedPackages(requested);
+        TaskScope pinned = pinnedScopes.get(turnId);
+        if (pinned == null) {
+            putBounded(pinnedScopes, turnId, sanitized);
+            return sanitized;
+        }
+        // Reject any attempt to widen the pinned scope on later calls of the same turn.
+        if (!pinned.apps.containsAll(sanitized.apps)
+                || !pinned.effectClasses.containsAll(sanitized.effectClasses)
+                || !pinned.flows.containsAll(sanitized.flows)) {
+            return null;
+        }
+        return pinned;
+    }
+
+    private static TaskScope stripBlockedPackages(TaskScope scope) {
+        Set<String> apps = new LinkedHashSet<>(scope.apps);
+        apps.removeAll(UiSafetyGate.BLOCKED_PACKAGES);
+        return new TaskScope(apps, scope.effectClasses, scope.flows);
+    }
+
+    private boolean shouldRedactFilledNode(UiNode n) {
+        if (filledTargets.isEmpty()) {
+            return false;
+        }
+        String text = n.text == null ? "" : n.text.trim();
+        String textHash = text.isEmpty() ? "" : sha256Hex(text);
+        Iterator<FilledTarget> it = filledTargets.iterator();
+        while (it.hasNext()) {
+            FilledTarget t = it.next();
+            if (t.matchesSlot(n)) {
+                if (text.isEmpty()) {
+                    it.remove(); // field was cleared; no longer holds the filled value
+                    return false;
+                }
+                if (textHash.equals(t.valueSha256)) {
+                    return true;
+                }
+                // Text changed to something else; stop redacting this slot.
+                it.remove();
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private void recordFilledTarget(UiNode n, String valueSha256) {
+        FilledTarget ft = new FilledTarget(
+                n.windowPkg == null ? "" : n.windowPkg,
+                n.resourceId == null ? "" : n.resourceId,
+                n.role,
+                n.bounds,
+                valueSha256);
+        filledTargets.removeIf(existing -> existing.matchesSlot(n));
+        if (filledTargets.size() >= MAX_FILLED_TARGETS) {
+            filledTargets.remove(0);
+        }
+        filledTargets.add(ft);
     }
 
     private String runAction(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope, String origin) {
@@ -150,8 +339,8 @@ public final class UiAgentBridge {
                             "target node not visible/enabled: " + action.elementId, null);
                 }
                 boolean ok = platform.tap(n.bounds.centerX(), n.bounds.centerY());
-                yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null,
-                        ok ? "tapped " + n.safeLabel() : "gesture refused", null);
+                yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
+                        ok ? "dispatched tap on " + n.safeLabel() : "gesture refused", null);
             }
             case SET_TOGGLE -> {
                 UiNode n = snap.nodeById(action.elementId);
@@ -163,9 +352,17 @@ public final class UiAgentBridge {
                     yield auditAndReturn(turnId, actId, "VERIFIED", null,
                             "toggle already " + (n.checked ? "on" : "off"), null);
                 }
+                NodeIdentity ident = NodeIdentity.of(n);
                 boolean ok = platform.tap(n.bounds.centerX(), n.bounds.centerY());
-                yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null,
-                        ok ? "toggled to " + (action.wantToggleOn ? "on" : "off") : "toggle tap failed", null);
+                if (!ok) {
+                    yield auditAndReturn(turnId, actId, "FAILED", null, "toggle tap failed", null);
+                }
+                ScreenSnapshot after = platform.capture();
+                UiNode afterNode = ident.relocate(after);
+                boolean verified = afterNode != null && afterNode.checked == action.wantToggleOn;
+                yield auditAndReturn(turnId, actId, verified ? "VERIFIED" : "UNVERIFIED", null,
+                        verified ? "verified toggle " + (action.wantToggleOn ? "on" : "off")
+                                : "dispatched toggle tap; state not yet confirmed", null);
             }
             case TYPE -> {
                 UiNode n = snap.nodeById(action.elementId);
@@ -175,9 +372,9 @@ public final class UiAgentBridge {
                 }
                 char[] chars = action.text == null ? new char[0] : action.text.toCharArray();
                 try {
-                    boolean ok = platform.setText(n.id, chars);
-                    yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null,
-                            ok ? "text set" : "ACTION_SET_TEXT failed", null);
+                    boolean ok = platform.setText(snap, n, chars);
+                    yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
+                            ok ? "dispatched setText" : "ACTION_SET_TEXT failed", null);
                 } finally {
                     Arrays.fill(chars, '\0');
                 }
@@ -185,16 +382,22 @@ public final class UiAgentBridge {
             case FILL_VAULT -> runVaultFill(turnId, action, snap, scope, origin);
             case BACK -> {
                 boolean ok = platform.globalBack();
-                yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null, "back", null);
+                yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null, "dispatched back", null);
             }
             case HOME -> {
                 boolean ok = platform.globalHome();
-                yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null, "home", null);
+                yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null, "dispatched home", null);
             }
             case OPEN_APP -> {
                 boolean ok = platform.openApp(action.targetPackage);
-                yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null,
-                        ok ? "launched " + action.targetPackage : "launch refused", null);
+                if (!ok) {
+                    yield auditAndReturn(turnId, actId, "FAILED", null, "launch refused", null);
+                }
+                ScreenSnapshot after = platform.capture();
+                boolean verified = after != null && action.targetPackage.equals(after.foregroundPackage);
+                yield auditAndReturn(turnId, actId, verified ? "VERIFIED" : "UNVERIFIED", null,
+                        verified ? "verified foreground " + action.targetPackage
+                                : "dispatched launch " + action.targetPackage, null);
             }
             case SCROLL -> {
                 UiNode c = action.elementId != null ? snap.nodeById(action.elementId) : null;
@@ -213,62 +416,137 @@ public final class UiAgentBridge {
                     case PREV -> { sx = rtl ? cx + dx / 2 : cx - dx / 2; ex = rtl ? cx - dx / 2 : cx + dx / 2; }
                 }
                 boolean ok = platform.scrollVector(sx, sy, ex, ey);
-                yield auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null,
+                yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
                         ok ? "scrolled " + action.scrollToward : "scroll gesture failed", null);
             }
-            case TAP_SEQ -> {
-                for (String id : action.elementIds) {
-                    ScreenSnapshot live = platform.capture();
-                    UiNode n = live == null ? null : live.nodeById(id);
-                    if (n == null || !n.visible || !n.enabled) {
-                        yield auditAndReturn(turnId, actId, "FAILED", "missing_node",
-                                "tap_seq stopped at missing " + id, null);
-                    }
-                    UiSafetyGate.Veto v = safetyGate.check(UiAction.tap(id), live, scope, origin,
-                            ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
-                    if (v != null) {
-                        yield auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
-                    }
-                    if (!platform.tap(n.bounds.centerX(), n.bounds.centerY())) {
-                        yield auditAndReturn(turnId, actId, "FAILED", "tap_failed", "tap_seq failed at " + id, null);
-                    }
-                }
-                yield auditAndReturn(turnId, actId, "VERIFIED", null,
-                        "tap_seq completed (" + action.elementIds.size() + ")", null);
-            }
-            case ACT_SEQ -> {
-                int done = 0;
-                for (UiAction sub : action.batch) {
-                    ScreenSnapshot live = platform.capture();
-                    if (live == null) {
-                        yield auditAndReturn(turnId, actId, "FAILED", "accessibility_off",
-                                "act_seq lost screen at step " + done, null);
-                    }
-                    UiSafetyGate.Veto v = safetyGate.check(sub, live, scope, origin,
-                            ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
-                    if (v != null) {
-                        yield auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
-                    }
-                    String subRes = runAction(turnId, sub, live, scope, origin);
-                    try {
-                        JSONObject sr = new JSONObject(subRes);
-                        if (!"VERIFIED".equals(sr.optString("status"))) {
-                            yield subRes;
-                        }
-                    } catch (JSONException e) {
-                        yield subRes;
-                    }
-                    done++;
-                }
-                yield auditAndReturn(turnId, actId, "VERIFIED", null,
-                        "act_seq completed (" + done + ")", null);
-            }
+            case TAP_SEQ -> runTapSeq(turnId, action, snap, scope, origin);
+            case ACT_SEQ -> runActSeq(turnId, action, snap, scope, origin);
             case NEEDS_USER -> auditAndReturn(turnId, actId, "NEEDS_USER", null, action.text, null);
-            case ANSWER, GOAL_REACHED -> auditAndReturn(turnId, actId, "VERIFIED", null, action.text, null);
+            case ANSWER -> auditAndReturn(turnId, actId, "SATISFIED", null, action.text, null);
+            case GOAL_REACHED -> auditAndReturn(turnId, actId, "UNVERIFIED", null,
+                    action.text == null || action.text.isEmpty()
+                            ? "model reported goal_reached (no oracle attached)" : action.text, null);
             case GIVE_UP -> auditAndReturn(turnId, actId, "FAILED", "give_up", action.text, null);
             default -> auditAndReturn(turnId, actId, "FAILED", "unsupported",
                     "unsupported action " + action.kind, null);
         };
+    }
+
+    private String runTapSeq(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope, String origin) {
+        String actId = action.actId();
+        // Resolve and verify all target identities against the original snapshot first so walk-order
+        // renumbering between sub-taps can never redirect a later tap.
+        List<NodeIdentity> targets = new ArrayList<>(action.elementIds.size());
+        for (String id : action.elementIds) {
+            UiNode n = snap.nodeById(id);
+            if (n == null || !n.visible || !n.enabled) {
+                return auditAndReturn(turnId, actId, "FAILED", "missing_node",
+                        "tap_seq target missing on initial snapshot: " + id, null);
+            }
+            UiSafetyGate.Veto v = safetyGate.check(UiAction.tap(id), snap, scope, origin,
+                    ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
+            if (v != null) {
+                return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
+            }
+            targets.add(NodeIdentity.of(n));
+        }
+        for (int i = 0; i < targets.size(); i++) {
+            ScreenSnapshot live = i == 0 ? snap : platform.capture();
+            UiNode liveNode = targets.get(i).relocate(live);
+            if (liveNode == null) {
+                return auditAndReturn(turnId, actId, "FAILED", "stale_observation",
+                        "tap_seq target disappeared or moved at index " + i, null);
+            }
+            UiSafetyGate.Veto v = safetyGate.check(UiAction.tap(liveNode.id), live, scope, origin,
+                    ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
+            if (v != null) {
+                return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
+            }
+            if (!platform.tap(liveNode.bounds.centerX(), liveNode.bounds.centerY())) {
+                return auditAndReturn(turnId, actId, "FAILED", "tap_failed", "tap_seq failed at index " + i, null);
+            }
+        }
+        return auditAndReturn(turnId, actId, "UNVERIFIED", null,
+                "tap_seq dispatched (" + targets.size() + ")", null);
+    }
+
+    private String runActSeq(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope, String origin) {
+        String actId = action.actId();
+        // Resolve every element-referencing sub-action's identity on the original snapshot up front.
+        List<NodeIdentity> identities = new ArrayList<>(action.batch.size());
+        for (UiAction sub : action.batch) {
+            if (sub.elementId != null) {
+                UiNode n = snap.nodeById(sub.elementId);
+                if (n == null || !n.visible || !n.enabled) {
+                    return auditAndReturn(turnId, actId, "FAILED", "missing_node",
+                            "act_seq target missing on initial snapshot: " + sub.elementId, null);
+                }
+                identities.add(NodeIdentity.of(n));
+            } else {
+                identities.add(null);
+            }
+        }
+        String startSig = snap.signature.hash;
+        int done = 0;
+        for (int i = 0; i < action.batch.size(); i++) {
+            ScreenSnapshot live = i == 0 ? snap : platform.capture();
+            if (live == null) {
+                return auditAndReturn(turnId, actId, "FAILED", "accessibility_off",
+                        "act_seq lost screen at step " + done, null);
+            }
+            if (i > 0 && !live.signature.hash.equals(startSig)) {
+                return auditAndReturn(turnId, actId, "FAILED", "stale_observation",
+                        "act_seq stopped: screen changed at step " + i, null);
+            }
+            UiAction sub = action.batch.get(i);
+            NodeIdentity ident = identities.get(i);
+            if (ident != null) {
+                UiNode relocated = ident.relocate(live);
+                if (relocated == null) {
+                    return auditAndReturn(turnId, actId, "FAILED", "stale_observation",
+                            "act_seq target moved/disappeared at step " + i, null);
+                }
+                sub = rebindElementId(sub, relocated.id);
+            }
+            UiSafetyGate.Veto v = safetyGate.check(sub, live, scope, origin,
+                    ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
+            if (v != null) {
+                return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
+            }
+            String subRes = runAction(turnId, sub, live, scope, origin);
+            try {
+                String st = new JSONObject(subRes).optString("status");
+                if (!"VERIFIED".equals(st) && !"UNVERIFIED".equals(st)) {
+                    return subRes;
+                }
+            } catch (JSONException e) {
+                return subRes;
+            }
+            done++;
+        }
+        return auditAndReturn(turnId, actId, "UNVERIFIED", null,
+                "act_seq dispatched (" + done + ")", null);
+    }
+
+    private static UiAction rebindElementId(UiAction sub, String newId) {
+        if (newId.equals(sub.elementId)) {
+            return sub;
+        }
+        return new UiAction.Builder(sub.kind)
+                .elementId(newId)
+                .elementIds(sub.elementIds)
+                .batch(sub.batch)
+                .text(sub.text)
+                .wantToggleOn(sub.wantToggleOn)
+                .scrollToward(sub.scrollToward)
+                .panReveal(sub.panReveal)
+                .targetPackage(sub.targetPackage)
+                .imageId(sub.imageId)
+                .coords(sub.coords)
+                .vaultRef(sub.vaultRef)
+                .vaultField(sub.vaultField)
+                .confirmedByTrustedPath(sub.confirmedByTrustedPath)
+                .build();
     }
 
     private String runVaultFill(String turnId, UiAction action, ScreenSnapshot snap,
@@ -286,7 +564,7 @@ public final class UiAgentBridge {
         OwnerVault.FillRequest req = new OwnerVault.FillRequest(
                 action.vaultRef, action.vaultField, origin, ownerPresent.getAsBoolean(),
                 pausedMode.getAsBoolean(), scope.apps, pkg, snap.activeDomain,
-                n.editable, n.password, n.secretAutofillHint);
+                n.editable, n.password, n.secretAutofillHint, n.otpHint);
         try (OwnerVault.FillResolution res = vault.resolveForFill(req)) {
             if (!res.allowed) {
                 UiSafetyGate.Veto v = new UiSafetyGate.Veto(res.vetoReason, "vault", actId, res.detail);
@@ -299,9 +577,15 @@ public final class UiAgentBridge {
                 return auditAndReturn(turnId, actId, "VETOED", "needs_confirmation", v.detail(), v);
             }
             char[] secret = res.valueChars();
+            String valueHash = secret == null ? "" : sha256Hex(new String(secret).trim());
             try {
-                boolean ok = platform.setText(n.id, secret);
-                return auditAndReturn(turnId, actId, ok ? "VERIFIED" : "FAILED", null,
+                boolean ok = platform.setText(snap, n, secret);
+                if (ok) {
+                    // Remember target slot + SHA-256 hash (never plaintext) so subsequent
+                    // observeScreen calls redact the filled text as [vault_filled].
+                    recordFilledTarget(n, valueHash);
+                }
+                return auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
                         ok ? "filled " + action.vaultRef + "#" + action.vaultField + " [redacted]"
                                 : "vault setText failed", null);
             } finally {
@@ -309,6 +593,32 @@ public final class UiAgentBridge {
                     Arrays.fill(secret, '\0');
                 }
             }
+        }
+    }
+
+    private static <V> void putBounded(Map<String, V> map, String key, V value) {
+        map.remove(key);
+        if (map.size() >= MAX_TRACKED_TURNS) {
+            Iterator<String> it = map.keySet().iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+        map.put(key, value);
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(d.length * 2);
+            for (byte b : d) {
+                hex.append(Character.forDigit((b >> 4) & 0xf, 16))
+                        .append(Character.forDigit(b & 0xf, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
         }
     }
 

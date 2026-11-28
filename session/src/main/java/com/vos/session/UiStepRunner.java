@@ -43,7 +43,7 @@ final class UiStepRunner {
     }
 
     enum Status {
-        VERIFIED, NEEDS_USER, VETOED, FAILED
+        VERIFIED, SATISFIED, NEEDS_USER, VETOED, FAILED
     }
 
     static final class Result {
@@ -140,8 +140,11 @@ final class UiStepRunner {
                 continue;
             }
 
+            // Stamp the observed tree_gen and screen_sig onto the action so the actuator rejects
+            // stale element ids cleanly with stale_observation instead of retargeting a changed tree.
+            JSONObject stampedAction = stampObservationEpoch(parsed.action, obs);
             String execRaw = gate.ifOpen(
-                    () -> actuator.executeUiAction(turnId, parsed.action.toString(), scopeJson), null);
+                    () -> actuator.executeUiAction(turnId, stampedAction.toString(), scopeJson), null);
             if (execRaw == null) {
                 return new Result(Status.FAILED, "turn closed", null, step, escalations);
             }
@@ -162,10 +165,15 @@ final class UiStepRunner {
             if ("NEEDS_USER".equals(execStatus)) {
                 return new Result(Status.NEEDS_USER, detail, null, step, escalations);
             }
-            if ("VERIFIED".equals(execStatus)
-                    && ("answer".equalsIgnoreCase(parsed.actionKind)
-                    || "goal_reached".equalsIgnoreCase(parsed.actionKind))) {
-                return new Result(Status.VERIFIED, detail, null, step, escalations);
+            if ("answer".equalsIgnoreCase(parsed.actionKind)) {
+                return new Result("VERIFIED".equals(execStatus) ? Status.VERIFIED : Status.SATISFIED,
+                        detail, null, step, escalations);
+            }
+            if ("goal_reached".equalsIgnoreCase(parsed.actionKind)
+                    && ("VERIFIED".equals(execStatus) || "SATISFIED".equals(execStatus)
+                    || "UNVERIFIED".equals(execStatus))) {
+                return new Result("VERIFIED".equals(execStatus) ? Status.VERIFIED : Status.SATISFIED,
+                        detail, null, step, escalations);
             }
             if ("give_up".equalsIgnoreCase(parsed.actionKind)) {
                 return new Result(Status.FAILED, detail, "give_up", step, escalations);
@@ -173,6 +181,21 @@ final class UiStepRunner {
             lastOutcome = execStatus + (reason != null ? " (" + reason + ")" : "") + ": " + detail;
         }
         return new Result(Status.NEEDS_USER, "reached step limit (" + maxSteps + ")", null, maxSteps, escalations);
+    }
+
+    private static JSONObject stampObservationEpoch(JSONObject action, JSONObject obs) {
+        try {
+            JSONObject copy = new JSONObject(action.toString());
+            if (!copy.has("tree_gen") && obs.has("tree_gen")) {
+                copy.put("tree_gen", obs.getLong("tree_gen"));
+            }
+            if (!copy.has("screen_sig") && !obs.optString("screen_sig", "").isEmpty()) {
+                copy.put("screen_sig", obs.getString("screen_sig"));
+            }
+            return copy;
+        } catch (JSONException e) {
+            return action;
+        }
     }
 
     /** Cloud {@code ui_step} model backed by xAI chat completions through {@link Egress} and {@link KeyVault}. */

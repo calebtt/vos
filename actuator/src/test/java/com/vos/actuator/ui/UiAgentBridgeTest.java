@@ -2,6 +2,7 @@ package com.vos.actuator.ui;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
@@ -17,6 +18,9 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 public class UiAgentBridgeTest {
+    private static final String TEST_RFC_SEED =
+            String.join("", "GEZDGNBV", "GY3TQOJQ", "GEZDGNBV", "GY3TQOJQ");
+
     private static final VaultSealer TEST_SEALER = new VaultSealer() {
         @Override
         public byte[] seal(byte[] plain, byte[] aad) {
@@ -33,22 +37,37 @@ public class UiAgentBridgeTest {
 
     private static final class FakePlatform implements UiLoopController.Platform {
         ScreenSnapshot snap;
+        ScreenSnapshot postTapSnap;
         String lastSetTextNode;
         String lastSetTextValue;
+        long lastSetTextEpoch = -1;
         int taps;
         boolean confirmReturn = true;
+        final List<int[]> tapCoords = new ArrayList<>();
 
         @Override
         public ScreenSnapshot capture() { return snap; }
         @Override
         public boolean ownerTookOver() { return false; }
         @Override
-        public boolean tap(int x, int y) { taps++; return true; }
+        public boolean tap(int x, int y) {
+            taps++;
+            tapCoords.add(new int[]{x, y});
+            if (postTapSnap != null) {
+                snap = postTapSnap;
+            }
+            return true;
+        }
         @Override
         public boolean setText(String elementId, char[] text) {
             lastSetTextNode = elementId;
             lastSetTextValue = new String(text);
             return true;
+        }
+        @Override
+        public boolean setText(ScreenSnapshot s, UiNode node, char[] text) {
+            lastSetTextEpoch = s.captureEpoch;
+            return setText(node.id, text);
         }
         @Override
         public boolean scrollVector(int sx, int sy, int ex, int ey) { return true; }
@@ -72,27 +91,35 @@ public class UiAgentBridgeTest {
         AtomicInteger actingEnds = new AtomicInteger();
 
         OwnerVault vault = new OwnerVault(new File(tmp, "vault"), TEST_SEALER,
-                audits::add, auditWritable::get, () -> 1_700_000_000_000L);
+                audits::add, auditWritable::get, () -> 59_000L);
         VaultEntry entry = VaultEntry.builder("demo", VaultEntry.Category.LOGIN, "Demo",
                         VaultEntry.Sensitivity.LOGIN_SECRET)
                 .bindPackage("com.example.demo")
                 .publicField("username", "owner@example.com")
                 .secretField("password", "UltraSecret!77")
+                .secretField("totp_secret", TEST_RFC_SEED)
                 .build();
         vault.put(entry, "unit_test");
 
         FakePlatform plat = new FakePlatform();
         plat.snap = ScreenSnapshot.builder()
-                .treeGen(1).foregroundPackage("com.example.demo").pageTitle("Login").displaySize(1080, 2400)
+                .treeGen(1).captureEpoch(42).foregroundPackage("com.example.demo").pageTitle("Login")
+                .displaySize(1080, 2400)
                 .addNode(UiNode.builder("e1", new UiRect(100, 300, 900, 420))
-                        .windowPkg("com.example.demo").role("edit").editable(true).password(true).build())
+                        .windowPkg("com.example.demo").resourceId("com.example.demo:id/pass")
+                        .role("edit").editable(true).password(true).build())
                 .addNode(UiNode.builder("e2", new UiRect(100, 500, 900, 620))
-                        .windowPkg("com.example.demo").role("button").clickable(true).text("Continue").build())
+                        .windowPkg("com.example.demo").resourceId("com.example.demo:id/user")
+                        .role("edit").editable(true).build())
+                .addNode(UiNode.builder("e3", new UiRect(100, 700, 900, 820))
+                        .windowPkg("com.example.demo").resourceId("com.example.demo:id/otp")
+                        .role("edit").editable(true).otpHint(true).build())
                 .build();
 
         UiAgentBridge bridge = new UiAgentBridge(
                 plat, new ScreenSettler(0L), new UiSafetyGate(), vault, null,
-                "turn-1"::equals, paused::get, () -> true, auditWritable::get, audits::add,
+                t -> "turn-1".equals(t) || "turn-2".equals(t),
+                paused::get, () -> true, auditWritable::get, audits::add,
                 new UiAgentBridge.ActingHook() {
                     @Override public void started(String turnId) { actingStarts.incrementAndGet(); }
                     @Override public void ended(String turnId) { actingEnds.incrementAndGet(); }
@@ -112,12 +139,14 @@ public class UiAgentBridgeTest {
         assertEquals("OK", obs.getString("status"));
         assertEquals(1, obs.getJSONArray("vault_directory").length());
 
-        // 3. Blind vault fill injects secret into password field without leaking it in response or audit
+        // 3. Blind vault fill injects secret into password field using epoch-verified setText
         String fillRaw = bridge.execute("turn-1",
-                "{\"action\":\"fill_vault\",\"id\":\"e1\",\"ref\":\"vault://login/demo\",\"field\":\"password\"}", scope);
+                "{\"action\":\"fill_vault\",\"id\":\"e1\",\"ref\":\"vault://login/demo\",\"field\":\"password\",\"tree_gen\":1}",
+                scope);
         JSONObject fill = new JSONObject(fillRaw);
-        assertEquals("VERIFIED", fill.getString("status"));
+        assertEquals("UNVERIFIED", fill.getString("status"));
         assertEquals("UltraSecret!77", plat.lastSetTextValue);
+        assertEquals(42L, plat.lastSetTextEpoch);
         assertFalse(fillRaw.contains("UltraSecret!77"));
         for (Map<String, Object> line : audits) {
             assertFalse("audit must never contain secret", line.toString().contains("UltraSecret!77"));
@@ -125,22 +154,190 @@ public class UiAgentBridgeTest {
         assertEquals(1, actingStarts.get());
         assertEquals(1, actingEnds.get());
 
-        // 4. Anti-phishing: same vault ref on wrong package is VETOED
+        // 4. Fill PII (username) + TOTP into ordinary/OTP fields, then observe: filled values MUST NOT echo back!
+        JSONObject fillUser = new JSONObject(bridge.execute("turn-1",
+                "{\"action\":\"fill_vault\",\"id\":\"e2\",\"ref\":\"vault://login/demo\",\"field\":\"username\",\"tree_gen\":1}",
+                scope));
+        assertEquals("UNVERIFIED", fillUser.getString("status"));
+        assertEquals("owner@example.com", plat.lastSetTextValue);
+
+        JSONObject fillOtp = new JSONObject(bridge.execute("turn-1",
+                "{\"action\":\"fill_vault\",\"id\":\"e3\",\"ref\":\"vault://login/demo\",\"field\":\"totp\",\"tree_gen\":1}",
+                scope));
+        assertEquals("UNVERIFIED", fillOtp.getString("status"));
+        assertEquals("287082", plat.lastSetTextValue);
+
+        // Simulate app displaying the filled username and TOTP code back in the accessibility tree,
+        // plus a separate non-vault-filled OTP node to verify both [vault_filled] and [secure] redaction.
         plat.snap = ScreenSnapshot.builder()
-                .treeGen(2).foregroundPackage("com.evil.phish").pageTitle("Login").displaySize(1080, 2400)
+                .treeGen(2).captureEpoch(43).foregroundPackage("com.example.demo").pageTitle("Login")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e2", new UiRect(100, 500, 900, 620))
+                        .windowPkg("com.example.demo").resourceId("com.example.demo:id/user")
+                        .role("edit").editable(true).text("owner@example.com").build())
+                .addNode(UiNode.builder("e3", new UiRect(100, 700, 900, 820))
+                        .windowPkg("com.example.demo").resourceId("com.example.demo:id/otp")
+                        .role("edit").editable(true).otpHint(true).text("287082").build())
+                .addNode(UiNode.builder("e4", new UiRect(100, 860, 900, 960))
+                        .windowPkg("com.example.demo").resourceId("com.example.demo:id/manual_otp")
+                        .role("edit").editable(true).otpHint(true).text("999888").build())
+                .build();
+        String afterObs = bridge.observe("turn-1", scope);
+        assertFalse("filled PII must never echo back in observeScreen", afterObs.contains("owner@example.com"));
+        assertFalse("filled TOTP must never echo back in observeScreen", afterObs.contains("287082"));
+        assertFalse("manual OTP text must never leak in observeScreen", afterObs.contains("999888"));
+        assertTrue("vault-filled PII/TOTP slots must be redacted", afterObs.contains("[vault_filled]"));
+        assertTrue("non-vault OTP slot must be redacted as [secure]", afterObs.contains("[secure]"));
+
+        // 5. Anti-phishing: same vault ref on wrong package in a new turn is VETOED
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(3).captureEpoch(44).foregroundPackage("com.evil.phish").pageTitle("Login")
+                .displaySize(1080, 2400)
                 .addNode(UiNode.builder("e1", new UiRect(100, 300, 900, 420))
                         .windowPkg("com.evil.phish").role("edit").editable(true).password(true).build())
                 .build();
-        JSONObject phish = new JSONObject(bridge.execute("turn-1",
+        JSONObject phish = new JSONObject(bridge.execute("turn-2",
                 "{\"action\":\"fill_vault\",\"id\":\"e1\",\"ref\":\"vault://login/demo\",\"field\":\"password\"}",
                 "{\"apps\":[\"com.evil.phish\"]}"));
         assertEquals("VETOED", phish.getString("status"));
         assertEquals("scope_violation", phish.getString("reason"));
 
-        // 5. Paused mode vetoes immediately
+        // 6. Paused mode vetoes immediately
         paused.set(true);
         JSONObject p = new JSONObject(bridge.execute("turn-1", "{\"action\":\"back\"}", scope));
         assertEquals("VETOED", p.getString("status"));
         assertEquals("mode_paused", p.getString("reason"));
+    }
+
+    @Test
+    public void rejectsStaleObservationsPinnedScopeWideningAndBlockedSurfaces() throws Exception {
+        FakePlatform plat = new FakePlatform();
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(10).captureEpoch(1).foregroundPackage("com.example.app").pageTitle("Settings")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 200, 900, 300))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/wifi_switch")
+                        .role("switch").checkable(true).checked(false).text("Wi-Fi").build())
+                .build();
+
+        UiAgentBridge bridge = new UiAgentBridge(
+                plat, new ScreenSettler(0L), new UiSafetyGate(), null, null,
+                t -> t != null && t.startsWith("t"), () -> false, () -> true, () -> true,
+                line -> {}, null, () -> 500L);
+
+        // First observe pins scope to ["com.example.app"]
+        JSONObject obs = new JSONObject(bridge.observe("t1", "{\"apps\":[\"com.example.app\"]}"));
+        assertEquals("OK", obs.getString("status"));
+
+        // Widening scope on a subsequent call in the same turn is VETOED
+        JSONObject widened = new JSONObject(bridge.execute("t1",
+                "{\"action\":\"back\"}", "{\"apps\":[\"com.example.app\",\"com.example.bank\"]}"));
+        assertEquals("VETOED", widened.getString("status"));
+        assertEquals("scope_violation", widened.getString("reason"));
+
+        // Screen advances (treeGen 10 -> 11): action carrying stale tree_gen=10 fails with stale_observation
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(11).captureEpoch(2).foregroundPackage("com.example.app").pageTitle("Settings")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 200, 900, 300))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/other")
+                        .role("button").clickable(true).text("Other").build())
+                .build();
+        JSONObject stale = new JSONObject(bridge.execute("t1",
+                "{\"action\":\"tap\",\"id\":\"e1\",\"tree_gen\":10}", "{\"apps\":[\"com.example.app\"]}"));
+        assertEquals("FAILED", stale.getString("status"));
+        assertEquals("stale_observation", stale.getString("reason"));
+
+        // Observing while com.vos.actuator (ChatActivity / VaultActivity) is in foreground suppresses all nodes
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(12).captureEpoch(3).foregroundPackage("com.vos.actuator").pageTitle("VOS Vault")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(0, 0, 1080, 200))
+                        .windowPkg("com.vos.actuator").role("text").text("Private chat message").build())
+                .build();
+        String blockedObs = bridge.observe("t2", "{\"apps\":[\"com.vos.actuator\"]}");
+        assertFalse("actuator chat/vault text must never leak", blockedObs.contains("Private chat message"));
+        JSONObject bo = new JSONObject(blockedObs);
+        assertEquals("[blocked]", bo.getString("foreground_pkg"));
+        assertEquals(0, bo.getInt("element_count"));
+        assertTrue(bo.getString("observation_text").contains("[blocked_surface]"));
+    }
+
+    @Test
+    public void setToggleAndTapSeqVerifyPostStateAndRelocateByIdentity() throws Exception {
+        FakePlatform plat = new FakePlatform();
+        // Initial tree: e1 is ButtonA, e2 is ButtonB, e3 is Switch (off)
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(1).captureEpoch(1).foregroundPackage("com.example.app").pageTitle("Main")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 100, 400, 200))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/btn_a")
+                        .role("button").clickable(true).text("A").build())
+                .addNode(UiNode.builder("e2", new UiRect(100, 300, 400, 400))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/btn_b")
+                        .role("button").clickable(true).text("B").build())
+                .addNode(UiNode.builder("e3", new UiRect(100, 500, 400, 600))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/sw")
+                        .role("switch").checkable(true).checked(false).text("Bluetooth").build())
+                .build();
+
+        // After tapping A, a banner inserts e1 so B gets renumbered to e9!
+        plat.postTapSnap = ScreenSnapshot.builder()
+                .treeGen(2).captureEpoch(2).foregroundPackage("com.example.app").pageTitle("Main")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(0, 0, 1080, 80))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/banner")
+                        .role("button").clickable(true).text("Banner").build())
+                .addNode(UiNode.builder("e9", new UiRect(100, 300, 400, 400))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/btn_b")
+                        .role("button").clickable(true).text("B").build())
+                .addNode(UiNode.builder("e3", new UiRect(100, 500, 400, 600))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/sw")
+                        .role("switch").checkable(true).checked(true).text("Bluetooth").build())
+                .build();
+
+        UiAgentBridge bridge = new UiAgentBridge(
+                plat, new ScreenSettler(0L), new UiSafetyGate(), null, null,
+                t -> true, () -> false, () -> true, () -> true, line -> {}, null, () -> 500L);
+        String scope = "{\"apps\":[\"com.example.app\"]}";
+
+        // tap_seq ["e1", "e2"] must tap A (250,150), then relocate B by identity (even though it's now e9!) at (250,350)
+        JSONObject seq = new JSONObject(bridge.execute("t1",
+                "{\"action\":\"tap_seq\",\"ids\":[\"e1\",\"e2\"]}", scope));
+        assertEquals("UNVERIFIED", seq.getString("status"));
+        assertEquals(2, plat.tapCoords.size());
+        assertEquals(150, plat.tapCoords.get(0)[1]);
+        assertEquals(350, plat.tapCoords.get(1)[1]);
+
+        // set_toggle verifies post-capture checked state: flip false -> true returns VERIFIED
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(3).captureEpoch(3).foregroundPackage("com.example.app").pageTitle("Main")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e3", new UiRect(100, 500, 400, 600))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/sw")
+                        .role("switch").checkable(true).checked(false).text("Bluetooth").build())
+                .build();
+        JSONObject verifiedToggle = new JSONObject(bridge.execute("t2",
+                "{\"action\":\"set_toggle\",\"id\":\"e3\",\"on\":true}", scope));
+        assertEquals("VERIFIED", verifiedToggle.getString("status"));
+
+        // If post-capture still shows checked=false, set_toggle MUST return UNVERIFIED (oracle over confession)
+        ScreenSnapshot stuckOff = ScreenSnapshot.builder()
+                .treeGen(4).captureEpoch(4).foregroundPackage("com.example.app").pageTitle("Main")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e3", new UiRect(100, 500, 400, 600))
+                        .windowPkg("com.example.app").resourceId("com.example.app:id/sw")
+                        .role("switch").checkable(true).checked(false).text("Bluetooth").build())
+                .build();
+        plat.snap = stuckOff;
+        plat.postTapSnap = stuckOff;
+        JSONObject unverifiedToggle = new JSONObject(bridge.execute("t3",
+                "{\"action\":\"set_toggle\",\"id\":\"e3\",\"on\":true}", scope));
+        assertEquals("UNVERIFIED", unverifiedToggle.getString("status"));
+
+        // answer returns SATISFIED (never VERIFIED)
+        JSONObject ans = new JSONObject(bridge.execute("t4",
+                "{\"action\":\"answer\",\"text\":\"Done\"}", scope));
+        assertEquals("SATISFIED", ans.getString("status"));
     }
 }

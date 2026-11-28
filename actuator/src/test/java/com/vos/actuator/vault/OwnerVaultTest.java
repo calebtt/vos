@@ -104,14 +104,24 @@ public class OwnerVaultTest {
             assertEquals("Sup3r-S3cret-Pass!", new String(res.valueChars()));
         }
 
-        // Valid subdomain in Vanadium browser matches bound domain "spotify.com".
+        // Valid subdomain in Vanadium browser matches bound domain "spotify.com" on an OTP field.
         OwnerVault.FillRequest totpReq = new OwnerVault.FillRequest(
                 "vault://login/spotify", "totp", "owner_turn:t1", true, false,
                 Set.of("app.vanadium.browser"), "app.vanadium.browser", "accounts.spotify.com",
-                true, false, false);
+                true, false, false, true);
         try (OwnerVault.FillResolution res = vault.resolveForFill(totpReq)) {
             assertTrue(res.allowed);
             assertEquals("287082", new String(res.valueChars()));
+        }
+
+        // TOTP into an ordinary non-OTP editable (e.g., chat composer or search box) must be vetoed.
+        OwnerVault.FillRequest totpInChat = new OwnerVault.FillRequest(
+                "vault://login/spotify", "totp", "owner_turn:t1", true, false,
+                Set.of("com.spotify.music"), "com.spotify.music", null,
+                true, false, false, false);
+        try (OwnerVault.FillResolution res = vault.resolveForFill(totpInChat)) {
+            assertFalse(res.allowed);
+            assertEquals("blocked_area", res.vetoReason);
         }
 
         // Audit lines must NEVER contain any secret values.

@@ -27,6 +27,7 @@ public final class UiNode {
     public final boolean password;
     public final boolean secureWindow;
     public final boolean secretAutofillHint;
+    public final boolean otpHint;
     public final boolean reverseLayout;
     public final boolean rtl;
 
@@ -51,6 +52,7 @@ public final class UiNode {
         this.password = b.password;
         this.secureWindow = b.secureWindow;
         this.secretAutofillHint = b.secretAutofillHint;
+        this.otpHint = b.otpHint;
         this.reverseLayout = b.reverseLayout;
         this.rtl = b.rtl;
     }
@@ -68,9 +70,12 @@ public final class UiNode {
         return contentDesc.trim();
     }
 
-    /** Redacted label safe to send to {@code com.vos.session}: never leaks secure/password text. */
+    /**
+     * Redacted label safe to send to {@code com.vos.session}: never leaks secure-window, password,
+     * secret-autofill-hint, or OTP-field text.
+     */
     public String safeLabel() {
-        if (secureWindow || password) {
+        if (secureWindow || password || secretAutofillHint || otpHint) {
             return "[secure]";
         }
         return label();
@@ -101,6 +106,7 @@ public final class UiNode {
         private boolean password;
         private boolean secureWindow;
         private boolean secretAutofillHint;
+        private boolean otpHint;
         private boolean reverseLayout;
         private boolean rtl;
 
@@ -127,6 +133,7 @@ public final class UiNode {
         public Builder password(boolean v) { this.password = v; return this; }
         public Builder secureWindow(boolean v) { this.secureWindow = v; return this; }
         public Builder secretAutofillHint(boolean v) { this.secretAutofillHint = v; return this; }
+        public Builder otpHint(boolean v) { this.otpHint = v; return this; }
         public Builder reverseLayout(boolean v) { this.reverseLayout = v; return this; }
         public Builder rtl(boolean v) { this.rtl = v; return this; }
 

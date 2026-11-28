@@ -140,8 +140,10 @@ public final class ActuatorApp extends Application {
                     turnId -> typedChat().isOpen(turnId) || TurnService.isOpen(turnId),
                     () -> "paused".equals(ownerSettings.get("agent_mode")),
                     () -> {
+                        // TODO(§5.7): replace with verified headset-ACL / physical-panel touch <=60 s
+                        // presence source once OwnerPresence lands; fail closed when KeyguardManager is null.
                         KeyguardManager km = getSystemService(KeyguardManager.class);
-                        return km == null || !km.isKeyguardLocked();
+                        return km != null && !km.isKeyguardLocked();
                     },
                     audit::writable,
                     line -> audit.record(line),
