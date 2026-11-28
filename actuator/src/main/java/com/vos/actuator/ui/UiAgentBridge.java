@@ -332,51 +332,46 @@ public final class UiAgentBridge {
         return new TaskScope(apps, scope.effectClasses, scope.flows);
     }
 
+    /**
+     * Pure, side-effect-free redaction check:
+     * <ol>
+     *   <li>Redacts any non-empty node in the same package matching a recorded raw or
+     *       alphanumeric-normalized filled-value hash, regardless of bounds (survives scrolling,
+     *       IME resize, and row swaps across turns).
+     *   <li>During the same turn that performed the fill, also redacts the filled slot while
+     *       non-empty even if the app applies arbitrary reformatting.
+     * </ol>
+     * Never deletes records during observation, so scrolling unrelated text into an old slot never
+     * evicts the tracked hash for the displaced field.
+     */
     private boolean shouldRedactFilledNode(String turnId, UiNode n) {
         if (filledTargets.isEmpty()) {
             return false;
         }
         String text = n.text == null ? "" : n.text.trim();
-        char[] textChars = text.isEmpty() ? null : text.toCharArray();
+        if (text.isEmpty()) {
+            return false;
+        }
+        String pkg = n.windowPkg == null ? "" : n.windowPkg;
+        char[] textChars = text.toCharArray();
         try {
-            String rawHash = textChars == null ? "" : sha256Hex(textChars, false);
-            String alnumHash = textChars == null ? "" : sha256Hex(textChars, true);
-            String pkg = n.windowPkg == null ? "" : n.windowPkg;
-            Iterator<FilledTarget> it = filledTargets.iterator();
-            while (it.hasNext()) {
-                FilledTarget t = it.next();
-                if (t.matchesSlot(n)) {
-                    if (text.isEmpty()) {
-                        it.remove(); // field was cleared; no longer holds the filled value
-                        return false;
-                    }
-                    // Keep redacting whenever the raw or alphanumeric-normalized hash matches
-                    // (survives phone/card/postal reformatting) OR while the same turn is still active.
-                    if (rawHash.equals(t.rawSha256)
-                            || (!t.alnumSha256.isEmpty() && alnumHash.equals(t.alnumSha256))
-                            || t.turnId.equals(turnId)) {
-                        return true;
-                    }
-                    it.remove();
-                    return false;
+            String rawHash = sha256Hex(textChars, false);
+            String alnumHash = sha256Hex(textChars, true);
+            for (FilledTarget t : filledTargets) {
+                if (t.windowPkg.equals(pkg)
+                        && (rawHash.equals(t.rawSha256)
+                        || (!t.alnumSha256.isEmpty() && alnumHash.equals(t.alnumSha256)))) {
+                    return true;
                 }
             }
-            // Also redact any node in the same package whose text matches a recorded filled-value
-            // hash regardless of bounds — survives scrolling, IME resize, and layout shifts.
-            if (!text.isEmpty()) {
-                for (FilledTarget t : filledTargets) {
-                    if (t.windowPkg.equals(pkg)
-                            && (rawHash.equals(t.rawSha256)
-                            || (!t.alnumSha256.isEmpty() && alnumHash.equals(t.alnumSha256)))) {
-                        return true;
-                    }
+            for (FilledTarget t : filledTargets) {
+                if (t.turnId.equals(turnId) && t.matchesSlot(n)) {
+                    return true;
                 }
             }
             return false;
         } finally {
-            if (textChars != null) {
-                Arrays.fill(textChars, '\0');
-            }
+            Arrays.fill(textChars, '\0');
         }
     }
 

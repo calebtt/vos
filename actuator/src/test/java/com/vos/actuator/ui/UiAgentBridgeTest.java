@@ -429,5 +429,30 @@ public class UiAgentBridgeTest {
         assertFalse("scrolled row 2 reformatted phone must remain redacted", obsScrolled.contains("555"));
         assertFalse("scrolled row 2 reformatted phone must remain redacted", obsScrolled.contains("4567"));
         assertTrue(obsScrolled.contains("[vault_filled]"));
+
+        // Later turn ("t2"): Case 1 — form scrolls by one row so phone lands in email's exact old bounds
+        // (100,200,900,300), and Case 2 — unrelated text lands in phone's exact old bounds (100,350,900,450)
+        // while email sits at a new position (100,500,900,600). Neither filled value may leak, and
+        // the unrelated text must remain visible.
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(14).captureEpoch(5).foregroundPackage("com.example.form").pageTitle("Profile")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 200, 900, 300))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("(555) 123-4567").build())
+                .addNode(UiNode.builder("e2", new UiRect(100, 350, 900, 450))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("Public nickname").build())
+                .addNode(UiNode.builder("e3", new UiRect(100, 500, 900, 600))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("alice@example.com").build())
+                .build();
+        String obsLaterTurn = bridge.observe("t2", scope);
+        assertFalse("phone scrolled into email's old slot on later turn must stay redacted",
+                obsLaterTurn.contains("555") || obsLaterTurn.contains("4567"));
+        assertFalse("email displaced while unrelated text occupies old slot must stay redacted",
+                obsLaterTurn.contains("alice@example.com"));
+        assertTrue("unrelated field in old slot on later turn stays visible",
+                obsLaterTurn.contains("Public nickname"));
     }
 }
