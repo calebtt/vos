@@ -28,11 +28,14 @@ public final class HighRiskRedactor {
     private static final int MAX_APP_LABEL = 32;
 
     /**
-     * Matches 4–8 digit OTP-like codes with optional internal spaces/dashes/dots (e.g. "482-913",
-     * "482 913", "482913"), bounded so longer numbers (like 10-digit phones) are not captured.
+     * Matches 4–8 digit OTP-like codes with optional single internal space/dash (e.g. "482-913",
+     * "482 913", "482913"), bounded against adjacent digits, dashes, dots, slashes, or currency
+     * symbols so 10-digit phone numbers ("555-123-4567"), ISO dates ("2026-11-28"), and prices
+     * ("$12.99") are not misclassified as OTP codes.
      */
     private static final Pattern OTP_CODE_PATTERN =
-            Pattern.compile("(?<!\\d)(\\d(?:[\\s\\-.\u2010-\u2015]?\\d){3,7})(?!\\d)");
+            Pattern.compile("(?<![\\d\\-/$€£])(?<!\\d\\.)(\\d(?:[ \\-\u2010-\u2015]?\\d){3,7})(?!\\d|[\\-/]\\d|\\.\\d)");
+    private static final Pattern ISO_DATE_PATTERN = Pattern.compile("\\d{4}-\\d{2}-\\d{2}");
 
     /** One released string: its surface text and the app label it was released from (decision 32). */
     public record Released(String text, String sourceApp) {
@@ -106,6 +109,9 @@ public final class HighRiskRedactor {
         Matcher m = OTP_CODE_PATTERN.matcher(text);
         while (m.find()) {
             String raw = m.group(1).trim();
+            if (ISO_DATE_PATTERN.matcher(raw).matches()) {
+                continue;
+            }
             String norm = normalize(raw);
             if (norm.length() >= 4 && norm.length() <= 8 && seenNorm.add(norm)) {
                 out.add(new Released(raw, sourceApp));

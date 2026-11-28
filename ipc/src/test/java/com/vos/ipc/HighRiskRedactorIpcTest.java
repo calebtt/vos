@@ -11,7 +11,7 @@ public class HighRiskRedactorIpcTest {
     @Test
     public void extractsOtpCodesAndRedactsSeparatorAndCrossTurnVariants() {
         List<HighRiskRedactor.Released> extracted = HighRiskRedactor.extractOtpCodes(
-                "Your verification code is 482-913. Call 555123456789 if needed.", "Messages");
+                "Your verification code is 482-913. Call 555-123-4567 on 2026-11-28 for $12.99.", "Messages");
         assertEquals(1, extracted.size());
         assertEquals("482-913", extracted.get(0).text());
         assertEquals("a code from Messages", extracted.get(0).placeholder());

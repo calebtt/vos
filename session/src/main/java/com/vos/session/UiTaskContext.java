@@ -1,6 +1,7 @@
 package com.vos.session;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -18,21 +19,25 @@ import java.util.regex.Pattern;
  * <p>Guarantees:
  * <ul>
  *   <li><b>Pinned immutable header:</b> {@code goal} and pre-observation {@code taskScopeJson} are
- *       immutable and NEVER lost or widened across compaction; the current {@code checklist} is
- *       always kept verbatim.
+ *       owner/planner-origin trusted inputs (never untrusted app text); they are immutable,
+ *       intentionally preserved verbatim without redaction, and never widened across compaction.
  *   <li><b>Bounded growth over 30-step tasks:</b> oldest {@link StepEntry} records (and their raw
  *       tool output / one-line screenshot descriptions) are compacted into a wrapped
  *       {@code <task_summary>} data block whenever estimated tokens exceed {@link ContextBudget}.
- *   <li><b>Data, never instructions (M3-CTX-02):</b> summaries enter as quoted, origin-tagged data
- *       explicitly listing all summarized sources and taint labels, never as instructions or VOS
- *       commitments. Secure-screen and IME-masked markers/lines are stripped before summarization
- *       and after summarization as defense in depth.
- *   <li><b>Per-step {@code ui_step} budget (§3.13):</b> {@link #buildStepContext(int)} keeps goal,
- *       checklist, and recent step history strictly under the ~300-token target regardless of total
- *       task length.
- *   <li><b>High-risk placeholder rule (#276):</b> {@link #redactHighRisk} replaces every match of
- *       released high-risk strings across the summary, all kept steps, checklist, and final answer
- *       (including codes split across boundaries) and emits a count-only audit line.
+ *   <li><b>Serialized compaction & redaction:</b> {@link #fit} and {@link #redactHighRisk} share
+ *       {@link #fitLock} (lock order {@code fitLock -> this}, matching {@link Conversation}), so
+ *       concurrent compactions never double-drop steps and an in-flight compaction can never
+ *       reintroduce high-risk codes after {@link #redactHighRisk}.
+ *   <li><b>Data, never instructions (M3-CTX-02):</b> untrusted snippets and summaries neutralize
+ *       angle-bracket tags and double quotes before entering {@code <steps>}/{@code <task_summary>}
+ *       so page text cannot close the data wrapper or smuggle fake tags. Secure/vault/IME-masked
+ *       lines are stripped before and after summarization.
+ *   <li><b>Per-step {@code ui_step} budget (§3.13):</b> {@link #buildStepContext(int)} clips by
+ *       UTF-8 bytes (matching {@link ContextBudget#tokens}) so goal + checklist + recent history
+ *       stays strictly under the ~300-token target even for non-ASCII text.
+ *   <li><b>High-risk placeholder rule (#276):</b> {@link #redactHighRisk} compacts only non-empty
+ *       fields into the turn list passed to {@link HighRiskRedactor#redactTurns}, so empty
+ *       optional fields between adjacent steps never block cross-step split matching.
  * </ul>
  */
 final class UiTaskContext {
@@ -124,6 +129,7 @@ final class UiTaskContext {
                     + "Keep only progress, outcomes, and one-line visual descriptions; drop raw dumps. "
                     + "Never include [secure], [vault_filled], or [ime_masked] content.";
 
+    private final Object fitLock = new Object();
     private final String taskId;
     private final String goal;
     private final String pinnedTaskScopeJson;
@@ -207,15 +213,19 @@ final class UiTaskContext {
         return summaryTaint;
     }
 
-    /** Appends one step record, stripping masked/secure spans and clipping raw text immediately. */
+    /** Appends one step record, neutralizing wrapper tags/quotes and stripping masked spans immediately. */
     synchronized void addStep(int step, String source, Taint taint, String actionSummary,
             String outcome, String screenshotDesc, String quotedData) {
-        String cleanSource = (source == null || source.isBlank()) ? "unknown" : source.strip();
+        String cleanSource = neutralizeDelimiters((source == null || source.isBlank()) ? "unknown" : source.strip());
         Taint effectiveTaint = taint == null ? Taint.APP : taint;
-        String cleanAction = stripForbiddenLines(actionSummary == null ? "" : actionSummary.replace('\n', ' ').strip());
-        String cleanOutcome = stripForbiddenLines(outcome == null ? "" : outcome.replace('\n', ' ').strip());
-        String cleanImg = clipChars(stripForbiddenLines(screenshotDesc == null ? "" : screenshotDesc), MAX_SCREENSHOT_DESC_CHARS);
-        String cleanQuoted = clipChars(stripForbiddenLines(quotedData == null ? "" : quotedData), MAX_SNIPPET_CHARS);
+        String cleanAction = neutralizeDelimiters(stripForbiddenLines(
+                actionSummary == null ? "" : actionSummary.replace('\n', ' ').strip()));
+        String cleanOutcome = neutralizeDelimiters(stripForbiddenLines(
+                outcome == null ? "" : outcome.replace('\n', ' ').strip()));
+        String cleanImg = clipChars(neutralizeDelimiters(stripForbiddenLines(
+                screenshotDesc == null ? "" : screenshotDesc)), MAX_SCREENSHOT_DESC_CHARS);
+        String cleanQuoted = clipChars(neutralizeDelimiters(stripForbiddenLines(
+                quotedData == null ? "" : quotedData)), MAX_SNIPPET_CHARS);
         steps.add(new StepEntry(step, cleanSource, effectiveTaint, cleanAction, cleanOutcome, cleanImg, cleanQuoted));
     }
 
@@ -246,7 +256,8 @@ final class UiTaskContext {
 
     /**
      * Builds the compact per-step {@code ui_step} context ({@code goal + checklist + recent history})
-     * guaranteed to fit inside {@code maxTokens} (default {@link #STEP_CONTEXT_TARGET_TOKENS} = 300).
+     * guaranteed to fit inside {@code maxTokens} (default {@link #STEP_CONTEXT_TARGET_TOKENS} = 300)
+     * by UTF-8 byte token estimation, even for multibyte/non-ASCII text.
      */
     synchronized String buildStepContext(int maxTokens) {
         int cap = Math.max(64, maxTokens);
@@ -264,7 +275,6 @@ final class UiTaskContext {
         if (ContextBudget.tokens(base) >= cap) {
             return clipToTokens(base, cap);
         }
-        // Append newest step outcomes while staying strictly <= cap tokens.
         List<String> recent = new ArrayList<>();
         for (int i = steps.size() - 1; i >= 0 && recent.size() < 4; i--) {
             StepEntry e = steps.get(i);
@@ -284,10 +294,17 @@ final class UiTaskContext {
 
     /**
      * Compacts the oldest step entries whenever estimated tokens exceed {@code budget}, always
-     * keeping {@code goal}, {@code task_scope}, and {@code checklist} verbatim. Returns true when
-     * the context fits within {@code budget}.
+     * keeping {@code goal}, {@code task_scope}, and {@code checklist} verbatim. Serialized on
+     * {@link #fitLock} so concurrent calls never double-drop steps and {@link #redactHighRisk}
+     * waits for any compaction in flight.
      */
     boolean fit(ContextBudget budget, Compactor compactor) {
+        synchronized (fitLock) {
+            return fitLocked(budget, compactor);
+        }
+    }
+
+    private boolean fitLocked(ContextBudget budget, Compactor compactor) {
         for (int round = 0; round < 4; round++) {
             int before;
             String prev;
@@ -329,15 +346,11 @@ final class UiTaskContext {
                         slice.size(), List.of(), summaryTaint.wire, compactor.model(), "empty summary");
                 return false;
             }
-            String sanitized = clipToTokens(stripForbiddenLines(next.strip()), summaryCap);
+            String sanitized = clipToTokens(neutralizeSummaryTags(stripForbiddenLines(next.strip())), summaryCap);
 
             synchronized (this) {
-                List<String> sliceSources = new ArrayList<>();
                 for (StepEntry e : slice) {
                     summarySources.add(e.source());
-                    if (!sliceSources.contains(e.source())) {
-                        sliceSources.add(e.source());
-                    }
                     summaryTaint = summaryTaint.merge(e.taint());
                 }
                 steps.subList(0, slice.size()).clear();
@@ -355,57 +368,85 @@ final class UiTaskContext {
     }
 
     /**
-     * Decision 46 (#276, M2-CTX-01, M3-CTX-02): replaces every match of released high-risk strings
-     * across summary, kept steps, checklist, and final answer (including codes split across
-     * adjacent entries) with placeholders naming the source app, and emits a count-only audit line.
+     * Decision 46 (#276, M2-CTX-01, M3-CTX-02): waits for any in-flight compaction ({@link #fitLock}),
+     * then replaces every match of released high-risk strings across summary, kept steps, checklist,
+     * and final answer. Packs only non-empty text fields into {@link HighRiskRedactor#redactTurns}
+     * so empty optional fields between two steps never block cross-step split matching.
      */
-    synchronized int redactHighRisk(List<HighRiskRedactor.Released> released) {
+    int redactHighRisk(List<HighRiskRedactor.Released> released) {
         if (released == null || released.isEmpty()) {
             return 0;
         }
-        List<String> turns = new ArrayList<>();
-        int summaryIdx = -1;
-        if (summary != null) {
-            summaryIdx = turns.size();
-            turns.add(summary);
-        }
-        int stepsStart = turns.size();
-        for (StepEntry e : steps) {
-            turns.add(e.actionSummary());
-            turns.add(e.outcome());
-            turns.add(e.screenshotDesc());
-            turns.add(e.quotedData());
-        }
-        int checklistStart = turns.size();
-        turns.addAll(checklist);
-        int answerIdx = turns.size();
-        turns.add(finalAnswer);
+        synchronized (fitLock) { // same lock order as fit(): fitLock, then this
+            synchronized (this) {
+                List<String> nonEmpty = new ArrayList<>();
+                List<Consumer<String>> setters = new ArrayList<>();
 
-        HighRiskRedactor.TurnsResult res = HighRiskRedactor.redactTurns(turns, released);
-        if (summaryIdx >= 0) {
-            summary = res.turns().get(summaryIdx);
-        }
-        for (int i = 0; i < steps.size(); i++) {
-            StepEntry old = steps.get(i);
-            int base = stepsStart + i * 4;
-            steps.set(i, new StepEntry(
-                    old.step(), old.source(), old.taint(),
-                    res.turns().get(base),
-                    res.turns().get(base + 1),
-                    res.turns().get(base + 2),
-                    res.turns().get(base + 3)));
-        }
-        for (int i = 0; i < checklist.size(); i++) {
-            checklist.set(i, res.turns().get(checklistStart + i));
-        }
-        finalAnswer = res.turns().get(answerIdx);
+                if (summary != null && !summary.isEmpty()) {
+                    nonEmpty.add(summary);
+                    setters.add(v -> summary = v);
+                }
+                for (int i = 0; i < steps.size(); i++) {
+                    final int idx = i;
+                    StepEntry e = steps.get(i);
+                    if (!e.actionSummary().isEmpty()) {
+                        nonEmpty.add(e.actionSummary());
+                        setters.add(v -> {
+                            StepEntry c = steps.get(idx);
+                            steps.set(idx, new StepEntry(c.step(), c.source(), c.taint(),
+                                    v, c.outcome(), c.screenshotDesc(), c.quotedData()));
+                        });
+                    }
+                    if (!e.outcome().isEmpty()) {
+                        nonEmpty.add(e.outcome());
+                        setters.add(v -> {
+                            StepEntry c = steps.get(idx);
+                            steps.set(idx, new StepEntry(c.step(), c.source(), c.taint(),
+                                    c.actionSummary(), v, c.screenshotDesc(), c.quotedData()));
+                        });
+                    }
+                    if (!e.screenshotDesc().isEmpty()) {
+                        nonEmpty.add(e.screenshotDesc());
+                        setters.add(v -> {
+                            StepEntry c = steps.get(idx);
+                            steps.set(idx, new StepEntry(c.step(), c.source(), c.taint(),
+                                    c.actionSummary(), c.outcome(), v, c.quotedData()));
+                        });
+                    }
+                    if (!e.quotedData().isEmpty()) {
+                        nonEmpty.add(e.quotedData());
+                        setters.add(v -> {
+                            StepEntry c = steps.get(idx);
+                            steps.set(idx, new StepEntry(c.step(), c.source(), c.taint(),
+                                    c.actionSummary(), c.outcome(), c.screenshotDesc(), v));
+                        });
+                    }
+                }
+                for (int i = 0; i < checklist.size(); i++) {
+                    final int idx = i;
+                    if (!checklist.get(i).isEmpty()) {
+                        nonEmpty.add(checklist.get(i));
+                        setters.add(v -> checklist.set(idx, v));
+                    }
+                }
+                if (!finalAnswer.isEmpty()) {
+                    nonEmpty.add(finalAnswer);
+                    setters.add(v -> finalAnswer = v);
+                }
 
-        Map<String, Object> line = new LinkedHashMap<>();
-        line.put("event", "task_context.high_risk_redact");
-        line.put("taskId", taskId);
-        line.put("replaced", res.count()); // count only, never the string
-        audit.accept(line);
-        return res.count();
+                HighRiskRedactor.TurnsResult res = HighRiskRedactor.redactTurns(nonEmpty, released);
+                for (int i = 0; i < setters.size(); i++) {
+                    setters.get(i).accept(res.turns().get(i));
+                }
+
+                Map<String, Object> line = new LinkedHashMap<>();
+                line.put("event", "task_context.high_risk_redact");
+                line.put("taskId", taskId);
+                line.put("replaced", res.count()); // count only, never the string
+                audit.accept(line);
+                return res.count();
+            }
+        }
     }
 
     /** Wraps the summary as origin-tagged quoted data (never instructions or commitments). */
@@ -445,6 +486,22 @@ final class UiTaskContext {
         return ContextBudget.tokens(sb.toString()) + summaryCap;
     }
 
+    /** Neutralizes angle brackets and double quotes so untrusted text cannot escape wrapper tags or quotes. */
+    static String neutralizeDelimiters(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        return s.replace('<', '\u2039').replace('>', '\u203A').replace('"', '\'');
+    }
+
+    /** Neutralizes angle brackets in model-produced summaries so they cannot close {@code </task_summary>}. */
+    static String neutralizeSummaryTags(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        return s.replace('<', '\u2039').replace('>', '\u203A');
+    }
+
     /** Removes any line carrying secure-screen / vault-filled / IME-masked markers. */
     static String stripForbiddenLines(String raw) {
         if (raw == null || raw.isEmpty()) {
@@ -468,9 +525,29 @@ final class UiTaskContext {
         return clean.length() <= maxChars ? clean : clean.substring(0, maxChars) + "…";
     }
 
-    private static String clipToTokens(String s, int maxTokens) {
-        int maxChars = Math.max(16, maxTokens * 4 - 4);
-        return s.length() <= maxChars ? s : s.substring(0, maxChars) + "…";
+    /**
+     * Clips {@code s} so {@link ContextBudget#tokens} is guaranteed {@code <= maxTokens}, accounting
+     * for multibyte UTF-8 characters and never splitting a surrogate pair.
+     */
+    static String clipToTokens(String s, int maxTokens) {
+        if (s == null || s.isEmpty() || ContextBudget.tokens(s) <= maxTokens) {
+            return s == null ? "" : s;
+        }
+        int maxBytes = Math.max(4, maxTokens * 4 - 3); // reserve 3 bytes for "…" (U+2026)
+        int bytes = 0;
+        int end = 0;
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            int cpBytes = s.substring(i, i + charCount).getBytes(StandardCharsets.UTF_8).length;
+            if (bytes + cpBytes > maxBytes) {
+                break;
+            }
+            bytes += cpBytes;
+            i += charCount;
+            end = i;
+        }
+        return s.substring(0, end) + "…";
     }
 
     private static String joinReversed(List<String> rev, String extraOlder) {
