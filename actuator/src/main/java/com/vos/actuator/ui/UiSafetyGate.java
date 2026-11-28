@@ -34,6 +34,30 @@ public final class UiSafetyGate {
             "com.vos.actuator",
             "com.vos.session");
 
+    /**
+     * Baseline sensitive packages (authenticators, password managers, wallets, major finance apps)
+     * treated as secure windows for tree redaction and commit announcements until Tier F {@code F5}
+     * exposes arbitrary window {@code FLAG_SECURE} bits directly.
+     */
+    public static final Set<String> DEFAULT_SENSITIVE_PACKAGES = Set.of(
+            "com.beemdevelopment.aegis",
+            "com.google.android.apps.authenticator2",
+            "com.azure.authenticator",
+            "com.kunzisoft.keepass.free",
+            "com.kunzisoft.keepass.libre",
+            "com.x8bit.bitwarden",
+            "proton.android.pass",
+            "com.google.android.apps.walletnfcrel",
+            "com.paypal.android.p2pmobile",
+            "com.venmo",
+            "com.squareup.cash",
+            "com.chase.sig.android",
+            "com.infonow.bofa",
+            "com.wf.wellsfargomobile",
+            "com.fidelity.android",
+            "com.schwab.mobile",
+            "com.coinbase.android");
+
     /** System UI activity/title hints for keyguard / bouncer / credential prompts. */
     private static final Pattern BLOCKED_TITLES = Pattern.compile(
             "(?i)\\b(lock screen|enter pin|enter password|confirm your pin|biometric|security & privacy)\\b");

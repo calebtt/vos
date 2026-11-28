@@ -340,4 +340,76 @@ public class UiAgentBridgeTest {
                 "{\"action\":\"answer\",\"text\":\"Done\"}", scope));
         assertEquals("SATISFIED", ans.getString("status"));
     }
+
+    @Test
+    public void sharedResourceIdRowsAndReformattedValuesStayRedactedAndClockTickIsNotStale() throws Exception {
+        File tmp = Files.createTempDirectory("vos-bridge-shared-id").toFile();
+        OwnerVault vault = new OwnerVault(new File(tmp, "vault"), TEST_SEALER,
+                line -> {}, () -> true, () -> 59_000L);
+        VaultEntry profile = VaultEntry.builder("home", VaultEntry.Category.PROFILE, "Home",
+                        VaultEntry.Sensitivity.PII)
+                .publicField("email", "alice@example.com")
+                .publicField("phone", "5551234567")
+                .build();
+        vault.put(profile, "unit_test");
+
+        FakePlatform plat = new FakePlatform();
+        // Two form rows sharing the EXACT SAME resourceId "@id/edit_text" at different bounds!
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(10).captureEpoch(1).foregroundPackage("com.example.form").pageTitle("Profile")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 200, 900, 300))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).build())
+                .addNode(UiNode.builder("e2", new UiRect(100, 350, 900, 450))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).build())
+                .build();
+
+        UiAgentBridge bridge = new UiAgentBridge(
+                plat, new ScreenSettler(0L), new UiSafetyGate(), vault, null,
+                t -> true, () -> false, () -> true, () -> true, line -> {}, null, () -> 500L);
+        String scope = "{\"apps\":[\"com.example.form\"]}";
+
+        // Observe first at treeGen=10
+        assertEquals("OK", new JSONObject(bridge.observe("t1", scope)).getString("status"));
+
+        // Non-structural treeGen bump (10 -> 11, same screen_sig & same node identity) MUST NOT fail stale!
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(11).captureEpoch(2).foregroundPackage("com.example.form").pageTitle("Profile")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 200, 900, 300))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).build())
+                .addNode(UiNode.builder("e2", new UiRect(100, 350, 900, 450))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).build())
+                .build();
+
+        // Fill BOTH rows sharing @id/edit_text (carrying tree_gen=10 from observe)
+        assertEquals("UNVERIFIED", new JSONObject(bridge.execute("t1",
+                "{\"action\":\"fill_vault\",\"id\":\"e1\",\"ref\":\"vault://profile/home\",\"field\":\"email\",\"tree_gen\":10}",
+                scope)).getString("status"));
+        assertEquals("UNVERIFIED", new JSONObject(bridge.execute("t1",
+                "{\"action\":\"fill_vault\",\"id\":\"e2\",\"ref\":\"vault://profile/home\",\"field\":\"phone\",\"tree_gen\":10}",
+                scope)).getString("status"));
+
+        // App echoes email verbatim AND reformats phone to "(555) 123-4567"
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(12).captureEpoch(3).foregroundPackage("com.example.form").pageTitle("Profile")
+                .displaySize(1080, 2400)
+                .addNode(UiNode.builder("e1", new UiRect(100, 200, 900, 300))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("alice@example.com").build())
+                .addNode(UiNode.builder("e2", new UiRect(100, 350, 900, 450))
+                        .windowPkg("com.example.form").resourceId("com.example.form:id/edit_text")
+                        .role("edit").editable(true).text("(555) 123-4567").build())
+                .build();
+
+        String obsAfter = bridge.observe("t1", scope);
+        assertFalse("row 1 email must remain redacted", obsAfter.contains("alice@example.com"));
+        assertFalse("row 2 reformatted phone must remain redacted", obsAfter.contains("555"));
+        assertFalse("row 2 reformatted phone must remain redacted", obsAfter.contains("4567"));
+        assertTrue(obsAfter.contains("[vault_filled]"));
+    }
 }

@@ -2,6 +2,8 @@ package com.vos.actuator.ui;
 
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -53,7 +55,7 @@ public final class UiAgentBridge {
         void ended(String turnId);
     }
 
-    private record ObservedEpoch(long treeGen, String screenSig) { }
+    private record ObservedEpoch(long treeGen, String screenSig, ScreenSnapshot snap) { }
 
     private record NodeIdentity(int windowId, String windowPkg, String resourceId,
             String role, UiRect bounds, String safeLabel) {
@@ -62,44 +64,50 @@ public final class UiAgentBridge {
                     n.resourceId == null ? "" : n.resourceId, n.role, n.bounds, n.safeLabel());
         }
 
+        boolean matches(UiNode c) {
+            if (c == null || !c.visible || !c.enabled) {
+                return false;
+            }
+            String cPkg = c.windowPkg == null ? "" : c.windowPkg;
+            if (!windowPkg.equals(cPkg) || !role.equals(c.role)) {
+                return false;
+            }
+            if (!resourceId.isEmpty() && !resourceId.equals(c.resourceId)) {
+                return false;
+            }
+            if (!bounds.equals(c.bounds)) {
+                return false;
+            }
+            return !resourceId.isEmpty() || safeLabel.equals(c.safeLabel());
+        }
+
         UiNode relocate(ScreenSnapshot snap) {
             if (snap == null) {
                 return null;
             }
             for (UiNode c : snap.nodes) {
-                if (!c.visible || !c.enabled) {
-                    continue;
+                if (matches(c)) {
+                    return c;
                 }
-                String cPkg = c.windowPkg == null ? "" : c.windowPkg;
-                if (!windowPkg.equals(cPkg) || !role.equals(c.role)) {
-                    continue;
-                }
-                if (!resourceId.isEmpty() && !resourceId.equals(c.resourceId)) {
-                    continue;
-                }
-                if (!bounds.equals(c.bounds)) {
-                    continue;
-                }
-                if (resourceId.isEmpty() && !safeLabel.equals(c.safeLabel())) {
-                    continue;
-                }
-                return c;
             }
             return null;
         }
     }
 
-    private record FilledTarget(String windowPkg, String resourceId, String role,
-            UiRect bounds, String valueSha256) {
+    /**
+     * Tracks a vault-filled input slot by BOTH {@code resourceId} (when present) AND {@code bounds}
+     * so forms reusing the same {@code @id/edit_text} across multiple rows never collide or drop
+     * earlier rows. Keeps SHA-256 hashes only (raw + alphanumeric-only for reformatted phone/card
+     * fields) and never holds plaintext.
+     */
+    private record FilledTarget(String turnId, String windowPkg, String resourceId, String role,
+            UiRect bounds, String rawSha256, String alnumSha256) {
         boolean matchesSlot(UiNode n) {
             String pkg = n.windowPkg == null ? "" : n.windowPkg;
-            if (!windowPkg.equals(pkg) || !role.equals(n.role)) {
+            if (!windowPkg.equals(pkg) || !role.equals(n.role) || !bounds.equals(n.bounds)) {
                 return false;
             }
-            if (!resourceId.isEmpty()) {
-                return resourceId.equals(n.resourceId);
-            }
-            return bounds.equals(n.bounds);
+            return resourceId.isEmpty() || resourceId.equals(n.resourceId);
         }
     }
 
@@ -177,11 +185,11 @@ public final class UiAgentBridge {
             AppMemory.LookupResult hints = (appMemory == null || blockedSurface)
                     ? null : appMemory.lookup(snap.foregroundPackage, snap.signature);
             List<VaultEntry.Handle> handles = vault == null ? List.of() : vault.listDirectory();
-            Predicate<UiNode> redactor = this::shouldRedactFilledNode;
+            Predicate<UiNode> redactor = n -> shouldRedactFilledNode(turnId, n);
             String payload = UiActionCodec.encodeObservation(
                     snap, st, allowed, hints, handles, redactor, blockedSurface);
 
-            putBounded(lastObserved, turnId, new ObservedEpoch(snap.treeGen, snap.signature.hash));
+            putBounded(lastObserved, turnId, new ObservedEpoch(snap.treeGen, snap.signature.hash, snap));
 
             Map<String, Object> line = new LinkedHashMap<>();
             line.put("event", "ui.observe");
@@ -253,19 +261,53 @@ public final class UiAgentBridge {
     }
 
     private String checkFreshness(String turnId, UiAction action, ScreenSnapshot live) {
-        if (action.expectedTreeGen != null && live.treeGen != action.expectedTreeGen) {
-            return "tree_gen changed (" + action.expectedTreeGen + " -> " + live.treeGen + ")";
-        }
         if (action.expectedScreenSig != null && !live.signature.hash.equals(action.expectedScreenSig)) {
             return "screen_sig changed (" + action.expectedScreenSig + " -> " + live.signature.hash + ")";
         }
-        if (action.referencesElementId() && action.expectedTreeGen == null && action.expectedScreenSig == null) {
-            ObservedEpoch obs = lastObserved.get(turnId);
-            if (obs != null && (live.treeGen != obs.treeGen || !live.signature.hash.equals(obs.screenSig))) {
+        ObservedEpoch obs = lastObserved.get(turnId);
+        if (action.expectedTreeGen != null && live.treeGen != action.expectedTreeGen) {
+            // A non-structural treeGen bump (e.g. an unrelated animation tick) is harmless ONLY IF
+            // screen_sig is unchanged AND any referenced target node at elementId still has the exact
+            // same identity as in the observed snapshot.
+            if (obs == null || !live.signature.hash.equals(obs.screenSig)
+                    || !targetIdentityPreserved(action, obs.snap, live)) {
+                return "tree_gen changed (" + action.expectedTreeGen + " -> " + live.treeGen + ")";
+            }
+        }
+        if (action.referencesElementId() && action.expectedTreeGen == null && action.expectedScreenSig == null
+                && obs != null && (live.treeGen != obs.treeGen || !live.signature.hash.equals(obs.screenSig))) {
+            if (!live.signature.hash.equals(obs.screenSig)
+                    || !targetIdentityPreserved(action, obs.snap, live)) {
                 return "screen changed since last observeScreen (gen " + obs.treeGen + " -> " + live.treeGen + ")";
             }
         }
         return null;
+    }
+
+    private static boolean targetIdentityPreserved(UiAction action, ScreenSnapshot observed, ScreenSnapshot live) {
+        if (observed == null) {
+            return false;
+        }
+        if (action.elementId != null) {
+            UiNode before = observed.nodeById(action.elementId);
+            UiNode after = live.nodeById(action.elementId);
+            if (before == null || after == null || !NodeIdentity.of(before).matches(after)) {
+                return false;
+            }
+        }
+        for (String id : action.elementIds) {
+            UiNode before = observed.nodeById(id);
+            UiNode after = live.nodeById(id);
+            if (before == null || after == null || !NodeIdentity.of(before).matches(after)) {
+                return false;
+            }
+        }
+        for (UiAction sub : action.batch) {
+            if (!targetIdentityPreserved(sub, observed, live)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private TaskScope resolvePinnedScope(String turnId, TaskScope requested) {
@@ -290,38 +332,51 @@ public final class UiAgentBridge {
         return new TaskScope(apps, scope.effectClasses, scope.flows);
     }
 
-    private boolean shouldRedactFilledNode(UiNode n) {
+    private boolean shouldRedactFilledNode(String turnId, UiNode n) {
         if (filledTargets.isEmpty()) {
             return false;
         }
         String text = n.text == null ? "" : n.text.trim();
-        String textHash = text.isEmpty() ? "" : sha256Hex(text);
-        Iterator<FilledTarget> it = filledTargets.iterator();
-        while (it.hasNext()) {
-            FilledTarget t = it.next();
-            if (t.matchesSlot(n)) {
-                if (text.isEmpty()) {
-                    it.remove(); // field was cleared; no longer holds the filled value
+        char[] textChars = text.isEmpty() ? null : text.toCharArray();
+        try {
+            String rawHash = textChars == null ? "" : sha256Hex(textChars, false);
+            String alnumHash = textChars == null ? "" : sha256Hex(textChars, true);
+            Iterator<FilledTarget> it = filledTargets.iterator();
+            while (it.hasNext()) {
+                FilledTarget t = it.next();
+                if (t.matchesSlot(n)) {
+                    if (text.isEmpty()) {
+                        it.remove(); // field was cleared; no longer holds the filled value
+                        return false;
+                    }
+                    // Keep redacting whenever the raw or alphanumeric-normalized hash matches
+                    // (survives phone/card/postal reformatting) OR while the same turn is still active.
+                    if (rawHash.equals(t.rawSha256)
+                            || (!t.alnumSha256.isEmpty() && alnumHash.equals(t.alnumSha256))
+                            || t.turnId.equals(turnId)) {
+                        return true;
+                    }
+                    it.remove();
                     return false;
                 }
-                if (textHash.equals(t.valueSha256)) {
-                    return true;
-                }
-                // Text changed to something else; stop redacting this slot.
-                it.remove();
-                return false;
+            }
+            return false;
+        } finally {
+            if (textChars != null) {
+                Arrays.fill(textChars, '\0');
             }
         }
-        return false;
     }
 
-    private void recordFilledTarget(UiNode n, String valueSha256) {
+    private void recordFilledTarget(String turnId, UiNode n, String rawSha256, String alnumSha256) {
         FilledTarget ft = new FilledTarget(
+                turnId == null ? "" : turnId,
                 n.windowPkg == null ? "" : n.windowPkg,
                 n.resourceId == null ? "" : n.resourceId,
                 n.role,
                 n.bounds,
-                valueSha256);
+                rawSha256,
+                alnumSha256);
         filledTargets.removeIf(existing -> existing.matchesSlot(n));
         if (filledTargets.size() >= MAX_FILLED_TARGETS) {
             filledTargets.remove(0);
@@ -495,8 +550,8 @@ public final class UiAgentBridge {
                         "act_seq lost screen at step " + done, null);
             }
             if (i > 0 && !live.signature.hash.equals(startSig)) {
-                return auditAndReturn(turnId, actId, "FAILED", "stale_observation",
-                        "act_seq stopped: screen changed at step " + i, null);
+                return auditAndReturn(turnId, actId, "UNVERIFIED", null,
+                        "act_seq stopped early after screen changed at step " + i, null);
             }
             UiAction sub = action.batch.get(i);
             NodeIdentity ident = identities.get(i);
@@ -577,13 +632,14 @@ public final class UiAgentBridge {
                 return auditAndReturn(turnId, actId, "VETOED", "needs_confirmation", v.detail(), v);
             }
             char[] secret = res.valueChars();
-            String valueHash = secret == null ? "" : sha256Hex(new String(secret).trim());
             try {
+                String rawHash = secret == null ? "" : sha256Hex(secret, false);
+                String alnumHash = secret == null ? "" : sha256Hex(secret, true);
                 boolean ok = platform.setText(snap, n, secret);
                 if (ok) {
-                    // Remember target slot + SHA-256 hash (never plaintext) so subsequent
-                    // observeScreen calls redact the filled text as [vault_filled].
-                    recordFilledTarget(n, valueHash);
+                    // Remember target slot + SHA-256 hashes (never plaintext or String copies)
+                    // so subsequent observeScreen calls redact the filled text as [vault_filled].
+                    recordFilledTarget(turnId, n, rawHash, alnumHash);
                 }
                 return auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
                         ok ? "filled " + action.vaultRef + "#" + action.vaultField + " [redacted]"
@@ -608,9 +664,33 @@ public final class UiAgentBridge {
         map.put(key, value);
     }
 
-    private static String sha256Hex(String s) {
+    /** Hashes {@code chars} directly via UTF-8 byte buffer (never allocates a plaintext String) and wipes buffers. */
+    private static String sha256Hex(char[] chars, boolean alnumOnly) {
+        if (chars == null || chars.length == 0) {
+            return "";
+        }
+        int start = 0;
+        int end = chars.length;
+        while (start < end && Character.isWhitespace(chars[start])) start++;
+        while (end > start && Character.isWhitespace(chars[end - 1])) end--;
+        char[] work = new char[end - start];
+        int len = 0;
+        for (int i = start; i < end; i++) {
+            char c = chars[i];
+            if (!alnumOnly || Character.isLetterOrDigit(c)) {
+                work[len++] = alnumOnly ? Character.toLowerCase(c) : c;
+            }
+        }
+        if (len == 0) {
+            Arrays.fill(work, '\0');
+            return "";
+        }
+        ByteBuffer encoded = null;
         try {
-            byte[] d = MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+            encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(work, 0, len));
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(encoded.array(), encoded.arrayOffset() + encoded.position(), encoded.remaining());
+            byte[] d = md.digest();
             StringBuilder hex = new StringBuilder(d.length * 2);
             for (byte b : d) {
                 hex.append(Character.forDigit((b >> 4) & 0xf, 16))
@@ -619,6 +699,11 @@ public final class UiAgentBridge {
             return hex.toString();
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
+        } finally {
+            Arrays.fill(work, '\0');
+            if (encoded != null && encoded.hasArray()) {
+                Arrays.fill(encoded.array(), (byte) 0);
+            }
         }
     }
 

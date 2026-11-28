@@ -36,6 +36,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Live Android bridge connecting {@link HandsService} ({@code AccessibilityService}) to
@@ -57,6 +58,14 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
             "url_bar",
             "mozac_browser_toolbar_url_view",
             "location_bar_edit_text");
+
+    private static final Set<String> OTP_TOKENS = Set.of(
+            "otp", "totp", "2fa", "onetime", "mfa");
+    private static final Pattern OTP_PHRASES = Pattern.compile(
+            "\\b(one[- ]?time|verification\\s+code|auth(?:entication)?\\s+code|security\\s+code|2fa\\s+code)\\b");
+    private static final Set<String> NON_OTP_NUMERIC_TOKENS = Set.of(
+            "zip", "postal", "postcode", "year", "age", "month", "day", "dob",
+            "birth", "cvv", "cvc", "pin", "card", "phone", "tel");
 
     private final Context appContext;
     private final Set<String> securePackages;
@@ -147,7 +156,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                         w.getId(), pkg.isEmpty() ? null : pkg, wType,
                         new UiRect(wr.left, wr.top, wr.right, wr.bottom), secureWin, w.getLayer()));
                 if (root != null) {
-                    walkNode(root, null, w.getId(), pkg, secureWin, w.isActive(), activeDomain, sb, counter);
+                    walkNode(root, null, w.getId(), pkg, secureWin, w.isActive(), false, dispH, activeDomain, sb, counter);
                 }
             }
         } else {
@@ -155,7 +164,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
             if (root != null) {
                 activePkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
                 boolean secureWin = isSecurePackage(activePkg);
-                walkNode(root, null, 0, activePkg, secureWin, true, activeDomain, sb, counter);
+                walkNode(root, null, 0, activePkg, secureWin, true, false, dispH, activeDomain, sb, counter);
             }
         }
         sb.foregroundPackage(activePkg).pageTitle(pageTitle);
@@ -170,7 +179,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
     }
 
     private void walkNode(AccessibilityNodeInfo node, String parentId, int windowId, String windowPkg,
-            boolean secureWin, boolean activeWin, String[] activeDomain,
+            boolean secureWin, boolean activeWin, boolean inWebView, int dispH, String[] activeDomain,
             ScreenSnapshot.Builder sb, int[] counter) {
         if (node == null || counter[0] >= MAX_NODES_WALKED) {
             return;
@@ -179,13 +188,19 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         Rect r = new Rect();
         node.getBoundsInScreen(r);
         String cls = node.getClassName() == null ? "" : node.getClassName().toString();
+        boolean nodeIsWebView = inWebView || cls.contains("WebView");
         String role = simplifyRole(cls, node);
         if (cls.endsWith("ProgressBar") && node.isVisibleToUser()) {
             sb.busyIndicatorVisible(true);
         }
         String resId = node.getViewIdResourceName();
         String nodeText = node.getText() == null ? "" : node.getText().toString();
-        if (activeWin && activeDomain[0] == null && UiSafetyGate.BROWSER_PACKAGES.contains(windowPkg)
+        // Extract browser domain ONLY from a visible, editable, top-toolbar browser-chrome URL bar
+        // outside any WebView subtree so web content can never spoof a trusted domain.
+        if (activeWin && !nodeIsWebView && activeDomain[0] == null
+                && UiSafetyGate.BROWSER_PACKAGES.contains(windowPkg)
+                && node.isVisibleToUser() && node.isEditable()
+                && r.top >= 0 && r.height() > 0 && r.bottom <= Math.max(dispH / 3, 400)
                 && isBrowserUrlBar(windowPkg, resId) && !nodeText.isBlank()) {
             activeDomain[0] = extractHostFromUrlBar(nodeText);
         }
@@ -216,7 +231,8 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         liveNodes.put(id, node);
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount && counter[0] < MAX_NODES_WALKED; i++) {
-            walkNode(node.getChild(i), id, windowId, windowPkg, secureWin, activeWin, activeDomain, sb, counter);
+            walkNode(node.getChild(i), id, windowId, windowPkg, secureWin, activeWin, nodeIsWebView,
+                    dispH, activeDomain, sb, counter);
         }
     }
 
@@ -334,7 +350,10 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                 || hw.contains("ranchu") || hw.contains("goldfish");
     }
 
-    /** Strictly parses a bare host from a browser URL bar string; returns null on any ambiguity. */
+    /**
+     * Strictly parses a bare HTTPS host from a browser URL bar string; rejects plaintext {@code http://},
+     * userinfo ({@code @}), non-HTTPS schemes, and ambiguous strings (returns null to fail closed).
+     */
     static String extractHostFromUrlBar(String raw) {
         if (raw == null) {
             return null;
@@ -343,11 +362,16 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         if (s.isEmpty() || s.contains(" ") || s.contains("@")) {
             return null;
         }
+        String lower = s.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://")) {
+            return null; // never bind vault logins to plaintext HTTP
+        }
+        // Vanadium/Chrome omits "https://" for HTTPS origins while keeping explicit schemes for others.
         String candidate = s.contains("://") ? s : ("https://" + s);
         try {
             URI uri = URI.create(candidate);
             String scheme = uri.getScheme();
-            if (scheme == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))) {
+            if (scheme == null || !"https".equalsIgnoreCase(scheme)) {
                 return null;
             }
             if (uri.getUserInfo() != null) {
@@ -445,19 +469,48 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
     }
 
     private static boolean hasOtpHint(AccessibilityNodeInfo n) {
-        if (!n.isEditable()) {
+        return isOtpField(
+                n.isEditable(),
+                n.getInputType(),
+                n.getMaxTextLength(),
+                n.getHintText() == null ? null : n.getHintText().toString(),
+                n.getContentDescription() == null ? null : n.getContentDescription().toString(),
+                n.getViewIdResourceName());
+    }
+
+    /**
+     * Token-boundary OTP field detector: matches explicit OTP/2FA/verification-code tokens or
+     * short numeric fields (4..8 digits) while rejecting unrelated substrings like {@code footprint_*},
+     * {@code photo_options}, or postal/ZIP/year numeric fields.
+     */
+    static boolean isOtpField(boolean editable, int inputType, int maxLen,
+            String hint, String contentDesc, String resourceId) {
+        if (!editable) {
             return false;
         }
-        int inputClass = n.getInputType() & InputType.TYPE_MASK_CLASS;
-        int maxLen = n.getMaxTextLength();
-        if (inputClass == InputType.TYPE_CLASS_NUMBER && maxLen >= 4 && maxLen <= 8) {
+        String raw = ((hint == null ? "" : hint) + " "
+                + (contentDesc == null ? "" : contentDesc) + " "
+                + (resourceId == null ? "" : resourceId));
+        // Split camelCase and non-alphanumeric separators into clean lowercase word tokens.
+        String spaced = raw.replaceAll("([a-z])([A-Z])", "$1 $2")
+                .replaceAll("[^A-Za-z0-9]+", " ")
+                .toLowerCase(Locale.ROOT)
+                .trim();
+        if (OTP_PHRASES.matcher(spaced).find()) {
             return true;
         }
-        String combined = ((n.getHintText() == null ? "" : n.getHintText().toString()) + " "
-                + (n.getContentDescription() == null ? "" : n.getContentDescription().toString()) + " "
-                + (n.getViewIdResourceName() == null ? "" : n.getViewIdResourceName())).toLowerCase(Locale.ROOT);
-        return combined.contains("otp") || combined.contains("one-time") || combined.contains("onetime")
-                || combined.contains("2fa") || combined.contains("verification code")
-                || combined.contains("auth code") || combined.contains("totp");
+        boolean hasNonOtpNumericWord = false;
+        if (!spaced.isEmpty()) {
+            for (String tok : spaced.split("\\s+")) {
+                if (OTP_TOKENS.contains(tok)) {
+                    return true;
+                }
+                if (NON_OTP_NUMERIC_TOKENS.contains(tok)) {
+                    hasNonOtpNumericWord = true;
+                }
+            }
+        }
+        int inputClass = inputType & InputType.TYPE_MASK_CLASS;
+        return inputClass == InputType.TYPE_CLASS_NUMBER && maxLen >= 4 && maxLen <= 8 && !hasNonOtpNumericWord;
     }
 }

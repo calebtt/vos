@@ -123,7 +123,7 @@ public final class ActuatorApp extends Application {
     /** Live Android Accessibility bridge for UI observation and execution. */
     synchronized AndroidScreenPlatform screenPlatform() {
         if (screenPlatform == null) {
-            screenPlatform = new AndroidScreenPlatform(this);
+            screenPlatform = new AndroidScreenPlatform(this, UiSafetyGate.DEFAULT_SENSITIVE_PACKAGES);
         }
         return screenPlatform;
     }
@@ -134,7 +134,7 @@ public final class ActuatorApp extends Application {
             uiAgentBridge = new UiAgentBridge(
                     screenPlatform(),
                     screenSettler,
-                    new UiSafetyGate(),
+                    new UiSafetyGate(UiSafetyGate.DEFAULT_SENSITIVE_PACKAGES),
                     ownerVault(),
                     appMemory(),
                     turnId -> typedChat().isOpen(turnId) || TurnService.isOpen(turnId),
