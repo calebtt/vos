@@ -454,5 +454,16 @@ public class UiAgentBridgeTest {
                 obsLaterTurn.contains("alice@example.com"));
         assertTrue("unrelated field in old slot on later turn stays visible",
                 obsLaterTurn.contains("Public nickname"));
+
+        // Filling a DIFFERENT vault field that scrolled into email's old slot (100,200,900,300)
+        // on turn t2 must NOT evict email's tracked hash while email is still on screen at (100,500,900,600).
+        assertEquals("UNVERIFIED", new JSONObject(bridge.execute("t2",
+                "{\"action\":\"fill_vault\",\"id\":\"e1\",\"ref\":\"vault://profile/home\",\"field\":\"phone\"}",
+                scope)).getString("status"));
+        String obsAfterSecondFill = bridge.observe("t2", scope);
+        assertFalse("email must stay redacted even after a new field is filled at email's old slot",
+                obsAfterSecondFill.contains("alice@example.com"));
+        assertFalse("phone must stay redacted too",
+                obsAfterSecondFill.contains("555") || obsAfterSecondFill.contains("4567"));
     }
 }

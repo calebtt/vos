@@ -384,7 +384,10 @@ public final class UiAgentBridge {
                 n.bounds,
                 rawSha256,
                 alnumSha256);
-        filledTargets.removeIf(existing -> existing.matchesSlot(n));
+        // Deduplicate only exact (slot + hash) re-fills so filling a different field that scrolled
+        // into an old slot never evicts the displaced field's hash.
+        filledTargets.removeIf(existing -> existing.matchesSlot(n)
+                && existing.rawSha256.equals(rawSha256));
         if (filledTargets.size() >= MAX_FILLED_TARGETS) {
             filledTargets.remove(0);
         }
