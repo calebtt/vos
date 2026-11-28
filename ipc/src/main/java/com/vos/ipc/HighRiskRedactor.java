@@ -28,13 +28,15 @@ public final class HighRiskRedactor {
     private static final int MAX_APP_LABEL = 32;
 
     /**
-     * Matches maximal digit-group runs separated by single spaces, dashes, dots, or slashes so we
-     * inspect the whole numeric token (e.g. rejecting 10-digit phone numbers like "555 123 4567" or
-     * "555-123-4567", ISO/slash dates, and currency amounts while keeping "G-482913", "482-913.",
-     * "482.913", and "482 913").
+     * Matches tight digit-group runs ({@code 482-913}, {@code 482.913}, {@code 482913},
+     * {@code 555-123-4567}, {@code 11/28}) or evenly chunked space-separated codes/phones
+     * ({@code 482 913}, {@code 1234 5678}, {@code 555 123 4567}) without gluing an OTP code to a
+     * nearby unrelated number like {@code "482913 10 min"} or a slash date like {@code "11/28 482913"}.
      */
-    private static final Pattern DIGIT_RUN_PATTERN =
-            Pattern.compile("\\d+(?:[ \\-.\u2010-\u2015/]\\d+)*");
+    private static final Pattern DIGIT_RUN_PATTERN = Pattern.compile(
+            "\\d{3}\\s\\d{3}\\s\\d{4}"
+                    + "|\\d{3,4}\\s\\d{3,4}(?!\\s\\d)"
+                    + "|\\d+(?:[\\-.\u2010-\u2015/]\\d+)*");
     private static final Pattern DATE_PATTERN =
             Pattern.compile("\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}");
     private static final Pattern AREA_CODE_PREFIX =

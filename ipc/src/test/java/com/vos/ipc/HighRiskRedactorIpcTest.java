@@ -17,12 +17,16 @@ public class HighRiskRedactorIpcTest {
         assertEquals("482-913", extracted.get(0).text());
         assertEquals("a code from Messages", extracted.get(0).placeholder());
 
-        // Google-style G-482913 and dot-separated 482.913 are extracted cleanly
-        List<HighRiskRedactor.Released> googleAndDot = HighRiskRedactor.extractOtpCodes(
-                "G-482913 is your Google verification code; backup 731.842.", "Messages");
-        assertEquals(2, googleAndDot.size());
-        assertEquals("482913", googleAndDot.get(0).text());
-        assertEquals("731.842", googleAndDot.get(1).text());
+        // Google-style G-482913, dot-separated 731.842, spaced 604 219, code before "10 min", and code after "11/28"
+        List<HighRiskRedactor.Released> edgeCases = HighRiskRedactor.extractOtpCodes(
+                "G-482913 is your Google code; backup 731.842; code 604 219; Code 918273 10 min left; Due 11/28 543210.",
+                "Messages");
+        assertEquals(5, edgeCases.size());
+        assertEquals("482913", edgeCases.get(0).text());
+        assertEquals("731.842", edgeCases.get(1).text());
+        assertEquals("604 219", edgeCases.get(2).text());
+        assertEquals("918273", edgeCases.get(3).text());
+        assertEquals("543210", edgeCases.get(4).text());
 
         HighRiskRedactor.Result r = HighRiskRedactor.redact(
                 "Heard 482 913, also 482913 and 482–913, but not 14829135.", extracted);
