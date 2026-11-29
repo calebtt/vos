@@ -714,27 +714,41 @@ public final class ActuatorAdapterProbe {
         if (hs == null) {
             return "hands_not_connected (enable HandsService to probe API 30+ takeScreenshot)";
         }
-        HandsService.ScreenshotProbeResult first = runOneScreenshotProbe(hs);
+        HandsService.ScreenshotProbeResult first = runOneScreenshotProbe(hs, false);
         require(first != null, "first takeScreenshot timed out");
         require(first.ok() && first.nonEmptyBuffer(),
                 "first takeScreenshot failed: err=" + first.errorCode() + " ms=" + first.elapsedMs());
 
-        // Second immediate shot measures Android's takeScreenshot rate-limit behavior (S-10 #20).
-        HandsService.ScreenshotProbeResult second = runOneScreenshotProbe(hs);
+        // Second immediate raw shot measures Android's takeScreenshot rate-limit behavior (S-10 #20).
+        HandsService.ScreenshotProbeResult second = runOneScreenshotProbe(hs, false);
         require(second != null, "second takeScreenshot timed out");
+
+        // Third paced call immediately after must return ERROR_PACED_COOLDOWN (-3) locally.
+        HandsService.ScreenshotProbeResult paced = runOneScreenshotProbe(hs, true);
+        require(paced != null && !paced.ok() && paced.errorCode() == HandsService.ERROR_PACED_COOLDOWN,
+                "expected ERROR_PACED_COOLDOWN (-3), got " + paced);
+
         return "shot1=OK(" + first.elapsedMs() + "ms," + first.width() + "x" + first.height() + ")"
                 + " shot2=" + (second.ok() ? "OK" : "ERR_" + second.errorCode())
-                + "(" + second.elapsedMs() + "ms)";
+                + "(" + second.elapsedMs() + "ms)"
+                + " paced=ERR_" + paced.errorCode() + "(wait=" + paced.elapsedMs() + "ms)";
     }
 
-    private static HandsService.ScreenshotProbeResult runOneScreenshotProbe(HandsService hs)
+    private static HandsService.ScreenshotProbeResult runOneScreenshotProbe(HandsService hs, boolean paced)
             throws InterruptedException {
         CountDownLatch latch = new CountDownLatch(1);
         final HandsService.ScreenshotProbeResult[] holder = new HandsService.ScreenshotProbeResult[1];
-        new Handler(Looper.getMainLooper()).post(() -> hs.probeTakeScreenshot(res -> {
-            holder[0] = res;
-            latch.countDown();
-        }));
+        new Handler(Looper.getMainLooper()).post(() -> {
+            java.util.function.Consumer<HandsService.ScreenshotProbeResult> cb = res -> {
+                holder[0] = res;
+                latch.countDown();
+            };
+            if (paced) {
+                hs.probeTakeScreenshotPaced(cb);
+            } else {
+                hs.probeTakeScreenshot(cb);
+            }
+        });
         if (!latch.await(5, TimeUnit.SECONDS)) {
             return null;
         }

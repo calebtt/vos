@@ -3,6 +3,7 @@ package com.vos.actuator.ui;
 import com.vos.actuator.flow.FlowTaintEngine;
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
+import com.vos.actuator.vision.TreeBlindnessAnalyzer;
 import com.vos.actuator.worklog.TakeoverController;
 import com.vos.actuator.worklog.ThermalGuard;
 import com.vos.actuator.worklog.WorkLog;
@@ -180,6 +181,7 @@ public final class UiAgentBridge {
     private final ThermalGuard thermal;
     private final Supplier<ThermalReading> thermalReading;
     private final ScrollDisplacementVerifier scrollVerifier = new ScrollDisplacementVerifier();
+    private volatile TreeBlindnessAnalyzer treeBlindnessAnalyzer;
     private final Map<String, TaskScope> pinnedScopes = new LinkedHashMap<>();
     private final Map<String, ObservedEpoch> lastObserved = new LinkedHashMap<>();
     /** Per-turn taint engine, pinned to that turn's {@link TaskScope} and evicted with it. */
@@ -226,6 +228,12 @@ public final class UiAgentBridge {
         this.thermalReading = thermalReading;
     }
 
+    /** Wires optional live {@link TreeBlindnessAnalyzer} (S-UI-TREE #224) into {@link #observe}. */
+    public UiAgentBridge withTreeBlindnessAnalyzer(TreeBlindnessAnalyzer analyzer) {
+        this.treeBlindnessAnalyzer = analyzer;
+        return this;
+    }
+
     /** Captures a redacted observation + vault directory for an authorized open owner turn. */
     public String observe(String turnId, String scopeJson) {
         synchronized (execLock) {
@@ -260,6 +268,10 @@ public final class UiAgentBridge {
             boolean suppress = blockedSurface || allowed.isEmpty();
             observeIntoFlow(turnId, scope, snap, blockedSurface);
             recordObservationEntry(snap, blockedSurface);
+            TreeBlindnessAnalyzer blindness = treeBlindnessAnalyzer;
+            if (!suppress && blindness != null) {
+                blindness.analyze(snap, false);
+            }
 
             AppMemory.LookupResult hints = (appMemory == null || suppress)
                     ? null : appMemory.lookup(snap.foregroundPackage, snap.signature);

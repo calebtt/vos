@@ -463,7 +463,8 @@ public final class ActuatorApp extends Application {
                     workLog(),
                     takeoverController(),
                     thermalGuard(),
-                    new AndroidThermalReader(this));
+                    new AndroidThermalReader(this))
+                    .withTreeBlindnessAnalyzer(treeBlindnessAnalyzer());
         }
         return uiAgentBridge;
     }

@@ -217,11 +217,15 @@ public final class TreeBlindnessAnalyzer {
             }
         }
 
-        // Build parentId -> children adjacency to measure interactive descendants per subtree.
+        // Build parentId -> children adjacency and id -> parentId map for subtree checks.
         Map<String, List<UiNode>> childrenByParent = new HashMap<>();
+        Map<String, String> parentById = new HashMap<>();
         for (UiNode n : inWindow) {
             if (n.parentId != null && !n.parentId.isEmpty()) {
                 childrenByParent.computeIfAbsent(n.parentId, k -> new ArrayList<>()).add(n);
+                if (n.id != null && !n.id.isEmpty()) {
+                    parentById.put(n.id, n.parentId);
+                }
             }
         }
         Map<String, Integer> interactiveSubtreeCache = new HashMap<>();
@@ -239,13 +243,16 @@ public final class TreeBlindnessAnalyzer {
                 continue;
             }
             // Any node covering >= opaqueAreaRatio of the viewport with <= maxOpaqueInteractive
-            // (default 0) visible interactive descendants inside its own subtree is opaque:
-            // catches scrollable MapViews AND clickable leaf WebViews/Canvases beside toolbar
-            // controls, while normal Android decor -> content -> Button wrappers have >= 1
-            // interactive descendant and stay READABLE.
+            // (default 0) visible interactive descendants inside its own subtree is opaque, UNLESS
+            // it is a passive, unlabeled, non-surface background/scrim sibling whose interior is
+            // actually populated by overlapping interactive controls (leaving no >= opaqueAreaRatio
+            // contiguous bare viewport band) or explicitly identified as a scrim/backdrop view.
             int subInteractive = countInteractiveDescendants(n, childrenByParent, interactiveSubtreeCache,
                     new HashSet<>());
             if (subInteractive <= maxOpaqueInteractive) {
+                if (isPassiveBackdropSibling(n, clipped, displayArea, inWindow, parentById)) {
+                    continue;
+                }
                 foundOpaqueContainer = true;
                 if (ratio > maxOpaqueRatio) {
                     maxOpaqueRatio = ratio;
@@ -323,6 +330,109 @@ public final class TreeBlindnessAnalyzer {
         visiting.remove(node.id);
         cache.put(node.id, total);
         return total;
+    }
+
+    private static final Set<String> OPAQUE_SURFACE_ROLES = Set.of("webview", "surface", "canvas");
+    private static final Set<String> OPAQUE_SURFACE_ID_TOKENS = Set.of(
+            "webview", "surface", "surfaceview", "textureview", "canvas", "map", "mapview",
+            "flutter", "gl", "player", "video");
+    private static final Set<String> BACKDROP_ID_TOKENS = Set.of(
+            "scrim", "backdrop", "wallpaper", "drag_layer", "draglayer");
+
+    private boolean isPassiveBackdropSibling(
+            UiNode container,
+            UiRect containerClipped,
+            long displayArea,
+            List<UiNode> inWindow,
+            Map<String, String> parentById) {
+        if (container.scrollable || container.isInteractive() || !container.label().isEmpty()) {
+            return false;
+        }
+        if (isOpaqueSurfaceNode(container)) {
+            return false;
+        }
+        List<int[]> yIntervals = new ArrayList<>();
+        for (UiNode other : inWindow) {
+            if (other == container || !other.isInteractive()) {
+                continue;
+            }
+            if (container.id != null && !container.id.isEmpty()
+                    && isDescendantOf(other.id, container.id, parentById)) {
+                continue;
+            }
+            UiRect overlap = containerClipped.intersect(other.bounds);
+            if (overlap != null && !overlap.isEmpty()) {
+                yIntervals.add(new int[]{overlap.top, overlap.bottom});
+            }
+        }
+        if (yIntervals.size() < 2) {
+            return false;
+        }
+        if (hasResourceIdToken(container.resourceId, BACKDROP_ID_TOKENS)) {
+            return true;
+        }
+        // Compute the largest contiguous vertical strip of containerClipped with zero overlapping
+        // interactive siblings. A full-screen canvas behind a top/bottom toolbar leaves a large
+        // uncovered middle band (>= opaqueAreaRatio of the display) and stays MERGED_OPAQUE_CONTAINER.
+        yIntervals.sort((a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(a[1], b[1]));
+        int cursor = containerClipped.top;
+        int maxGapH = 0;
+        for (int[] iv : yIntervals) {
+            if (iv[0] > cursor) {
+                maxGapH = Math.max(maxGapH, iv[0] - cursor);
+            }
+            if (iv[1] > cursor) {
+                cursor = iv[1];
+            }
+        }
+        if (containerClipped.bottom > cursor) {
+            maxGapH = Math.max(maxGapH, containerClipped.bottom - cursor);
+        }
+        long bareArea = (long) containerClipped.width() * (long) maxGapH;
+        double bareRatio = Math.min(1.0, (double) bareArea / (double) displayArea);
+        return bareRatio < opaqueAreaRatio;
+    }
+
+    private static boolean isOpaqueSurfaceNode(UiNode n) {
+        String role = n.role == null ? "" : n.role.toLowerCase(Locale.ROOT);
+        if (OPAQUE_SURFACE_ROLES.contains(role)) {
+            return true;
+        }
+        return hasResourceIdToken(n.resourceId, OPAQUE_SURFACE_ID_TOKENS);
+    }
+
+    private static boolean hasResourceIdToken(String resourceId, Set<String> tokens) {
+        if (resourceId == null || resourceId.isEmpty()) {
+            return false;
+        }
+        int slash = resourceId.lastIndexOf('/');
+        String entry = slash >= 0 ? resourceId.substring(slash + 1) : resourceId;
+        String lower = entry.toLowerCase(Locale.ROOT);
+        if (tokens.contains(lower)) {
+            return true;
+        }
+        for (String tok : lower.split("[^a-z0-9]+")) {
+            if (!tok.isEmpty() && tokens.contains(tok)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDescendantOf(String nodeId, String ancestorId, Map<String, String> parentById) {
+        if (nodeId == null || nodeId.isEmpty() || ancestorId == null || ancestorId.isEmpty()) {
+            return false;
+        }
+        String cur = parentById.get(nodeId);
+        int hops = 0;
+        while (cur != null && hops < 64) {
+            if (ancestorId.equals(cur)) {
+                return true;
+            }
+            cur = parentById.get(cur);
+            hops++;
+        }
+        return false;
     }
 
     private static String normalizePkg(String pkg) {

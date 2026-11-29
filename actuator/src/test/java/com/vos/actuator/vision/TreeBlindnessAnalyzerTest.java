@@ -130,6 +130,96 @@ public class TreeBlindnessAnalyzerTest {
     }
 
     @Test
+    public void passiveBackgroundScrimBehindInteractiveSiblingsIsReadableWhilePassiveAndScrollableCanvasesRemainBlind() {
+        TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(e -> { });
+
+        // 1. Launcher-style explicit scrim sibling behind interactive app icons -> READABLE
+        ScreenSnapshot launcherScrim = snap("com.android.launcher3", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.launcher3")
+                        .role("view").build(),
+                UiNode.builder("scrim", new UiRect(0, 0, 1080, 2400)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("view")
+                        .resourceId("com.android.launcher3:id/scrim_view").build(),
+                UiNode.builder("icon1", new UiRect(60, 400, 260, 620)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Clock").clickable(true).build(),
+                UiNode.builder("icon2", new UiRect(300, 400, 500, 620)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Files").clickable(true).build()));
+        Classification cLauncher = analyzer.analyze(launcherScrim, false);
+        assertFalse("launcher scrim_view behind >=2 interactive sibling icons must be READABLE",
+                cLauncher.blind());
+        assertEquals(Cause.READABLE, cLauncher.cause());
+
+        // 2. Generic passive unlabeled backdrop (no resourceId) with interactive siblings distributed
+        // across upper/middle/lower bands so no >=60% bare band remains -> READABLE
+        ScreenSnapshot distributedBackdrop = snap("com.android.launcher3", 2L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.launcher3")
+                        .role("view").build(),
+                UiNode.builder("bg", new UiRect(0, 0, 1080, 2400)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("view").build(),
+                UiNode.builder("top_icon", new UiRect(60, 200, 260, 420)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Calendar").clickable(true).build(),
+                UiNode.builder("mid_icon", new UiRect(60, 1100, 260, 1320)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Clock").clickable(true).build(),
+                UiNode.builder("dock_icon", new UiRect(60, 2000, 260, 2220)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Phone").clickable(true).build()));
+        Classification cDist = analyzer.analyze(distributedBackdrop, false);
+        assertFalse("generic passive backdrop behind distributed interactive siblings must be READABLE",
+                cDist.blind());
+        assertEquals(Cause.READABLE, cDist.cause());
+
+        // 3. Passive full-screen canvas (role=view, !scrollable, !clickable, unlabeled) behind a
+        // 2-control top toolbar AND bottom nav bar leaves an uncovered >60% middle band -> STILL BLIND!
+        ScreenSnapshot passiveCanvasWithToolbar = snap("com.example.canvas", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.example.canvas")
+                        .role("view").build(),
+                UiNode.builder("canvas_bg", new UiRect(0, 0, 1080, 2400)).parentId("root")
+                        .windowPkg("com.example.canvas").role("view").build(),
+                UiNode.builder("tool1", new UiRect(20, 40, 160, 140)).parentId("root")
+                        .windowPkg("com.example.canvas").role("button").text("Back").clickable(true).build(),
+                UiNode.builder("tool2", new UiRect(920, 40, 1060, 140)).parentId("root")
+                        .windowPkg("com.example.canvas").role("button").text("Menu").clickable(true).build(),
+                UiNode.builder("nav1", new UiRect(40, 2260, 240, 2360)).parentId("root")
+                        .windowPkg("com.example.canvas").role("button").text("Home").clickable(true).build()));
+        Classification cPassiveCanvas = analyzer.analyze(passiveCanvasWithToolbar, false);
+        assertTrue("passive full-screen canvas behind toolbar/nav controls must remain MERGED_OPAQUE_CONTAINER",
+                cPassiveCanvas.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, cPassiveCanvas.cause());
+
+        // 4. Passive SurfaceView / non-clickable WebView (role=surface / webview) even with distributed
+        // overlay controls -> STILL BLIND!
+        ScreenSnapshot surfaceWithOverlays = snap("com.example.game", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.example.game")
+                        .role("view").build(),
+                UiNode.builder("gl_surface", new UiRect(0, 0, 1080, 2400)).parentId("root")
+                        .windowPkg("com.example.game").role("surface").build(),
+                UiNode.builder("hud_top", new UiRect(40, 200, 240, 320)).parentId("root")
+                        .windowPkg("com.example.game").role("button").text("Pause").clickable(true).build(),
+                UiNode.builder("hud_mid", new UiRect(40, 1100, 240, 1220)).parentId("root")
+                        .windowPkg("com.example.game").role("button").text("Inventory").clickable(true).build(),
+                UiNode.builder("hud_bot", new UiRect(40, 2000, 240, 2120)).parentId("root")
+                        .windowPkg("com.example.game").role("button").text("Chat").clickable(true).build()));
+        Classification cSurface = analyzer.analyze(surfaceWithOverlays, false);
+        assertTrue("passive SurfaceView/WebView must remain MERGED_OPAQUE_CONTAINER even under distributed HUD",
+                cSurface.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, cSurface.cause());
+
+        // 5. Scrollable MapView canvas even with 2 floating overlay chips on top -> STILL BLIND!
+        ScreenSnapshot mapWithChips = snap("com.google.android.apps.maps", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.google.android.apps.maps")
+                        .role("view").build(),
+                UiNode.builder("map_view", new UiRect(0, 200, 1080, 2200)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("view").scrollable(true).build(),
+                UiNode.builder("chip1", new UiRect(40, 240, 240, 320)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("button").text("Gas").clickable(true).build(),
+                UiNode.builder("chip2", new UiRect(280, 240, 480, 320)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("button").text("Coffee").clickable(true).build()));
+        Classification cMap = analyzer.analyze(mapWithChips, false);
+        assertTrue("scrollable MapView canvas must remain MERGED_OPAQUE_CONTAINER even under floating chips",
+                cMap.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, cMap.cause());
+    }
+
+    @Test
     public void lowBlindRateDoesNotRecommendDetectorAndInvalidThresholdsFailFast() {
         TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(e -> { });
         ScreenSnapshot readable = snap("com.android.settings", 1L, List.of(

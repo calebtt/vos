@@ -22,6 +22,10 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.ImageView;
 import com.vos.actuator.worklog.TakeoverController;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -43,6 +47,27 @@ public final class HandsService extends AccessibilityService {
     private final AtomicInteger observedTouchEvents = new AtomicInteger(0);
     private long touchDownEventTimeMs = -1L;
     private boolean touchEscalatedForGesture;
+    /** Single-thread off-looper worker for InputDevice.getDevice() lookups on ACTION_DOWN. */
+    private final ExecutorService touchPresenceExecutor = newTouchPresenceExecutor();
+
+    private static ExecutorService newTouchPresenceExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1, 1, 30L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(16),
+                r -> {
+                    Thread t = new Thread(r, "vos-touch-presence");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    /** Minimum interval between paced takeScreenshot calls (S-10 #20 rate-limit guard). */
+    static final long DEFAULT_SCREENSHOT_COOLDOWN_MS = 1_000L;
+    static final int ERROR_PACED_COOLDOWN = -3;
+    private long lastScreenshotUptimeMs = Long.MIN_VALUE;
 
     /** Metadata-only result of one S-10 AccessibilityService.takeScreenshot probe (never retains pixels). */
     public record ScreenshotProbeResult(
@@ -216,6 +241,25 @@ public final class HandsService extends AccessibilityService {
         if (action == MotionEvent.ACTION_DOWN) {
             touchDownEventTimeMs = event.getEventTime();
             touchEscalatedForGesture = false;
+            final int deviceId = event.getDeviceId();
+            final ActuatorApp app = (ActuatorApp) getApplication();
+            if (!touchPresenceExecutor.isShutdown()) {
+                try {
+                    touchPresenceExecutor.execute(() -> {
+                        try {
+                            InputDevice dev = InputDevice.getDevice(deviceId);
+                            String desc = dev == null ? "" : dev.getDescriptor();
+                            boolean virtual = dev != null && dev.isVirtual();
+                            app.ownerPresence().onTouchEvent(deviceId, desc, virtual, "a11y_observed");
+                        } catch (RuntimeException e) {
+                            Log.w(TAG, "S-09 OwnerPresence touch forwarding failed: "
+                                    + e.getClass().getSimpleName());
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "S-09 OwnerPresence touch dispatch rejected: " + e.getClass().getSimpleName());
+                }
+            }
             return;
         }
         if (touchEscalatedForGesture) {
@@ -247,6 +291,42 @@ public final class HandsService extends AccessibilityService {
     }
 
     /**
+     * Pure-JVM testable S-10 rate-limit pacer: returns remaining cooldown milliseconds ({@code 0}
+     * when a new {@code takeScreenshot} call is permitted).
+     */
+    static long screenshotCooldownRemainingMs(long nowUptimeMs, long lastShotUptimeMs, long cooldownMs) {
+        if (cooldownMs <= 0L || lastShotUptimeMs == Long.MIN_VALUE) {
+            return 0L;
+        }
+        long elapsed = nowUptimeMs - lastShotUptimeMs;
+        if (elapsed < 0L) {
+            return 0L;
+        }
+        return elapsed >= cooldownMs ? 0L : (cooldownMs - elapsed);
+    }
+
+    /**
+     * Paced S-10 wrapper around {@link #probeTakeScreenshot(Consumer)}: enforces
+     * {@link #DEFAULT_SCREENSHOT_COOLDOWN_MS} so callers do not trip Android 15's
+     * {@code ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (3)} on back-to-back steps.
+     */
+    void probeTakeScreenshotPaced(Consumer<ScreenshotProbeResult> callback) {
+        long wait;
+        synchronized (this) {
+            long now = SystemClock.elapsedRealtime();
+            wait = screenshotCooldownRemainingMs(now, lastScreenshotUptimeMs, DEFAULT_SCREENSHOT_COOLDOWN_MS);
+            if (wait == 0L) {
+                lastScreenshotUptimeMs = now;
+            }
+        }
+        if (wait > 0L) {
+            callback.accept(new ScreenshotProbeResult(false, ERROR_PACED_COOLDOWN, wait, 0, 0, false));
+            return;
+        }
+        probeTakeScreenshot(callback);
+    }
+
+    /**
      * S-10 (#20): invokes {@link AccessibilityService#takeScreenshot} and reports metadata only
      * (latency, dimensions, error code); immediately closes the {@link HardwareBuffer} and never
      * stores or transmits pixels.
@@ -256,7 +336,11 @@ public final class HandsService extends AccessibilityService {
             callback.accept(new ScreenshotProbeResult(false, -1, 0L, 0, 0, false));
             return;
         }
-        final long startMs = SystemClock.elapsedRealtime();
+        final long startMs;
+        synchronized (this) {
+            startMs = SystemClock.elapsedRealtime();
+            lastScreenshotUptimeMs = startMs;
+        }
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
                 @Override
@@ -305,6 +389,7 @@ public final class HandsService extends AccessibilityService {
         if (connected == this) { // a quick rebind may already have connected a new instance
             connected = null;
         }
+        touchPresenceExecutor.shutdownNow();
         remove();
         super.onDestroy();
     }
