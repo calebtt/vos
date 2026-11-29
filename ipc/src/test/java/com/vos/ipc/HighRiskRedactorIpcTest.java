@@ -17,16 +17,28 @@ public class HighRiskRedactorIpcTest {
         assertEquals("482-913", extracted.get(0).text());
         assertEquals("a code from Messages", extracted.get(0).placeholder());
 
-        // Google-style G-482913, dot-separated 731.842, spaced 604 219, code before "10 min", and code after "11/28"
+        // Google-style G-482913, dot-separated 731.842, spaced codes followed by "10 min",
+        // bare code after "11/28", while skipping 16-digit spaced payment cards!
         List<HighRiskRedactor.Released> edgeCases = HighRiskRedactor.extractOtpCodes(
-                "G-482913 is your Google code; backup 731.842; code 604 219; Code 918273 10 min left; Due 11/28 543210.",
+                "G-482913 is your Google code; backup 731.842; Code 604 219 10 min left; "
+                        + "Code 1234 5678 10 min; Code 918273 10 min left; Due 11/28 543210; "
+                        + "Card 4111 1111 1111 1111.",
                 "Messages");
-        assertEquals(5, edgeCases.size());
+        assertEquals(6, edgeCases.size());
         assertEquals("482913", edgeCases.get(0).text());
         assertEquals("731.842", edgeCases.get(1).text());
         assertEquals("604 219", edgeCases.get(2).text());
-        assertEquals("918273", edgeCases.get(3).text());
-        assertEquals("543210", edgeCases.get(4).text());
+        assertEquals("1234 5678", edgeCases.get(3).text());
+        assertEquals("918273", edgeCases.get(4).text());
+        assertEquals("543210", edgeCases.get(5).text());
+
+        // Verify redaction removes spaced codes followed by "10 min" while leaving card untouched
+        HighRiskRedactor.Result cardAndSpaced = HighRiskRedactor.redact(
+                "Code 604 219 10 min left; Code 1234 5678 10 min; Card 4111 1111 1111 1111.",
+                edgeCases);
+        assertFalse(cardAndSpaced.text().contains("604 219"));
+        assertFalse(cardAndSpaced.text().contains("1234 5678"));
+        assertTrue(cardAndSpaced.text().contains("4111 1111 1111 1111"));
 
         HighRiskRedactor.Result r = HighRiskRedactor.redact(
                 "Heard 482 913, also 482913 and 482–913, but not 14829135.", extracted);

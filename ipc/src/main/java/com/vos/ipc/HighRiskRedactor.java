@@ -27,16 +27,10 @@ public final class HighRiskRedactor {
     /** Cap on the app label inside a placeholder, so a released string cannot bloat every line. */
     private static final int MAX_APP_LABEL = 32;
 
-    /**
-     * Matches tight digit-group runs ({@code 482-913}, {@code 482.913}, {@code 482913},
-     * {@code 555-123-4567}, {@code 11/28}) or evenly chunked space-separated codes/phones
-     * ({@code 482 913}, {@code 1234 5678}, {@code 555 123 4567}) without gluing an OTP code to a
-     * nearby unrelated number like {@code "482913 10 min"} or a slash date like {@code "11/28 482913"}.
-     */
-    private static final Pattern DIGIT_RUN_PATTERN = Pattern.compile(
-            "\\d{3}\\s\\d{3}\\s\\d{4}"
-                    + "|\\d{3,4}\\s\\d{3,4}(?!\\s\\d)"
-                    + "|\\d+(?:[\\-.\u2010-\u2015/]\\d+)*");
+    /** Matches tight digit-separator tokens (no spaces); spaces are grouped explicitly in {@link #extractOtpCodes}. */
+    private static final Pattern TIGHT_DIGIT_TOKEN =
+            Pattern.compile("\\d+(?:[\\-.\u2010-\u2015/]\\d+)*");
+    private static final Pattern PURE_DIGITS = Pattern.compile("\\d+");
     private static final Pattern DATE_PATTERN =
             Pattern.compile("\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}");
     private static final Pattern AREA_CODE_PREFIX =
@@ -103,36 +97,100 @@ public final class HighRiskRedactor {
         return b.toString();
     }
 
+    private record TokenSpan(String raw, int start, int end, boolean pureDigits) { }
+
     /**
      * Extracts 4–8 digit OTP-like candidate codes from untrusted text released from a high-risk
      * source app (comms, finance, authenticator) for decision 32 tainting & decision 46 redaction.
      * Supports Google-style ({@code G-482913}), hyphen/space/dot-separated ({@code 482-913},
-     * {@code 482.913}, {@code 482 913}), and bare 4–8 digit codes while skipping phone numbers
-     * ({@code 555-123-4567}, {@code 555 123 4567}, {@code (555) 123-4567}), dates, and prices.
+     * {@code 482.913}, {@code 604 219}, {@code 1234 5678}), and bare 4–8 digit codes (including
+     * when followed by another number such as {@code "604 219 10 min left"}) while skipping phone
+     * numbers ({@code 555-123-4567}, {@code 555 123 4567}, {@code (555) 123-4567}), spaced card
+     * numbers ({@code 4111 1111 1111 1111}), dates, and prices.
      */
     public static List<Released> extractOtpCodes(String text, String sourceApp) {
         if (text == null || text.isBlank()) {
             return List.of();
         }
-        Set<String> seenNorm = new LinkedHashSet<>();
-        List<Released> out = new ArrayList<>();
-        Matcher m = DIGIT_RUN_PATTERN.matcher(text);
+        List<TokenSpan> tokens = new ArrayList<>();
+        Matcher m = TIGHT_DIGIT_TOKEN.matcher(text);
         while (m.find()) {
             String raw = m.group();
-            int start = m.start();
-            if (start > 0) {
-                char prev = text.charAt(start - 1);
-                if (prev == '$' || prev == '€' || prev == '£') {
-                    continue;
-                }
-                if (AREA_CODE_PREFIX.matcher(text.substring(Math.max(0, start - 8), start)).matches()) {
-                    continue; // local part of "(555) 123-4567"
-                }
+            tokens.add(new TokenSpan(raw, m.start(), m.end(), PURE_DIGITS.matcher(raw).matches()));
+        }
+        Set<String> seenNorm = new LinkedHashSet<>();
+        List<Released> out = new ArrayList<>();
+
+        int i = 0;
+        while (i < tokens.size()) {
+            // Collect one contiguous run of tokens separated only by horizontal spaces.
+            int runEnd = i + 1;
+            while (runEnd < tokens.size() && onlySpacesBetween(text, tokens.get(runEnd - 1).end(), tokens.get(runEnd).start())) {
+                runEnd++;
             }
-            if (raw.indexOf('/') >= 0 || DATE_PATTERN.matcher(raw).matches()) {
+            extractFromSpaceRun(text, tokens.subList(i, runEnd), sourceApp, seenNorm, out);
+            i = runEnd;
+        }
+        return out;
+    }
+
+    private static boolean onlySpacesBetween(String text, int from, int to) {
+        if (from >= to) {
+            return false;
+        }
+        for (int k = from; k < to; k++) {
+            char c = text.charAt(k);
+            if (c != ' ' && c != '\t') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void extractFromSpaceRun(String fullText, List<TokenSpan> run, String sourceApp,
+            Set<String> seenNorm, List<Released> out) {
+        int idx = 0;
+        while (idx < run.size()) {
+            // Skip >=3 consecutive 3-6 digit pure groups totaling >=10 digits (spaced phones / payment cards).
+            int longChainEnd = idx;
+            int chainDigits = 0;
+            while (longChainEnd < run.size()) {
+                TokenSpan t = run.get(longChainEnd);
+                if (!t.pureDigits() || t.raw().length() < 3 || t.raw().length() > 6) {
+                    break;
+                }
+                chainDigits += t.raw().length();
+                longChainEnd++;
+            }
+            if (longChainEnd - idx >= 3 && chainDigits >= 10) {
+                idx = longChainEnd;
                 continue;
             }
-            if (DECIMAL_PRICE.matcher(raw).matches()) {
+
+            // Recognize evenly-chunked 2-group spaced OTPs (3+3 or 4+4), even if followed by "10 min".
+            if (idx + 1 < run.size()) {
+                TokenSpan a = run.get(idx);
+                TokenSpan b = run.get(idx + 1);
+                boolean spacedPair = a.pureDigits() && b.pureDigits()
+                        && ((a.raw().length() == 3 && b.raw().length() == 3)
+                        || (a.raw().length() == 4 && b.raw().length() == 4));
+                if (spacedPair && !hasCurrencyOrAreaPrefix(fullText, a.start())) {
+                    String pairRaw = fullText.substring(a.start(), b.end());
+                    String norm = a.raw() + b.raw();
+                    if (seenNorm.add(norm)) {
+                        out.add(new Released(pairRaw, sourceApp));
+                    }
+                    idx += 2;
+                    continue;
+                }
+            }
+
+            TokenSpan t = run.get(idx++);
+            String raw = t.raw();
+            if (hasCurrencyOrAreaPrefix(fullText, t.start())) {
+                continue;
+            }
+            if (raw.indexOf('/') >= 0 || DATE_PATTERN.matcher(raw).matches() || DECIMAL_PRICE.matcher(raw).matches()) {
                 continue;
             }
             String norm = normalize(raw);
@@ -140,7 +198,17 @@ public final class HighRiskRedactor {
                 out.add(new Released(raw, sourceApp));
             }
         }
-        return out;
+    }
+
+    private static boolean hasCurrencyOrAreaPrefix(String text, int start) {
+        if (start <= 0) {
+            return false;
+        }
+        char prev = text.charAt(start - 1);
+        if (prev == '$' || prev == '€' || prev == '£') {
+            return true;
+        }
+        return AREA_CODE_PREFIX.matcher(text.substring(Math.max(0, start - 8), start)).matches();
     }
 
     private static String sanitizeApp(String sourceApp) {
