@@ -52,4 +52,31 @@ public class HighRiskRedactorIpcTest {
         assertFalse(tr.turns().get(0).contains("482"));
         assertFalse(tr.turns().get(1).contains("913"));
     }
+
+    @Test
+    public void handlesTrailingNumbersAreaCodeSpacedPhonesAndUnicodeSpaces() {
+        // Bare/spaced OTPs followed by extra numbers must never be swallowed as phone/card chains
+        List<HighRiskRedactor.Released> bareThenNums =
+                HighRiskRedactor.extractOtpCodes("Code 482913 100 200", "Messages");
+        assertTrue(bareThenNums.stream().anyMatch(r -> r.text().equals("482913")));
+
+        List<HighRiskRedactor.Released> spaced33Then1000 =
+                HighRiskRedactor.extractOtpCodes("Code 482 913 1000 points", "Messages");
+        assertTrue(spaced33Then1000.stream().anyMatch(r -> r.text().equals("482 913")));
+
+        List<HighRiskRedactor.Released> spaced44Then1000 =
+                HighRiskRedactor.extractOtpCodes("Code 1234 5678 1000 pts", "Messages");
+        assertTrue(spaced44Then1000.stream().anyMatch(r -> r.text().equals("1234 5678")));
+
+        // Spaced phone after parenthesized area code & Amex/Visa cards must be skipped whole
+        assertTrue(HighRiskRedactor.extractOtpCodes("Call (555) 123 4567 or +1 555 123 4567.", "Messages").isEmpty());
+        assertTrue(HighRiskRedactor.extractOtpCodes("Amex 3782 822463 10005 Visa 4111 1111 1111 1111", "Bank").isEmpty());
+
+        // Non-breaking and narrow no-break spaces (U+00A0, U+202F) common in localized SMS
+        List<HighRiskRedactor.Released> nbsp =
+                HighRiskRedactor.extractOtpCodes("Code 604\u00A0219 and backup 731\u202F842", "Messages");
+        assertEquals(2, nbsp.size());
+        assertEquals("604\u00A0219", nbsp.get(0).text());
+        assertEquals("731\u202F842", nbsp.get(1).text());
+    }
 }

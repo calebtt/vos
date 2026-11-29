@@ -34,7 +34,9 @@ public final class HighRiskRedactor {
     private static final Pattern DATE_PATTERN =
             Pattern.compile("\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}");
     private static final Pattern AREA_CODE_PREFIX =
-            Pattern.compile(".*\\(\\d{3}\\)\\s*$");
+            Pattern.compile(".*\\(\\d{3}\\)[\\s\\p{Zs}]*$");
+    private static final Pattern CODE_LABEL_PREFIX =
+            Pattern.compile("(?i).*\\b(?:code|otp|pin|passcode|token)(?:[\\s\\p{Zs}]+is)?[\\s\\p{Zs}]*[:#-]?[\\s\\p{Zs}]*$");
     private static final Pattern DECIMAL_PRICE =
             Pattern.compile("\\d+\\.\\d{2}");
 
@@ -140,7 +142,7 @@ public final class HighRiskRedactor {
         }
         for (int k = from; k < to; k++) {
             char c = text.charAt(k);
-            if (c != ' ' && c != '\t') {
+            if (c != ' ' && c != '\t' && Character.getType(c) != Character.SPACE_SEPARATOR) {
                 return false;
             }
         }
@@ -151,19 +153,21 @@ public final class HighRiskRedactor {
             Set<String> seenNorm, List<Released> out) {
         int idx = 0;
         while (idx < run.size()) {
-            // Skip >=3 consecutive 3-6 digit pure groups totaling >=10 digits (spaced phones / payment cards).
-            int longChainEnd = idx;
-            int chainDigits = 0;
-            while (longChainEnd < run.size()) {
-                TokenSpan t = run.get(longChainEnd);
-                if (!t.pureDigits() || t.raw().length() < 3 || t.raw().length() > 6) {
-                    break;
+            // Carry "(555) ..." area-code prefix skip across the subscriber digits ("123 4567" or "123-4567").
+            if (hasAreaCodePrefix(fullText, run.get(idx).start())) {
+                if (idx + 1 < run.size() && hasPureLength(run.get(idx), 3) && hasPureLength(run.get(idx + 1), 4)) {
+                    idx += 2;
+                    continue;
                 }
-                chainDigits += t.raw().length();
-                longChainEnd++;
+                idx++;
+                continue;
             }
-            if (longChainEnd - idx >= 3 && chainDigits >= 10) {
-                idx = longChainEnd;
+
+            // Skip exact spaced payment-card (4-4-4-4, 4-4-4-4-3, 4-6-5, 4-6-4) and NANP phone (3-3-4) shapes
+            // without swallowing bare OTPs followed by unrelated numbers (e.g. "Code 482913 100 200").
+            int skipSpan = phoneOrCardSpan(fullText, run, idx);
+            if (skipSpan > 0) {
+                idx += skipSpan;
                 continue;
             }
 
@@ -171,10 +175,9 @@ public final class HighRiskRedactor {
             if (idx + 1 < run.size()) {
                 TokenSpan a = run.get(idx);
                 TokenSpan b = run.get(idx + 1);
-                boolean spacedPair = a.pureDigits() && b.pureDigits()
-                        && ((a.raw().length() == 3 && b.raw().length() == 3)
-                        || (a.raw().length() == 4 && b.raw().length() == 4));
-                if (spacedPair && !hasCurrencyOrAreaPrefix(fullText, a.start())) {
+                boolean spacedPair = (hasPureLength(a, 3) && hasPureLength(b, 3))
+                        || (hasPureLength(a, 4) && hasPureLength(b, 4));
+                if (spacedPair && !hasCurrencyPrefix(fullText, a.start())) {
                     String pairRaw = fullText.substring(a.start(), b.end());
                     String norm = a.raw() + b.raw();
                     if (seenNorm.add(norm)) {
@@ -187,7 +190,7 @@ public final class HighRiskRedactor {
 
             TokenSpan t = run.get(idx++);
             String raw = t.raw();
-            if (hasCurrencyOrAreaPrefix(fullText, t.start())) {
+            if (hasCurrencyPrefix(fullText, t.start())) {
                 continue;
             }
             if (raw.indexOf('/') >= 0 || DATE_PATTERN.matcher(raw).matches() || DECIMAL_PRICE.matcher(raw).matches()) {
@@ -200,15 +203,53 @@ public final class HighRiskRedactor {
         }
     }
 
-    private static boolean hasCurrencyOrAreaPrefix(String text, int start) {
+    private static boolean hasPureLength(TokenSpan t, int len) {
+        return t.pureDigits() && t.raw().length() == len;
+    }
+
+    private static int phoneOrCardSpan(String fullText, List<TokenSpan> run, int idx) {
+        int rem = run.size() - idx;
+        if (rem >= 5 && hasPureLength(run.get(idx), 4) && hasPureLength(run.get(idx + 1), 4)
+                && hasPureLength(run.get(idx + 2), 4) && hasPureLength(run.get(idx + 3), 4)
+                && hasPureLength(run.get(idx + 4), 3)) {
+            return 5;
+        }
+        if (rem >= 4 && hasPureLength(run.get(idx), 4) && hasPureLength(run.get(idx + 1), 4)
+                && hasPureLength(run.get(idx + 2), 4) && hasPureLength(run.get(idx + 3), 4)) {
+            return 4;
+        }
+        if (rem >= 3 && hasPureLength(run.get(idx), 4) && hasPureLength(run.get(idx + 1), 6)
+                && (hasPureLength(run.get(idx + 2), 5) || hasPureLength(run.get(idx + 2), 4))) {
+            return 3;
+        }
+        if (rem >= 3 && hasPureLength(run.get(idx), 3) && hasPureLength(run.get(idx + 1), 3)
+                && hasPureLength(run.get(idx + 2), 4)
+                && !hasCodeLabelPrefix(fullText, run.get(idx).start())) {
+            return 3;
+        }
+        return 0;
+    }
+
+    private static boolean hasCurrencyPrefix(String text, int start) {
         if (start <= 0) {
             return false;
         }
         char prev = text.charAt(start - 1);
-        if (prev == '$' || prev == '€' || prev == '£') {
-            return true;
+        return prev == '$' || prev == '€' || prev == '£';
+    }
+
+    private static boolean hasAreaCodePrefix(String text, int start) {
+        if (start <= 0) {
+            return false;
         }
-        return AREA_CODE_PREFIX.matcher(text.substring(Math.max(0, start - 8), start)).matches();
+        return AREA_CODE_PREFIX.matcher(text.substring(Math.max(0, start - 10), start)).matches();
+    }
+
+    private static boolean hasCodeLabelPrefix(String text, int start) {
+        if (start <= 0) {
+            return false;
+        }
+        return CODE_LABEL_PREFIX.matcher(text.substring(Math.max(0, start - 24), start)).matches();
     }
 
     private static String sanitizeApp(String sourceApp) {
