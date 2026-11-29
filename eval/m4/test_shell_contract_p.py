@@ -94,6 +94,24 @@ class ShellContractPTest(unittest.TestCase):
         bad_delayed_emu[idx_row6] = replace(bad_delayed_emu[idx_row6], emulator_verified=True)
         self.assertTrue(any("emulator_verified=False" in e for e in m.validate_matrix(m.REPO_ROOT, bad_delayed_emu)))
 
+        bad_sim_status = list(base)
+        bad_sim_status[idx_row6] = replace(bad_sim_status[idx_row6], tier_p_status="jvm_partial")
+        self.assertTrue(any("tier_p_status='delayed_until_8a'" in e for e in m.validate_matrix(m.REPO_ROOT, bad_sim_status)))
+
+        bad_status = list(base)
+        bad_status[0] = replace(bad_status[0], tier_p_status="unknown_status")
+        self.assertTrue(any("invalid tier_p_status" in e for e in m.validate_matrix(m.REPO_ROOT, bad_status)))
+
+        bad_tier_p_emu = list(base)
+        bad_tier_p_emu[0] = replace(bad_tier_p_emu[0], emulator_verified=True, tier_p_status="verified_emulator")
+        errs_tier_p = m.validate_matrix(m.REPO_ROOT, bad_tier_p_emu)
+        self.assertTrue(any("device_gate='any_device'" in e for e in errs_tier_p))
+        self.assertTrue(any("tier_p_status='jvm_partial'" in e for e in errs_tier_p))
+
+        bad_status_mismatch = list(base)
+        bad_status_mismatch[idx_row2] = replace(bad_status_mismatch[idx_row2], tier_p_status="verified_emulator")
+        self.assertTrue(any("requires emulator_verified=True" in e for e in m.validate_matrix(m.REPO_ROOT, bad_status_mismatch)))
+
         # Duplicate row numbers
         dup = list(base) + [base[0]]
         self.assertTrue(any("duplicate row numbers" in e for e in m.validate_matrix(m.REPO_ROOT, dup)))

@@ -92,10 +92,9 @@ TIER_P_MATRIX: tuple[TierPShellRow, ...] = (
         tier_f_fallback=None,
         automated_refs=(
             "actuator/src/test/java/com/vos/actuator/FastToolsTest.java",
-            "actuator/src/androidTest/java/com/vos/actuator/ActuatorAdapterProbe.java",
         ),
         emulator_verified=False,
-        notes="OPEN_APP launch logic verified in FastToolsTest; live background-activity-start exemption eval pending.",
+        notes="app_open launch logic verified in FastToolsTest; live background-activity-start exemption eval pending.",
     ),
     TierPShellRow(
         row=4,
@@ -191,7 +190,7 @@ TIER_P_MATRIX: tuple[TierPShellRow, ...] = (
             "actuator/src/androidTest/java/com/vos/actuator/ActuatorAdapterProbe.java",
         ),
         emulator_verified=True,
-        notes="DE-storage offline plane & timer re-arm verified live via ActuatorAdapterProbe; cold-boot CE-key sealing verified on hardware.",
+        notes="DE-storage offline plane & timer re-arm verified live via ActuatorAdapterProbe; cold-boot CE-key sealing before first unlock pending hardware reboot drill.",
     ),
     TierPShellRow(
         row=10,
@@ -374,7 +373,7 @@ TIER_P_MATRIX: tuple[TierPShellRow, ...] = (
             "actuator/src/androidTest/java/com/vos/actuator/ActuatorAdapterProbe.java",
         ),
         emulator_verified=True,
-        notes="ModeController DE persistence, Paused refusal, Quiet silence & timer holding verified on JVM and live ActuatorAdapterProbe.",
+        notes="JVM ModeControllerTest & TimerFireAndMultiWindowTest verify DE persistence, Paused refusal, Quiet silence & timer holding; live ActuatorAdapterProbe verifies ModeController wiring, FULL-mode timer fire & mode_paused veto path.",
     ),
     TierPShellRow(
         row=25,
@@ -453,8 +452,12 @@ def validate_matrix(
                 errors.append(f"row {entry.row}: sim_phone row must be delayed until_8a")
             if entry.tier_p_status != "delayed_until_8a":
                 errors.append(f"row {entry.row}: sim_phone row must have tier_p_status='delayed_until_8a'")
+        if entry.device_gate == "tier_p_image" and entry.tier_p_status != "jvm_partial":
+            errors.append(f"row {entry.row}: tier_p_image row must stay tier_p_status='jvm_partial'")
         if entry.delayed_until is not None and entry.emulator_verified:
             errors.append(f"row {entry.row}: delayed row must have emulator_verified=False")
+        if entry.tier_p_status == "verified_emulator" and not entry.emulator_verified:
+            errors.append(f"row {entry.row}: tier_p_status='verified_emulator' requires emulator_verified=True")
         if entry.emulator_verified:
             if entry.device_gate != "any_device":
                 errors.append(f"row {entry.row}: emulator_verified=True requires device_gate='any_device'")
