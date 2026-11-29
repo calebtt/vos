@@ -294,6 +294,9 @@ public class AudioGuardsTest {
         assertEquals(boundary.length + fresh.length, buffer.storedBytes());
         assertTrue(PlaybackCaptureRingBuffer.withinWindow(atBoundary, justPast));
         assertFalse(PlaybackCaptureRingBuffer.withinWindow(t0, justPast));
+        // Already-expired frames are never stored.
+        assertFalse(buffer.ingest(new Frame(t0, "com.example.player", true, new byte[] {41, 42}), justPast));
+        assertEquals(2, buffer.storedFrameCount());
     }
 
     @Test

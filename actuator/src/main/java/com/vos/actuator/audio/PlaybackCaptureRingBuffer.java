@@ -153,6 +153,9 @@ public final class PlaybackCaptureRingBuffer {
             audit.accept(line);
             return false;
         }
+        if (!withinWindow(frame.capturedAtMs, nowMs)) {
+            return false;
+        }
         byte[] copy = frame.pcmBytes.clone();
         boolean stored = false;
         try {
