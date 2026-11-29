@@ -20,6 +20,7 @@ import com.vos.actuator.ui.CoordTransform;
 import com.vos.actuator.ui.ScreenSnapshot;
 import com.vos.actuator.ui.UiRect;
 import com.vos.actuator.ui.UiAgentBridge;
+import com.vos.actuator.vision.TreeBlindnessAnalyzer;
 import com.vos.ipc.AgentMsg;
 import com.vos.ipc.AgentMsgWire;
 import com.vos.ipc.AgentTeamBus;
@@ -73,6 +74,9 @@ public final class ActuatorAdapterProbe {
         passed += runCheck("coord_transform_portrait_landscape", () -> checkCoordTransformLive(ctx), out, failures);
         passed += runCheck("team_wiring_live_operator_announcer", () -> checkLiveTeamWiring(ctx), out, failures);
         passed += runCheck("cross_uid_agent_msg_live", () -> checkCrossUidAgentMsgLive(ctx), out, failures);
+        passed += runCheck("tree_blindness_live", () -> checkTreeBlindnessLive(ctx), out, failures);
+        passed += runCheck("s09_observed_touch_api35", ActuatorAdapterProbe::checkObservedTouchApi35, out, failures);
+        passed += runCheck("s10_take_screenshot_rate_limit_api35", ActuatorAdapterProbe::checkTakeScreenshotApi35, out, failures);
 
         boolean allPass = failures.isEmpty();
         out.putString("passed", String.valueOf(passed));
@@ -130,7 +134,9 @@ public final class ActuatorAdapterProbe {
         require(app.offlinePlaneDispatcher() != null, "offlinePlaneDispatcher null");
         require(app.teamRuntime() != null, "teamRuntime null");
         require(app.sessionAgentLink() != null, "sessionAgentLink null");
-        return "all 19 runtime singletons instantiated";
+        require(app.treeBlindnessAnalyzer() != null, "treeBlindnessAnalyzer null");
+        require(app.newScreenReaderSmokeEvaluator(false) != null, "screenReaderSmokeEvaluator null");
+        return "all 20 runtime singletons instantiated";
     }
 
     private static String checkThermalReader(Context ctx) {
@@ -655,5 +661,83 @@ public final class ActuatorAdapterProbe {
 
         return "sessionPeer=" + resp.outcome() + "(" + resp.verdict()
                 + ") spoof=REFUSED egress=REFUSED turn=" + turnId;
+    }
+
+    private static String checkTreeBlindnessLive(Context ctx) {
+        ActuatorApp app = (ActuatorApp) ctx.getApplicationContext();
+        require(app.treeBlindnessAnalyzer() != null, "treeBlindnessAnalyzer null");
+        LiveGeometry g = readLiveGeometry(ctx);
+        ScreenSnapshot liveSnap = HandsService.connected() != null
+                ? app.screenPlatform().capture()
+                : null;
+        String source = "live_a11y";
+        if (liveSnap == null || liveSnap.dispW <= 0 || liveSnap.dispH <= 0) {
+            source = "synthetic_geometry";
+            liveSnap = ScreenSnapshot.builder()
+                    .treeGen(1L)
+                    .foregroundPackage("com.android.settings")
+                    .displaySize(g.natW, g.natH)
+                    .addNode(com.vos.actuator.ui.UiNode.builder("decor", new UiRect(0, 0, g.natW, g.natH))
+                            .windowPkg("com.android.settings").role("view").build())
+                    .addNode(com.vos.actuator.ui.UiNode.builder("ok", new UiRect(100, 200, 400, 320))
+                            .parentId("decor").windowPkg("com.android.settings")
+                            .role("button").text("SecretLabelShouldNotAudit").clickable(true).build())
+                    .build();
+        }
+        List<Map<String, Object>> localAudit = new ArrayList<>();
+        TreeBlindnessAnalyzer probe = new TreeBlindnessAnalyzer(localAudit::add);
+        TreeBlindnessAnalyzer.Classification c = probe.analyze(liveSnap, false);
+        require(c != null && c.cause() != null, "classification null");
+        require(localAudit.size() == 1, "expected 1 audit event");
+        require(!localAudit.get(0).toString().contains("SecretLabelShouldNotAudit"),
+                "raw label leaked into ui.tree_blindness audit");
+        return "src=" + source + " pkg=" + c.packageName() + " cause=" + c.cause().token()
+                + " visible=" + c.visibleNodes() + " interactive=" + c.interactiveNodes();
+    }
+
+    private static String checkObservedTouchApi35() {
+        HandsService hs = HandsService.connected();
+        if (hs == null) {
+            return "hands_not_connected (enable HandsService to probe S-09 observed touch)";
+        }
+        String status = hs.observedTouchStatus();
+        require(status != null && !status.isEmpty() && !"not_connected".equals(status),
+                "unexpected observedTouchStatus: " + status);
+        // On Tier S Android 15, setObservedMotionEventSources may be hidden or require
+        // ACCESSIBILITY_MOTION_EVENT_OBSERVING; report the exact empirical status cleanly.
+        return "api=" + android.os.Build.VERSION.SDK_INT + " status=" + status
+                + " observedCount=" + hs.observedTouchCount();
+    }
+
+    private static String checkTakeScreenshotApi35() throws Exception {
+        HandsService hs = HandsService.connected();
+        if (hs == null) {
+            return "hands_not_connected (enable HandsService to probe API 30+ takeScreenshot)";
+        }
+        HandsService.ScreenshotProbeResult first = runOneScreenshotProbe(hs);
+        require(first != null, "first takeScreenshot timed out");
+        require(first.ok() && first.nonEmptyBuffer(),
+                "first takeScreenshot failed: err=" + first.errorCode() + " ms=" + first.elapsedMs());
+
+        // Second immediate shot measures Android's takeScreenshot rate-limit behavior (S-10 #20).
+        HandsService.ScreenshotProbeResult second = runOneScreenshotProbe(hs);
+        require(second != null, "second takeScreenshot timed out");
+        return "shot1=OK(" + first.elapsedMs() + "ms," + first.width() + "x" + first.height() + ")"
+                + " shot2=" + (second.ok() ? "OK" : "ERR_" + second.errorCode())
+                + "(" + second.elapsedMs() + "ms)";
+    }
+
+    private static HandsService.ScreenshotProbeResult runOneScreenshotProbe(HandsService hs)
+            throws InterruptedException {
+        CountDownLatch latch = new CountDownLatch(1);
+        final HandsService.ScreenshotProbeResult[] holder = new HandsService.ScreenshotProbeResult[1];
+        new Handler(Looper.getMainLooper()).post(() -> hs.probeTakeScreenshot(res -> {
+            holder[0] = res;
+            latch.countDown();
+        }));
+        if (!latch.await(5, TimeUnit.SECONDS)) {
+            return null;
+        }
+        return holder[0];
     }
 }

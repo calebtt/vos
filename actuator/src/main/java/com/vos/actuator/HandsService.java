@@ -1,20 +1,29 @@
 package com.vos.actuator;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.graphics.PixelFormat;
+import android.hardware.HardwareBuffer;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.ImageView;
+import com.vos.actuator.worklog.TakeoverController;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * Hands (§3.1): global actions for shell_nav (FastTools), and the active window its oracle reads;
@@ -27,6 +36,22 @@ public final class HandsService extends AccessibilityService {
     static final String TAG = "VOS_INDICATOR";
     /** The connected service, or null while accessibility is off for VOS. */
     private static volatile HandsService connected;
+
+    /** Status of S-09 observed-touch registration (API 34+ setObservedMotionEventSources). */
+    private volatile String observedTouchStatus = "not_connected";
+    private volatile String lastActivePackage = "(unknown)";
+    private final AtomicInteger observedTouchEvents = new AtomicInteger(0);
+    private long touchDownEventTimeMs = -1L;
+    private boolean touchEscalatedForGesture;
+
+    /** Metadata-only result of one S-10 AccessibilityService.takeScreenshot probe (never retains pixels). */
+    public record ScreenshotProbeResult(
+            boolean ok,
+            int errorCode,
+            long elapsedMs,
+            int width,
+            int height,
+            boolean nonEmptyBuffer) { }
 
     private ImageView chip;
     private WindowManager.LayoutParams chipLayout;
@@ -99,7 +124,170 @@ public final class HandsService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         connected = this;
+        armObservedTouch();
         show(((ActuatorApp) getApplication()).indicator().state()); // a turn may already be open
+    }
+
+    /**
+     * S-09 (#19): attempts non-consuming passive touchscreen observation via
+     * {@code AccessibilityServiceInfo.setObservedMotionEventSources(SOURCE_TOUCHSCREEN)} (never
+     * calling the consuming {@code setMotionEventSources}, which would swallow owner touches).
+     * Reports the exact runtime availability ({@code armed_observed_touchscreen},
+     * {@code unavailable:*}, or {@code denied:*}) without crashing on Tier S Android 15.
+     */
+    private void armObservedTouch() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            observedTouchStatus = "api_lt_34";
+            return;
+        }
+        AccessibilityServiceInfo info = getServiceInfo();
+        if (info == null) {
+            observedTouchStatus = "service_info_null";
+            return;
+        }
+        try {
+            java.lang.reflect.Method setter = AccessibilityServiceInfo.class.getMethod(
+                    "setObservedMotionEventSources", int.class);
+            setter.invoke(info, InputDevice.SOURCE_TOUCHSCREEN);
+            setServiceInfo(info);
+            observedTouchStatus = "armed_observed_touchscreen";
+        } catch (NoSuchMethodException e) {
+            observedTouchStatus = "unavailable:no_public_observed_api";
+            Log.i(TAG, "S-09 setObservedMotionEventSources not present on API " + Build.VERSION.SDK_INT);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            observedTouchStatus = "denied:" + cause.getClass().getSimpleName();
+            Log.i(TAG, "S-09 setObservedMotionEventSources rejected: " + observedTouchStatus);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            observedTouchStatus = "denied:" + e.getClass().getSimpleName();
+            Log.i(TAG, "S-09 setObservedMotionEventSources failed: " + observedTouchStatus);
+        }
+    }
+
+    String observedTouchStatus() {
+        return observedTouchStatus;
+    }
+
+    int observedTouchCount() {
+        return observedTouchEvents.get();
+    }
+
+    /**
+     * Pure-JVM testable S-09 panel-only touch filter (§5.7): accepts only real touchscreen panel
+     * events ({@code deviceId > 0}, {@code SOURCE_TOUCHSCREEN}), never virtual/injected devices
+     * ({@code deviceId <= 0}).
+     */
+    static boolean isPanelTouchscreenEvent(int source, int deviceId) {
+        return deviceId > 0
+                && (source & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN;
+    }
+
+    /**
+     * Pure-JVM testable mapping from a real panel gesture's action + elapsed duration to a
+     * {@link TakeoverController.Touch} (decision 34): {@code ACTION_CANCEL} maps to palm (stray),
+     * {@code ACTION_UP} with {@code durationMs < STRAY_MAX_DURATION_MS} maps to a stray graze
+     * (1.5 s pause), and {@code ACTION_UP}/{@code ACTION_MOVE} with
+     * {@code durationMs >= STRAY_MAX_DURATION_MS} maps to a real owner takeover (cancels task).
+     * Returns {@code null} when no dispatch should occur yet (e.g. initial {@code ACTION_DOWN} or
+     * short {@code ACTION_MOVE}).
+     */
+    static TakeoverController.Touch classifyPanelTouch(int actionMasked, long durationMs, String pkg) {
+        String safePkg = pkg == null || pkg.isBlank() ? "(unknown)" : pkg;
+        long d = Math.max(0L, durationMs);
+        if (actionMasked == MotionEvent.ACTION_CANCEL) {
+            return TakeoverController.Touch.palm(safePkg);
+        }
+        if (actionMasked == MotionEvent.ACTION_UP) {
+            boolean real = d >= TakeoverController.STRAY_MAX_DURATION_MS;
+            return TakeoverController.Touch.tap(safePkg, d, real, "panel_touch");
+        }
+        if (actionMasked == MotionEvent.ACTION_MOVE && d >= TakeoverController.STRAY_MAX_DURATION_MS) {
+            return TakeoverController.Touch.tap(safePkg, d, true, "panel_touch");
+        }
+        return null;
+    }
+
+    @Override
+    public void onMotionEvent(MotionEvent event) {
+        if (event == null || !isPanelTouchscreenEvent(event.getSource(), event.getDeviceId())) {
+            return;
+        }
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchDownEventTimeMs = event.getEventTime();
+            touchEscalatedForGesture = false;
+            return;
+        }
+        if (touchEscalatedForGesture) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                touchDownEventTimeMs = -1L;
+                touchEscalatedForGesture = false;
+            }
+            return;
+        }
+        long durationMs = touchDownEventTimeMs >= 0L
+                ? Math.max(0L, event.getEventTime() - touchDownEventTimeMs)
+                : 0L;
+        TakeoverController.Touch touch = classifyPanelTouch(action, durationMs, lastActivePackage);
+        if (touch == null) {
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            touchEscalatedForGesture = true;
+        } else {
+            touchDownEventTimeMs = -1L;
+            touchEscalatedForGesture = false;
+        }
+        observedTouchEvents.incrementAndGet();
+        try {
+            ((ActuatorApp) getApplication()).takeoverController().onTouch(touch);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "S-09 onMotionEvent forwarding failed: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * S-10 (#20): invokes {@link AccessibilityService#takeScreenshot} and reports metadata only
+     * (latency, dimensions, error code); immediately closes the {@link HardwareBuffer} and never
+     * stores or transmits pixels.
+     */
+    void probeTakeScreenshot(Consumer<ScreenshotProbeResult> callback) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            callback.accept(new ScreenshotProbeResult(false, -1, 0L, 0, 0, false));
+            return;
+        }
+        final long startMs = SystemClock.elapsedRealtime();
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                @Override
+                public void onSuccess(ScreenshotResult screenshot) {
+                    long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+                    int w = 0;
+                    int h = 0;
+                    boolean nonEmpty = false;
+                    HardwareBuffer buf = screenshot == null ? null : screenshot.getHardwareBuffer();
+                    if (buf != null) {
+                        try {
+                            w = buf.getWidth();
+                            h = buf.getHeight();
+                            nonEmpty = w > 0 && h > 0;
+                        } finally {
+                            buf.close();
+                        }
+                    }
+                    callback.accept(new ScreenshotProbeResult(true, 0, elapsed, w, h, nonEmpty));
+                }
+
+                @Override
+                public void onFailure(int errorCode) {
+                    long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+                    callback.accept(new ScreenshotProbeResult(false, errorCode, elapsed, 0, 0, false));
+                }
+            });
+        } catch (RuntimeException e) {
+            long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - startMs);
+            callback.accept(new ScreenshotProbeResult(false, -2, elapsed, 0, 0, false));
+        }
     }
 
     @Override
@@ -131,6 +319,9 @@ public final class HandsService extends AccessibilityService {
         long now = SystemClock.uptimeMillis();
         int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (!pkg.isEmpty() && !"com.android.systemui".equals(pkg)) {
+                lastActivePackage = pkg;
+            }
             settler.onWindowStateChanged(pkg, now);
         } else if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             // Ignore background SystemUI status-bar ticks (clock/signal/battery) so they do not
