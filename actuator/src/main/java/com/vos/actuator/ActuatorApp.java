@@ -2,13 +2,21 @@ package com.vos.actuator;
 
 import android.app.Application;
 import android.app.KeyguardManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import com.vos.actuator.comms.NotificationReader;
+import com.vos.actuator.memory.KeystoreSealer;
+import com.vos.actuator.memory.OwnerMemory;
+import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.mode.ModeController;
+import com.vos.actuator.screen.ScreenControl;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.ui.AppMemory;
 import com.vos.actuator.ui.ScreenSettler;
 import com.vos.actuator.ui.UiAgentBridge;
 import com.vos.actuator.ui.UiSafetyGate;
+import com.vos.actuator.undo.UndoJournal;
 import com.vos.actuator.vault.ActuatorKeystoreKeys;
 import com.vos.actuator.vault.AesGcmVaultSealer;
 import com.vos.actuator.vault.OwnerVault;
@@ -62,7 +70,32 @@ public final class ActuatorApp extends Application {
                     }
                 },
                 () -> ownerSettings.on("quiet_headset_speech"),
-                ModeController.Hooks.NOOP,
+                new ModeController.Hooks() {
+                    private final Handler main = new Handler(Looper.getMainLooper());
+
+                    @Override
+                    public void releaseMicAndStopHotword(AgentMode newMode) {
+                        TurnService.stopForModeChange("mode_" + newMode.wireValue());
+                    }
+
+                    @Override
+                    public void abortActiveWorkForPause(String sourceAuditName) {
+                        TurnService.stopForModeChange("mode_paused:" + sourceAuditName);
+                        main.post(() -> {
+                            TypedChat chat;
+                            synchronized (ActuatorApp.this) {
+                                chat = typedChat;
+                            }
+                            if (chat != null) {
+                                chat.stop("mode_paused:" + sourceAuditName);
+                            }
+                        });
+                    }
+
+                    @Override public void holdInternalTimers() { }
+                    @Override public void releaseHeldInternalTimers() { }
+                    @Override public void notifyQuietSuggestion(ModeController.QuietSuggestionReason r, String d) { }
+                },
                 SystemClock::uptimeMillis,
                 line -> audit.record(line));
         ownerPresence = new OwnerPresence(SystemClock::uptimeMillis, line -> audit.record(line));
@@ -115,6 +148,12 @@ public final class ActuatorApp extends Application {
     private AppMemory appMemory;
     private AndroidScreenPlatform screenPlatform;
     private UiAgentBridge uiAgentBridge;
+    private AndroidSettingsPlatform settingsPlatform;
+    private UndoJournal undoJournal;
+    private ScreenControl screenControl;
+    private OwnerMemory ownerMemory;
+    private NotificationReader notificationReader;
+    private M2ToolBridge m2ToolBridge;
     private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
     /** Typed chat (decision 21): the actuator-owned typed turns and the chat thread. */
@@ -192,6 +231,77 @@ public final class ActuatorApp extends Application {
                     SystemClock::uptimeMillis);
         }
         return uiAgentBridge;
+    }
+
+    /** Undo journal for reversible volume, DND, and brightness changes (M2-UNDO-01 #155). */
+    public synchronized UndoJournal undoJournal() {
+        if (undoJournal == null) {
+            undoJournal = new UndoJournal(
+                    audit::writable,
+                    line -> audit.record(line),
+                    System::currentTimeMillis,
+                    new File(getFilesDir(), "undo/journal.json"));
+        }
+        return undoJournal;
+    }
+
+    /** Screen wake/sleep/keep-awake/brightness controller (M2-SCREEN-01 #59/#60). */
+    public synchronized ScreenControl screenControl() {
+        if (screenControl == null) {
+            screenControl = new ScreenControl(
+                    new AndroidScreenControlPlatform(this),
+                    ScreenControl.RevertScheduler.NOOP,
+                    audit::writable,
+                    line -> audit.record(line));
+        }
+        return screenControl;
+    }
+
+    /** Actuator-owned encrypted OwnerMemory store (M2-MEM-01 #83). */
+    public synchronized OwnerMemory ownerMemory() {
+        if (ownerMemory == null) {
+            ownerMemory = new OwnerMemory(
+                    new File(getFilesDir(), "memory/owner_memory.enc"),
+                    new KeystoreSealer("vos_owner_memory_v1"),
+                    line -> audit.record(line),
+                    audit::writable,
+                    turnId -> typedChat().isOpen(turnId) || TurnService.isOpen(turnId),
+                    () -> true,
+                    System::currentTimeMillis);
+        }
+        return ownerMemory;
+    }
+
+    /** Quoted notification reader backed by {@link NotificationsService} (M2-INJ-01 #152). */
+    public synchronized NotificationReader notificationReader() {
+        if (notificationReader == null) {
+            notificationReader = new NotificationReader(
+                    NotificationsService.platform(),
+                    audit::writable,
+                    line -> audit.record(line));
+        }
+        return notificationReader;
+    }
+
+    /** Unified M2 tool bridge dispatched by {@link TurnService} and {@link TypedChat}. */
+    synchronized M2ToolBridge m2ToolBridge() {
+        if (m2ToolBridge == null) {
+            if (settingsPlatform == null) {
+                settingsPlatform = new AndroidSettingsPlatform(this);
+            }
+            m2ToolBridge = new M2ToolBridge(
+                    modeController,
+                    screenControl(),
+                    undoJournal(),
+                    settingsPlatform,
+                    null,
+                    ownerMemory(),
+                    notificationReader(),
+                    null,
+                    null,
+                    audit::writable);
+        }
+        return m2ToolBridge;
     }
 
     /** Guards ActuatorService: only the session package, signed with this app's cert (§5.3). */

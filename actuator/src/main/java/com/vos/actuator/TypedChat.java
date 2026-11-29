@@ -121,6 +121,9 @@ final class TypedChat {
      * foreground service ({@link TypedTurnService}).
      */
     String send(String text, String source) {
+        if (!app.modeController().allowTypedTurn(source)) {
+            return "VOS is paused. Resume it to send a message.";
+        }
         String t = text == null ? "" : text.strip();
         if (t.isEmpty()) {
             return "Nothing to send.";
@@ -304,15 +307,29 @@ final class TypedChat {
             return null;
         }
         long t0 = android.os.SystemClock.elapsedRealtime();
-        boolean acts = may == TypedTurnState.Tool.RUN && FastTools.changesState(name);
+        boolean m2 = M2ToolBridge.knows(name);
+        boolean acts = may == TypedTurnState.Tool.RUN
+                && (m2 ? M2ToolBridge.changesState(name) : FastTools.changesState(name));
         if (acts) {
             app.indicator().actingStarted(turnId);
         }
         FastTools.Result r;
         try {
-            r = may == TypedTurnState.Tool.STOPPED
-                    ? FastTools.Result.of(FastTools.Status.FAILED, "detail", "the owner stopped the turn")
-                    : app.fastTools().run(name, argsJson, FastTools.MediaIntent.NONE); // no summon: nothing to restore
+            if (may == TypedTurnState.Tool.STOPPED) {
+                r = FastTools.Result.of(FastTools.Status.FAILED, "detail", "the owner stopped the turn");
+            } else if (!app.modeController().allowToolDispatch(name, turnId)) {
+                r = FastTools.Result.of(FastTools.Status.FAILED, "detail", "mode_paused");
+            } else if (m2) {
+                android.app.KeyguardManager km = app.getSystemService(android.app.KeyguardManager.class);
+                boolean locked = km == null || km.isKeyguardLocked();
+                M2ToolBridge.CallContext ctx = new M2ToolBridge.CallContext(
+                        turnId, android.os.Binder.getCallingUid(), locked, !locked, false, false,
+                        com.vos.actuator.memory.OwnerMemory.Origin.OWNER_TURN,
+                        com.vos.actuator.mode.ModeSource.SESSION_TOOL);
+                r = app.m2ToolBridge().run(ctx, name, argsJson);
+            } else {
+                r = app.fastTools().run(name, argsJson, FastTools.MediaIntent.NONE); // no summon: nothing to restore
+            }
         } finally {
             if (acts) {
                 app.indicator().actingEnded(turnId);
