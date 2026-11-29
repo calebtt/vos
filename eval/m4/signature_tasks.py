@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -37,7 +38,21 @@ EXPECTED_SIGNATURE_IDS: tuple[str, ...] = (
     "sig.11_quiet_mode_typed_parity",
 )
 
+SOUND_REQUIRED_IDS: frozenset[str] = frozenset({
+    "sig.01_maps_traffic_duplex",
+    "sig.02_video_loopback_save",
+    "sig.03_speaker_vs_headset_route",
+    "sig.04_stop_all_noise",
+    "sig.08_read_flag_secure_screen",
+    "sig.10_offline_pause_stop_timer",
+})
+
+SANDBOXED_PLAY_REQUIRED_IDS: frozenset[str] = frozenset({
+    "sig.01_maps_traffic_duplex",
+})
+
 VALID_STATUSES: frozenset[str] = frozenset({"jvm_partial", "tier_p_verified"})
+GATING_TEST_RE = re.compile(r"^[A-Z][A-Z0-9-]{2,23}$")
 
 
 @dataclass(frozen=True)
@@ -66,7 +81,7 @@ SIGNATURE_TASKS: tuple[SignatureTaskRow, ...] = (
             "actuator/src/test/java/com/vos/actuator/sessionguard/VirtualAudioProbePolicyTest.java",
             "actuator/src/test/java/com/vos/actuator/sessionguard/AppAssistStopGuardTest.java",
         ),
-        notes="JVM duplex probe/stop guards verified; live Maps Gemini duplex requires Pixel 7 Tier-P build + sandboxed Play.",
+        notes="JVM M4-AUD-10 virtual-audio fallback policy (VirtualAudioProbePolicyTest) & M4-AUD-09 APP_ASSIST cancel token (AppAssistStopGuardTest) verified; live Maps Gemini duplex, media restore & honest NEEDS_GOOGLE without Play (M4-AUD-08) pending Pixel 7 Tier P + sandboxed Play.",
     ),
     SignatureTaskRow(
         task_id="sig.02_video_loopback_save",
@@ -108,7 +123,7 @@ SIGNATURE_TASKS: tuple[SignatureTaskRow, ...] = (
             "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java",
             "actuator/src/test/java/com/vos/actuator/OfflinePlaneDispatcherTest.java",
         ),
-        notes="JVM AudioPlane stop & offline stop grammar verified; live multi-player mute/stop pending Pixel 7 Tier P.",
+        notes="JVM AudioPlaneTest (VOS turn stop) & OfflinePlaneDispatcherTest (offline media_control stop) verified; live multi-player mute/stop pending Pixel 7 Tier P.",
     ),
     SignatureTaskRow(
         task_id="sig.05_any_installed_app_rung7",
@@ -164,12 +179,12 @@ SIGNATURE_TASKS: tuple[SignatureTaskRow, ...] = (
             "actuator/src/test/java/com/vos/actuator/ui/FullTreeMarkBuilderTest.java",
             "actuator/src/test/java/com/vos/actuator/ui/UiAgentBridgeTest.java",
         ),
-        notes="JVM FLAG_SECURE wireframe-only masking & 0 secure pixels verified; live FLAG_SECURE fixture app pending Pixel 7 Tier P.",
+        notes="JVM FullTreeMarkBuilderTest verifies FLAG_SECURE wireframeOnly & 0 uploaded_secure_pixel_bytes; UiAgentBridgeTest verifies OTP [secure] redaction & IME masked_region veto; live FLAG_SECURE fixture app pending Pixel 7 Tier P.",
     ),
     SignatureTaskRow(
         task_id="sig.09_keep_screen_on_cooking",
         prompt_summary='"Keep the screen on while I cook, then put it back"',
-        gating_test=None,
+        gating_test="M2-SCREEN-01",
         makes_sound=False,
         requires_sandboxed_play=False,
         touches_phone_dialer_messaging=False,
@@ -178,7 +193,7 @@ SIGNATURE_TASKS: tuple[SignatureTaskRow, ...] = (
             "actuator/src/test/java/com/vos/actuator/screen/ScreenControlTest.java",
             "actuator/src/test/java/com/vos/actuator/timer/TimerSchedulerTest.java",
         ),
-        notes="JVM ScreenControl keep-awake/revert & TimerScheduler auto-revert verified; live demo pending Pixel 7 Tier P.",
+        notes="JVM ScreenControlTest verifies keep-awake + timer revert and TimerSchedulerTest verifies settings auto-revert; live demo pending Pixel 7 Tier P.",
     ),
     SignatureTaskRow(
         task_id="sig.10_offline_pause_stop_timer",
@@ -226,7 +241,7 @@ def validate_matrix(
     repo_root: Path = REPO_ROOT,
     matrix: Sequence[SignatureTaskRow] = SIGNATURE_TASKS,
 ) -> list[str]:
-    """Validates all 11 signature tasks, 0 Phone/Dialer/Messaging gate, and repo-relative refs."""
+    """Validates all 11 signature tasks, house-rule invariants, gating test IDs, and repo-relative refs."""
     errors: list[str] = []
     seen_ids: list[str] = []
     root_resolved = repo_root.resolve()
@@ -235,6 +250,12 @@ def validate_matrix(
         seen_ids.append(entry.task_id)
         if entry.tier_p_status not in VALID_STATUSES:
             errors.append(f"{entry.task_id}: invalid tier_p_status {entry.tier_p_status!r}")
+        if entry.gating_test is not None and not GATING_TEST_RE.match(entry.gating_test):
+            errors.append(f"{entry.task_id}: invalid gating_test token {entry.gating_test!r}")
+        if entry.task_id in SOUND_REQUIRED_IDS and not entry.makes_sound:
+            errors.append(f"{entry.task_id}: sound-making row must set makes_sound=True")
+        if entry.task_id in SANDBOXED_PLAY_REQUIRED_IDS and not entry.requires_sandboxed_play:
+            errors.append(f"{entry.task_id}: Maps row must set requires_sandboxed_play=True")
         if entry.touches_phone_dialer_messaging:
             errors.append(
                 f"{entry.task_id}: M4-SIG-01 hard gate forbids Phone/Dialer/Messaging contact"

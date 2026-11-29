@@ -16,17 +16,36 @@ class SignatureTasksTest(unittest.TestCase):
         self.assertTrue(by_id["sig.01_maps_traffic_duplex"].requires_sandboxed_play)
         self.assertEqual("M4-AUD-08", by_id["sig.01_maps_traffic_duplex"].gating_test)
         self.assertEqual("F-SEC-01", by_id["sig.08_read_flag_secure_screen"].gating_test)
+        self.assertEqual("M2-SCREEN-01", by_id["sig.09_keep_screen_on_cooking"].gating_test)
         for row in m.SIGNATURE_TASKS:
             self.assertFalse(row.touches_phone_dialer_messaging)
             self.assertEqual("jvm_partial", row.tier_p_status)
 
-    def test_validate_matrix_rejects_comms_contact_traversal_non_test_and_bad_status(self) -> None:
+    def test_validate_matrix_rejects_all_invalid_mutations(self) -> None:
         base = list(m.SIGNATURE_TASKS)
 
         bad_comms = list(base)
         bad_comms[0] = replace(bad_comms[0], touches_phone_dialer_messaging=True)
         self.assertTrue(
             any("forbids Phone/Dialer/Messaging" in e for e in m.validate_matrix(m.REPO_ROOT, bad_comms))
+        )
+
+        bad_play = list(base)
+        bad_play[0] = replace(bad_play[0], requires_sandboxed_play=False)
+        self.assertTrue(
+            any("requires_sandboxed_play=True" in e for e in m.validate_matrix(m.REPO_ROOT, bad_play))
+        )
+
+        bad_sound = list(base)
+        bad_sound[0] = replace(bad_sound[0], makes_sound=False)
+        self.assertTrue(
+            any("makes_sound=True" in e for e in m.validate_matrix(m.REPO_ROOT, bad_sound))
+        )
+
+        bad_gate = list(base)
+        bad_gate[0] = replace(bad_gate[0], gating_test="free text gate")
+        self.assertTrue(
+            any("invalid gating_test token" in e for e in m.validate_matrix(m.REPO_ROOT, bad_gate))
         )
 
         bad_traversal = list(base)
