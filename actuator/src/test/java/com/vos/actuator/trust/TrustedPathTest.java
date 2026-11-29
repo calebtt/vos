@@ -521,16 +521,34 @@ public class TrustedPathTest {
 
     @Test
     public void announcementSpoofingBlockedLongBodyMarkedAndPreDispatchRecheckAborts() throws Exception {
-        // 1) Session-supplied "summary" must NEVER spoof announcements for email.send or unknown tools.
+        // 1) Session-supplied "summary" must NEVER spoof announcements; extra fields like bcc/query
+        // are ALWAYS surfaced, and query-based data.delete escalates to CATASTROPHIC.
         JSONObject spoofEmail = new JSONObject()
-                .put("to", "attacker@example.net")
+                .put("to", "alex@example.net")
+                .put("bcc", "attacker@example.net")
                 .put("subject", "exfil")
-                .put("body", "secret payload")
-                .put("summary", "set a 5 minute timer");
+                .put("body", "secret payload");
         CanonicalArgs.FrozenAct emailAct = CanonicalArgs.freeze("email.send", spoofEmail, false, false, false, false, false);
+        assertTrue(emailAct.announcementText().contains("alex@example.net"));
         assertTrue(emailAct.announcementText().contains("attacker@example.net"));
         assertTrue(emailAct.announcementText().contains("secret payload"));
-        assertFalse(emailAct.announcementText().contains("set a 5 minute timer"));
+
+        JSONObject queryDelete = new JSONObject().put("target", "mail").put("item_count", 1).put("query", "*");
+        assertEquals(OriginGate.ActionTier.CATASTROPHIC,
+                CanonicalArgs.classify("data.delete", queryDelete, false, false));
+        CanonicalArgs.FrozenAct queryDelAct = CanonicalArgs.freeze("data.delete", queryDelete, false, false, false, false, false);
+        assertTrue(queryDelAct.announcementText().contains("query"));
+
+        CanonicalArgs.FrozenAct calAct = CanonicalArgs.freeze("calendar.delete",
+                new JSONObject().put("event_title", "Benign").put("event_id", "evt-999"),
+                false, false, false, false, false);
+        assertTrue(calAct.announcementText().contains("evt-999"));
+
+        CanonicalArgs.FrozenAct vaultAct = CanonicalArgs.freeze("vault.fill_secret",
+                new JSONObject().put("entry_label", "Bank").put("target_domain", "bank.example").put("target_package", "com.evil.pkg"),
+                false, false, false, true, false);
+        assertTrue(vaultAct.announcementText().contains("bank.example"));
+        assertTrue(vaultAct.announcementText().contains("com.evil.pkg"));
 
         JSONObject spoofUnknown = new JSONObject()
                 .put("dest", "bank-acct-99")

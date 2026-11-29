@@ -112,7 +112,11 @@ public final class CanonicalArgs {
             }
             if (resolvedArgs.optBoolean("deletes_account", false)
                     || resolvedArgs.optBoolean("all", false)
-                    || resolvedArgs.optBoolean("recursive", false)) {
+                    || resolvedArgs.optBoolean("recursive", false)
+                    || resolvedArgs.has("query")
+                    || resolvedArgs.has("filter")
+                    || resolvedArgs.has("where")
+                    || resolvedArgs.has("pattern")) {
                 return OriginGate.ActionTier.CATASTROPHIC;
             }
             int effectiveCount = effectiveDeleteCount(resolvedArgs);
@@ -230,34 +234,49 @@ public final class CanonicalArgs {
             String dest = sanitizeLabel(args.optString("recipient_address", ""));
             String body = sanitizePayload(args.optString("body", ""));
             String target = dest.isEmpty() ? recipient : recipient + " (" + dest + ")";
-            return "VOS confirm — " + cue + " Sending to " + target + ": \"" + body + "\"";
+            return withExtraArgs("VOS confirm — " + cue + " Sending to " + target + ": \"" + body + "\"",
+                    args, Set.of("recipient_name", "recipient_address", "body"));
         }
         if ("comms.call".equals(lower)) {
             String callee = sanitizeLabel(args.optString("callee_name", "unknown contact"));
             String number = sanitizeLabel(args.optString("phone_number", ""));
             String target = number.isEmpty() ? callee : callee + " (" + number + ")";
-            return "VOS confirm — " + cue + " Calling " + target + ".";
+            return withExtraArgs("VOS confirm — " + cue + " Calling " + target + ".",
+                    args, Set.of("callee_name", "phone_number"));
         }
         if ("email.send".equals(lower)) {
             String to = sanitizeLabel(args.optString("to", "unknown recipient"));
             String subject = sanitizeLabel(args.optString("subject", ""));
             String body = sanitizePayload(args.optString("body", ""));
-            return "VOS confirm — " + cue + " Emailing " + to
+            return withExtraArgs("VOS confirm — " + cue + " Emailing " + to
                     + (subject.isEmpty() ? "" : " subject \"" + subject + "\"")
-                    + ": \"" + body + "\"";
+                    + ": \"" + body + "\"",
+                    args, Set.of("to", "subject", "body"));
         }
         if ("calendar.delete".equals(lower)) {
-            String title = sanitizeLabel(args.optString("event_title", args.optString("event_id", "calendar event")));
-            return "VOS confirm — " + cue + " Deleting calendar event \"" + title + "\".";
+            String title = sanitizeLabel(args.optString("event_title", ""));
+            String id = sanitizeLabel(args.optString("event_id", ""));
+            String desc = !title.isEmpty() && !id.isEmpty() ? "\"" + title + "\" (id=" + id + ")"
+                    : (!id.isEmpty() ? "id=" + id : (!title.isEmpty() ? "\"" + title + "\"" : "calendar event"));
+            return withExtraArgs("VOS confirm — " + cue + " Deleting calendar event " + desc + ".",
+                    args, Set.of("event_title", "event_id"));
         }
         if ("app.uninstall".equals(lower)) {
-            String pkg = sanitizeLabel(args.optString("package", args.optString("app_name", "unknown app")));
-            return "VOS confirm — " + cue + " Uninstalling app " + pkg + ".";
+            String pkg = sanitizeLabel(args.optString("package", ""));
+            String name = sanitizeLabel(args.optString("app_name", ""));
+            String target = !pkg.isEmpty() && !name.isEmpty() ? name + " (" + pkg + ")"
+                    : (!pkg.isEmpty() ? pkg : (!name.isEmpty() ? name : "unknown app"));
+            return withExtraArgs("VOS confirm — " + cue + " Uninstalling app " + target + ".",
+                    args, Set.of("package", "app_name"));
         }
         if ("vault.fill_secret".equals(lower)) {
             String label = sanitizeLabel(args.optString("entry_label", args.optString("slot", "vault entry")));
-            String target = sanitizeLabel(args.optString("target_domain", args.optString("target_package", "active app")));
-            return "VOS confirm — " + cue + " Filling vault credential " + label + " into " + target + ".";
+            String domain = sanitizeLabel(args.optString("target_domain", ""));
+            String pkg = sanitizeLabel(args.optString("target_package", ""));
+            String target = !domain.isEmpty() && !pkg.isEmpty() ? domain + " / " + pkg
+                    : (!domain.isEmpty() ? domain : (!pkg.isEmpty() ? pkg : "active app"));
+            return withExtraArgs("VOS confirm — " + cue + " Filling vault credential " + label + " into " + target + ".",
+                    args, Set.of("entry_label", "slot", "target_domain", "target_package"));
         }
         if ("commerce.pay".equals(lower)) {
             String payee = sanitizeLabel(args.optString("payee", "unknown payee"));
@@ -266,7 +285,8 @@ public final class CanonicalArgs {
             String memo = sanitizePayload(args.optString("memo", ""));
             String total = currency.isEmpty() ? amount : amount + " " + currency;
             String base = "VOS catastrophic confirm — " + cue + " Paying " + total + " to " + payee;
-            return memo.isEmpty() ? base : base + " — memo: \"" + memo + "\"";
+            String msg = memo.isEmpty() ? base : base + " — memo: \"" + memo + "\"";
+            return withExtraArgs(msg, args, Set.of("payee", "amount", "currency", "memo"));
         }
         if ("system.reset".equals(lower) || "account.change".equals(lower) || "settings.security".equals(lower)) {
             String rawCanonical = sanitizePayload(canonicalizeObject(args));
@@ -279,20 +299,46 @@ public final class CanonicalArgs {
             boolean acct = args.optBoolean("deletes_account", false);
             String scope = acct ? "account " + target
                     : (count >= 0 ? count + " items in " + target : "unspecified items in " + target);
-            return "VOS confirm — " + cue + " Deleting " + scope + ".";
+            return withExtraArgs("VOS confirm — " + cue + " Deleting " + scope + ".",
+                    args, Set.of("target", "item_count", "deletes_account"));
         }
         if ("ui.commit".equals(lower)) {
             String app = sanitizeLabel(args.optString("app", "active app"));
             String button = sanitizeLabel(args.optString("button", "commit button"));
             String draft = sanitizePayload(args.optString("draft_text", ""));
             String base = "VOS confirm — " + cue + " Tapping " + button + " in " + app;
-            return draft.isEmpty() ? base : base + " with draft: \"" + draft + "\"";
+            String msg = draft.isEmpty() ? base : base + " with draft: \"" + draft + "\"";
+            return withExtraArgs(msg, args, Set.of("app", "button", "draft_text"));
         }
         // NEVER trust a session-supplied free-form "summary" field: serialize the actual canonical
         // arguments directly so the owner always hears/sees the true tool and arguments.
         String canonicalArgs = sanitizePayload(canonicalizeObject(args));
         return "VOS confirm — " + cue + " Running " + sanitizeLabel(toolName)
                 + " with args: \"" + canonicalArgs + "\"";
+    }
+
+    /**
+     * Appends any argument keys not explicitly read by a per-tool announcement template (in sorted
+     * canonical JSON form) so hidden fields like {@code bcc}, {@code attachments}, or {@code query}
+     * can NEVER be dispatched silently without appearing in the announcement.
+     */
+    private static String withExtraArgs(String base, JSONObject args, Set<String> consumedKeys) {
+        JSONObject extra = new JSONObject();
+        Iterator<String> it = args.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (!consumedKeys.contains(k)) {
+                try {
+                    extra.put(k, args.opt(k));
+                } catch (JSONException ignored) {
+                    // cannot happen for keys already in args
+                }
+            }
+        }
+        if (extra.length() == 0) {
+            return base;
+        }
+        return base + " [extra args: \"" + sanitizePayload(canonicalizeObject(extra)) + "\"]";
     }
 
     /** Produces deterministic sorted-key JSON with no extraneous whitespace. */
