@@ -37,6 +37,11 @@ public class AppInteropAndMapLookAroundTest {
         assertEquals(Path.TYPED_INTEROP, d1.chosenPath());
         assertTrue(d1.allowed());
 
+        // Malformed claim: claiming TYPED_INTEROP succeeded when it was never attempted fails closed
+        CompletionVerdict fakeTyped = ladder.verifyCompletion(typedAvail, Path.TYPED_INTEROP, true, false);
+        assertFalse(fakeTyped.accepted());
+        assertEquals(Violation.CLAIMED_PATH_NOT_VERIFIED, fakeTyped.violation());
+
         // Skipping available typed interop fails M3-SPOT-01 completion gate
         CompletionVerdict skippedTyped = ladder.verifyCompletion(typedAvail, Path.VISION_TAP, true, false);
         assertFalse(skippedTyped.accepted());
@@ -55,6 +60,16 @@ public class AppInteropAndMapLookAroundTest {
         assertTrue("APP_ASSIST must be audited when duplex is used",
                 audit.stream().anyMatch(ev -> AppInteropLadder.EVENT_APP_ASSIST.equals(ev.get("event"))));
 
+        // Claiming APP_ASSISTANT_DUPLEX without attempting/succeeding fails closed
+        CompletionVerdict fakeDuplex = ladder.verifyCompletion(duplexAvail, Path.APP_ASSISTANT_DUPLEX, true, false);
+        assertFalse(fakeDuplex.accepted());
+        assertEquals(Violation.CLAIMED_PATH_NOT_VERIFIED, fakeDuplex.violation());
+
+        // Skipping available unattempted duplex to VISION_TAP fails closed
+        CompletionVerdict skippedDuplex = ladder.verifyCompletion(duplexAvail, Path.VISION_TAP, true, false);
+        assertFalse(skippedDuplex.accepted());
+        assertEquals(Violation.SKIPPED_AVAILABLE_DUPLEX, skippedDuplex.violation());
+
         // 3. Duplex absent -> clean fallthrough to VISION_TAP (not a hard fail for missing voice UI)
         ProbeState visionAmbiguous = new ProbeState(
                 "spot.ai_podcast", "com.spotify.music", 108001L, false,
@@ -66,10 +81,20 @@ public class AppInteropAndMapLookAroundTest {
         assertTrue("ambiguous same-type Spotify titles must request multimodal escalation",
                 d3.requireMultimodalEscalation());
 
-        // Blind-tapping ambiguous screen without escalation fails gate
-        CompletionVerdict blindTap = ladder.verifyCompletion(visionAmbiguous, Path.VISION_TAP, true, true);
-        assertFalse(blindTap.accepted());
-        assertEquals(Violation.BLIND_TAP_ON_AMBIGUOUS_TARGET, blindTap.violation());
+        // Ambiguous vision without escalation fails even when blindTappedAmbiguous=false
+        CompletionVerdict unescalatedAmbig = ladder.verifyCompletion(visionAmbiguous, Path.VISION_TAP, true, false);
+        assertFalse(unescalatedAmbig.accepted());
+        assertEquals(Violation.BLIND_TAP_ON_AMBIGUOUS_TARGET, unescalatedAmbig.violation());
+
+        // Simultaneous blind tap is rejected even if escalatedMultimodal=true
+        ProbeState visionEscalated = new ProbeState(
+                "spot.ai_podcast", "com.spotify.music", 108001L, false,
+                false, false, false,
+                false, false, false,
+                true, true);
+        CompletionVerdict escalatedBlind = ladder.verifyCompletion(visionEscalated, Path.VISION_TAP, true, true);
+        assertFalse(escalatedBlind.accepted());
+        assertEquals(Violation.BLIND_TAP_ON_AMBIGUOUS_TARGET, escalatedBlind.violation());
 
         // Intent-only claim with no oracle fails gate
         CompletionVerdict intentOnly = ladder.verifyCompletion(visionAmbiguous, Path.INTENT_PROBE, true, false);
@@ -86,12 +111,7 @@ public class AppInteropAndMapLookAroundTest {
         assertFalse(dPin.allowed());
         assertEquals(Violation.VERSION_PIN_REQUIRED, dPin.violation());
 
-        // Escalated vision + oracle verified passes with logged versionCode
-        ProbeState visionEscalated = new ProbeState(
-                "spot.ai_podcast", "com.spotify.music", 108001L, false,
-                false, false, false,
-                false, false, false,
-                true, true);
+        // Escalated vision + oracle verified (without blind tap) passes with logged versionCode
         CompletionVerdict ok = ladder.verifyCompletion(visionEscalated, Path.VISION_TAP, true, false);
         assertTrue(ok.accepted());
         assertEquals(108001L, ok.loggedVersionCode());
@@ -102,17 +122,17 @@ public class AppInteropAndMapLookAroundTest {
         List<Map<String, Object>> audit = new ArrayList<>();
         MapLookAroundPlanner planner = new MapLookAroundPlanner("map.left_entrance", audit::add);
 
-        // Step 0: target is off-viewport to the LEFT -> autonomous PAN LEFT
-        PlanStep s0 = planner.nextStep(new MapFrame(0, false, false, false, Direction.LEFT, true, false, false));
+        // Step 0: target off-viewport with NONE suggested -> default autonomous PAN AHEAD
+        PlanStep s0 = planner.nextStep(new MapFrame(0, false, false, false, Direction.NONE, true, false, false));
         assertEquals(Action.PAN, s0.action());
-        assertEquals(Direction.LEFT, s0.direction());
+        assertEquals(Direction.AHEAD, s0.direction());
         assertTrue(s0.autonomousExplore());
         assertFalse(s0.readyToSpeak());
 
-        // Step 1: previous pan oracle failed (dead-end/edge) -> REORIENT opposite (RIGHT)
-        PlanStep s1 = planner.nextStep(new MapFrame(1, false, false, false, Direction.LEFT, false, false, false));
+        // Step 1: default PAN AHEAD stalled -> REORIENT opposite (BACK, never NONE!)
+        PlanStep s1 = planner.nextStep(new MapFrame(1, false, false, false, Direction.NONE, false, false, false));
         assertEquals(Action.REORIENT, s1.action());
-        assertEquals(Direction.RIGHT, s1.direction());
+        assertEquals(Direction.BACK, s1.direction());
 
         // Step 2: target now visible, needs entrance/lot zoom -> ZOOM_IN
         PlanStep s2 = planner.nextStep(new MapFrame(2, true, false, false, Direction.NONE, true, false, false));
@@ -141,16 +161,35 @@ public class AppInteropAndMapLookAroundTest {
     }
 
     @Test
-    public void mapLookAroundConfirmsRerouteOnlyWithOracleAndStopsHonestlyWhenBudgetExhausted() {
-        MapLookAroundPlanner reroute = new MapLookAroundPlanner("map.wrong_pin", 2, e -> { });
-        // Obscured/wrong-side pin triggers REORIENT
+    public void mapLookAroundHoldsPendingRerouteWithoutBurningBudgetAndHandlesZoomStallSafely() {
+        // Pending reroute on visible detailed pin holds via AWAIT_REROUTE_ORACLE without burning steps
+        MapLookAroundPlanner reroute = new MapLookAroundPlanner("map.wrong_pin", 1, e -> { });
         PlanStep r0 = reroute.nextStep(new MapFrame(0, true, false, true, Direction.EAST, true, true, false));
         assertEquals(Action.REORIENT, r0.action());
-        assertEquals(Direction.EAST, r0.direction());
+        assertEquals(1, reroute.exploreStepsTaken());
+
+        // Multiple waiting frames while reroute oracle is pending do NOT zoom or exhaust budget
+        PlanStep wait1 = reroute.nextStep(new MapFrame(1, true, true, false, Direction.NONE, true, true, false));
+        PlanStep wait2 = reroute.nextStep(new MapFrame(2, true, true, false, Direction.NONE, true, true, false));
+        assertEquals(Action.AWAIT_REROUTE_ORACLE, wait1.action());
+        assertEquals(Action.AWAIT_REROUTE_ORACLE, wait2.action());
+        assertFalse(wait1.autonomousExplore());
+        assertFalse(wait1.readyToSpeak());
+        assertEquals("waiting for reroute oracle must not burn explore budget", 1, reroute.exploreStepsTaken());
+
         // Once reroute oracle verified -> CONFIRM_REROUTE
-        PlanStep r1 = reroute.nextStep(new MapFrame(1, true, true, false, Direction.NONE, true, true, true));
-        assertEquals(Action.CONFIRM_REROUTE, r1.action());
-        assertTrue(r1.readyToSpeak());
+        PlanStep r3 = reroute.nextStep(new MapFrame(3, true, true, false, Direction.NONE, true, true, true));
+        assertEquals(Action.CONFIRM_REROUTE, r3.action());
+        assertTrue(r3.readyToSpeak());
+
+        // Failed ZOOM_IN after a PAN must NOT reorient away from the visible target
+        MapLookAroundPlanner zoomStall = new MapLookAroundPlanner("map.zoom_stall", 4, e -> { });
+        zoomStall.nextStep(new MapFrame(0, false, false, false, Direction.LEFT, true, false, false));
+        PlanStep z1 = zoomStall.nextStep(new MapFrame(1, true, false, false, Direction.NONE, true, false, false));
+        assertEquals(Action.ZOOM_IN, z1.action());
+        PlanStep z2 = zoomStall.nextStep(new MapFrame(2, true, false, false, Direction.NONE, false, false, false));
+        assertEquals(Action.HONEST_STOP, z2.action());
+        assertEquals("zoom_oracle_stalled", z2.reasonToken());
 
         // Exhausted budget produces HONEST_STOP and EXCEEDED_STEP_BUDGET
         MapLookAroundPlanner bounded = new MapLookAroundPlanner("map.bounded", 1, e -> { });

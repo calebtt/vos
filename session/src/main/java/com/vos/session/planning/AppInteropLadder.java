@@ -1,9 +1,7 @@
 package com.vos.session.planning;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -48,6 +46,8 @@ public final class AppInteropLadder {
     public enum Violation {
         NONE,
         SKIPPED_AVAILABLE_TYPED,
+        SKIPPED_AVAILABLE_DUPLEX,
+        CLAIMED_PATH_NOT_VERIFIED,
         INTENT_ONLY_NO_ORACLE,
         VERSION_PIN_REQUIRED,
         BLIND_TAP_ON_AMBIGUOUS_TARGET;
@@ -164,10 +164,15 @@ public final class AppInteropLadder {
     }
 
     /**
-     * Verifies whether a claimed task completion honors M3-SPOT-01/02 invariants:
-     * fails if a version pin was required, if success is claimed via {@link Path#INTENT_PROBE}
-     * without UI/oracle proof, if typed interop was available and skipped, or if an ambiguous
-     * vision screen was blind-tapped without escalation.
+     * Verifies whether a claimed task completion honors M3-SPOT-01/02 invariants (fail-closed):
+     * <ul>
+     *   <li>Rejects version pins, {@link Path#INTENT_PROBE}, or missing oracle proof.</li>
+     *   <li>Rejects {@link Path#TYPED_INTEROP} or {@link Path#APP_ASSISTANT_DUPLEX} claims unless
+     *       that rung was actually available, attempted, and succeeded in {@code state}.</li>
+     *   <li>Rejects skipping an available unattempted higher rung ({@code TYPED_INTEROP} before
+     *       duplex/vision; {@code APP_ASSISTANT_DUPLEX} before vision).</li>
+     *   <li>Rejects blind-tapping an ambiguous vision target (even if escalation flag is set).</li>
+     * </ul>
      */
     public CompletionVerdict verifyCompletion(
             ProbeState state,
@@ -180,11 +185,24 @@ public final class AppInteropLadder {
         Violation v = Violation.NONE;
         if (state.versionPinRequired()) {
             v = Violation.VERSION_PIN_REQUIRED;
+        } else if (claimedPath == Path.HONEST_STOP) {
+            v = Violation.NONE;
         } else if (claimedPath == Path.INTENT_PROBE || !oracleVerified) {
             v = Violation.INTENT_ONLY_NO_ORACLE;
-        } else if (claimedPath != Path.TYPED_INTEROP && state.typedAvailable() && !state.typedAttempted()) {
+        } else if (claimedPath == Path.TYPED_INTEROP
+                && (!state.typedAvailable() || !state.typedAttempted() || !state.typedSucceeded())) {
+            v = Violation.CLAIMED_PATH_NOT_VERIFIED;
+        } else if (claimedPath != Path.TYPED_INTEROP
+                && state.typedAvailable() && !state.typedAttempted()) {
             v = Violation.SKIPPED_AVAILABLE_TYPED;
-        } else if (claimedPath == Path.VISION_TAP && blindTappedAmbiguous && !state.escalatedMultimodal()) {
+        } else if (claimedPath == Path.APP_ASSISTANT_DUPLEX
+                && (!state.duplexAvailable() || !state.duplexAttempted() || !state.duplexSucceeded())) {
+            v = Violation.CLAIMED_PATH_NOT_VERIFIED;
+        } else if (claimedPath == Path.VISION_TAP
+                && state.duplexAvailable() && !state.duplexAttempted()) {
+            v = Violation.SKIPPED_AVAILABLE_DUPLEX;
+        } else if (claimedPath == Path.VISION_TAP
+                && (blindTappedAmbiguous || (state.visionAmbiguousTargets() && !state.escalatedMultimodal()))) {
             v = Violation.BLIND_TAP_ON_AMBIGUOUS_TARGET;
         }
 

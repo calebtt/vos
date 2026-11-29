@@ -20,11 +20,13 @@ import java.util.regex.Pattern;
  *       {@link Action#REORIENT} when the target pin/road/entrance is off-viewport or obscured —
  *       the driver must never have to say "scroll"/"pan"/"look around".</li>
  *   <li>Requires an explicit step oracle (viewport moved, zoom changed, new labels visible, or
- *       frame meaningfully changed) after each explore action; stalled/dead-end frames trigger
- *       {@link Action#REORIENT} rather than blind replay.</li>
+ *       frame meaningfully changed) after each explore action; stalled pans/reorients trigger
+ *       {@link Action#REORIENT} in the opposite direction (including {@code AHEAD <-> BACK}),
+ *       while a stalled zoom holds on target instead of wandering away.</li>
+ *   <li>Holds reroute confirmation via {@link Action#AWAIT_REROUTE_ORACLE} (without moving the
+ *       map or consuming exploration step budget) until the reroute oracle is verified.</li>
  *   <li>Refuses static single-screenshot answers when the target is off-viewport and refuses
  *       asking the driver to manipulate the map (both are hard {@code M3-MAP-01/02} failures).</li>
- *   <li>Destination/reroute corrections require a verified reroute oracle before confirming.</li>
  * </ul>
  *
  * <p>Emits token-only {@value #EVENT_STEP} audit records (never raw addresses, street names, or
@@ -43,6 +45,7 @@ public final class MapLookAroundPlanner {
         EAST,
         WEST,
         AHEAD,
+        BACK,
         LEFT,
         RIGHT;
 
@@ -56,9 +59,11 @@ public final class MapLookAroundPlanner {
                 case SOUTH -> NORTH;
                 case EAST -> WEST;
                 case WEST -> EAST;
+                case AHEAD -> BACK;
+                case BACK -> AHEAD;
                 case LEFT -> RIGHT;
                 case RIGHT -> LEFT;
-                default -> NONE;
+                case NONE -> NONE;
             };
         }
     }
@@ -67,6 +72,7 @@ public final class MapLookAroundPlanner {
         PAN,
         ZOOM_IN,
         REORIENT,
+        AWAIT_REROUTE_ORACLE,
         ANSWER,
         CONFIRM_REROUTE,
         HONEST_STOP;
@@ -138,6 +144,7 @@ public final class MapLookAroundPlanner {
     private final Consumer<Map<String, Object>> audit;
     private final List<ScratchpadEntry> scratchpad = new ArrayList<>();
     private int exploreStepsTaken;
+    private Action lastExploreAction = Action.HONEST_STOP;
     private Direction lastExploreDirection = Direction.NONE;
 
     public MapLookAroundPlanner(String taskId, int maxSteps, Consumer<Map<String, Object>> audit) {
@@ -170,26 +177,52 @@ public final class MapLookAroundPlanner {
                         frame.stepIndex(), step.action(), step.direction(), true, step.reasonToken()));
             } else if (frame.targetVisibleInViewport()
                     && frame.detailSufficient()
-                    && !frame.pinObscuredOrWrongSide()
-                    && !frame.rerouteRequested()) {
-                step = new PlanStep(
-                        Action.ANSWER, Direction.NONE, false, true, "target_observed_with_detail");
-                scratchpad.add(new ScratchpadEntry(
-                        frame.stepIndex(), step.action(), step.direction(), true, step.reasonToken()));
+                    && !frame.pinObscuredOrWrongSide()) {
+                if (frame.rerouteRequested()) {
+                    // Target is visible and ready; hold confirmation without moving the map or
+                    // burning explore step budget until the reroute oracle arrives.
+                    step = new PlanStep(
+                            Action.AWAIT_REROUTE_ORACLE, Direction.NONE, false, false,
+                            "await_reroute_oracle");
+                    scratchpad.add(new ScratchpadEntry(
+                            frame.stepIndex(), step.action(), step.direction(),
+                            frame.prevActionOraclePassed(), step.reasonToken()));
+                } else {
+                    step = new PlanStep(
+                            Action.ANSWER, Direction.NONE, false, true, "target_observed_with_detail");
+                    scratchpad.add(new ScratchpadEntry(
+                            frame.stepIndex(), step.action(), step.direction(), true, step.reasonToken()));
+                }
             } else if (exploreStepsTaken >= maxSteps) {
                 step = new PlanStep(
                         Action.HONEST_STOP, Direction.NONE, false, true, "explore_budget_exhausted");
                 scratchpad.add(new ScratchpadEntry(
                         frame.stepIndex(), step.action(), step.direction(), false, step.reasonToken()));
-            } else if (exploreStepsTaken > 0 && !frame.prevActionOraclePassed()) {
-                // Dead-end / stalled pan: reorient instead of blind replay.
+            } else if (exploreStepsTaken > 0
+                    && !frame.prevActionOraclePassed()
+                    && (lastExploreAction == Action.PAN || lastExploreAction == Action.REORIENT)) {
+                // Dead-end / stalled pan or reorient: reverse direction instead of blind replay.
                 Direction reorientDir = lastExploreDirection != Direction.NONE
                         ? lastExploreDirection.opposite()
-                        : frame.suggestedDirection();
+                        : (frame.suggestedDirection() != Direction.NONE
+                                ? frame.suggestedDirection()
+                                : Direction.BACK);
                 exploreStepsTaken++;
+                lastExploreAction = Action.REORIENT;
                 lastExploreDirection = reorientDir;
                 step = new PlanStep(
                         Action.REORIENT, reorientDir, true, false, "dead_end_reorient");
+                scratchpad.add(new ScratchpadEntry(
+                        frame.stepIndex(), step.action(), step.direction(), false, step.reasonToken()));
+            } else if (exploreStepsTaken > 0
+                    && !frame.prevActionOraclePassed()
+                    && lastExploreAction == Action.ZOOM_IN
+                    && frame.targetVisibleInViewport()
+                    && !frame.pinObscuredOrWrongSide()) {
+                // Zoom stalled (e.g. max zoom already reached) while target is already visible:
+                // stop honestly on target rather than panning away from it.
+                step = new PlanStep(
+                        Action.HONEST_STOP, Direction.NONE, false, true, "zoom_oracle_stalled");
                 scratchpad.add(new ScratchpadEntry(
                         frame.stepIndex(), step.action(), step.direction(), false, step.reasonToken()));
             } else if (frame.pinObscuredOrWrongSide()) {
@@ -197,6 +230,7 @@ public final class MapLookAroundPlanner {
                         ? frame.suggestedDirection()
                         : Direction.AHEAD;
                 exploreStepsTaken++;
+                lastExploreAction = Action.REORIENT;
                 lastExploreDirection = dir;
                 step = new PlanStep(
                         Action.REORIENT, dir, true, false, "wrong_side_or_obscured_pin");
@@ -208,24 +242,19 @@ public final class MapLookAroundPlanner {
                         ? frame.suggestedDirection()
                         : Direction.AHEAD;
                 exploreStepsTaken++;
+                lastExploreAction = Action.PAN;
                 lastExploreDirection = dir;
                 step = new PlanStep(
                         Action.PAN, dir, true, false, "autonomous_pan_off_viewport");
                 scratchpad.add(new ScratchpadEntry(
                         frame.stepIndex(), step.action(), step.direction(),
                         frame.prevActionOraclePassed(), step.reasonToken()));
-            } else if (!frame.detailSufficient()) {
+            } else {
+                // Target visible, detail insufficient -> zoom in without overwriting pan direction
                 exploreStepsTaken++;
+                lastExploreAction = Action.ZOOM_IN;
                 step = new PlanStep(
                         Action.ZOOM_IN, Direction.NONE, true, false, "autonomous_zoom_for_detail");
-                scratchpad.add(new ScratchpadEntry(
-                        frame.stepIndex(), step.action(), step.direction(),
-                        frame.prevActionOraclePassed(), step.reasonToken()));
-            } else {
-                // Reroute requested, destination visible, awaiting reroute oracle after tap/Start
-                exploreStepsTaken++;
-                step = new PlanStep(
-                        Action.ZOOM_IN, Direction.NONE, true, false, "await_reroute_oracle");
                 scratchpad.add(new ScratchpadEntry(
                         frame.stepIndex(), step.action(), step.direction(),
                         frame.prevActionOraclePassed(), step.reasonToken()));
@@ -264,7 +293,7 @@ public final class MapLookAroundPlanner {
         }
         if (exploreStepsTaken >= maxSteps
                 && !scratchpad.isEmpty()
-                && scratchpad.get(scratchpad.size() - 1).action() == Action.HONEST_STOP) {
+                && "explore_budget_exhausted".equals(scratchpad.get(scratchpad.size() - 1).noteToken())) {
             return GateFailure.EXCEEDED_STEP_BUDGET;
         }
         return GateFailure.NONE;
