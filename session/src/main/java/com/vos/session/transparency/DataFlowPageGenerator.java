@@ -84,10 +84,19 @@ public final class DataFlowPageGenerator {
     }
 
     /**
-     * Builds a generator from the live {@link EgressAllowlist}. Because the allowlist does not
-     * enumerate its hosts, the caller passes the configured host set it was built from; any of
-     * those hosts the allowlist does not actually admit is dropped (it cannot egress), and the
-     * remaining set is what must be documented.
+     * Builds a generator directly from the live {@link EgressAllowlist} without trusting a
+     * separately passed host list, guaranteeing 100% coverage of every actually allowlisted host.
+     */
+    public static DataFlowPageGenerator fromAllowlist(
+            EgressAllowlist allowlist,
+            VendorRetentionCatalog catalog,
+            List<DataFlowRoute> routes) {
+        Objects.requireNonNull(allowlist, "allowlist");
+        return new DataFlowPageGenerator(allowlist.hosts(), catalog, routes);
+    }
+
+    /**
+     * Builds a generator from the live {@link EgressAllowlist} filtered against {@code configuredHosts}.
      */
     public static DataFlowPageGenerator fromAllowlist(
             EgressAllowlist allowlist,

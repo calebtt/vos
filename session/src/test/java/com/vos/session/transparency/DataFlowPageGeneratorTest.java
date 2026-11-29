@@ -223,6 +223,17 @@ public final class DataFlowPageGeneratorTest {
         assertEquals("api.example.com", EXAMPLE_ROUTE.host());
     }
 
+    @Test
+    public void fromAllowlistDirectEnumeratesLiveAllowlistHostsWithoutDrift() {
+        EgressAllowlist allowlist = new EgressAllowlist(Set.of("api.x.ai", "undocumented.example.net"));
+        DataFlowPageGenerator gen = DataFlowPageGenerator.fromAllowlist(
+                allowlist, VendorRetentionCatalog.defaultCatalog(), List.of(XAI_ROUTE));
+        DataFlowPageGenerator.VerificationResult r = gen.verify();
+        assertFalse(r.ok());
+        assertEquals(List.of("undocumented.example.net"), r.undocumentedHosts());
+        assertEquals(Set.of("api.x.ai", "undocumented.example.net"), allowlist.hosts());
+    }
+
     private static DataFlowPageGenerator twoVendorGenerator() {
         return new DataFlowPageGenerator(
                 Set.of("api.x.ai", "api.example.com"),
