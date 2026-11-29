@@ -237,13 +237,16 @@ public final class SessionApp extends Application {
         return null;
     }
 
-    /** Structured {@code model.pick} audit line including fallback and spoken notice fields (M1-MODEL-01). */
+    /** Structured {@code model.pick} audit line including override, fallback, and notice fields (M1-MODEL-01). */
     static Map<String, Object> modelPickAuditLine(ModelPolicy.PickOutcome pick) {
         Map<String, Object> line = new LinkedHashMap<>();
         line.put("event", "model.pick");
         line.put("task_class", pick.taskClass);
         line.put("model", pick.selected == null ? null : pick.selected.id);
         line.put("fallback_used", pick.fallbackUsed);
+        if (pick.overrideUsed) {
+            line.put("override_used", true);
+        }
         if (pick.primaryId != null && (pick.selected == null || !pick.primaryId.equals(pick.selected.id))) {
             line.put("primary_model", pick.primaryId);
         }
