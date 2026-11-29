@@ -104,6 +104,7 @@ public final class AgentTeamBus {
     // All guarded by this.
     private final Map<String, Boolean> cancelledTurns = bounded();
     private final Map<String, String> vetoedActs = bounded(); // turnId + "/" + actId -> Q23 reason
+    private final Map<String, Boolean> trustedConfirmedActs = bounded(); // turnId + "/" + actId -> Announcer confirmed
     private final Map<String, Integer> escalations = bounded(); // goalId -> accepted escalations
     private final Map<String, String> overrides = bounded(); // goalId + "/" + turnId -> reason
 
@@ -148,6 +149,38 @@ public final class AgentTeamBus {
 
     public synchronized boolean isVetoed(String turnId, String actId) {
         return vetoedActs.containsKey(turnId + "/" + actId);
+    }
+
+    /**
+     * Records an Announcer-owned trusted-path confirmation for {@code (turnId, actId)} (§5.5).
+     * Only {@link AgentMsg.Role#ANNOUNCER} may grant this; a session-authored payload flag
+     * ({@code confirmed_by_trusted_path}) is never trusted on its own.
+     */
+    public boolean confirmTrustedAct(AgentMsg.Role confirmer, String turnId, String actId) {
+        boolean validIds = turnId != null && ID.matcher(turnId).matches()
+                && actId != null && ID.matcher(actId).matches();
+        boolean allowed = confirmer == AgentMsg.Role.ANNOUNCER && validIds;
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("event", "agent.trusted_confirm");
+        line.put("from_role", confirmer == null ? null : confirmer.wire());
+        line.put("turnId", turnId != null && ID.matcher(turnId).matches() ? turnId : "(invalid)");
+        line.put("actId", actId != null && ID.matcher(actId).matches() ? actId : "(invalid)");
+        line.put("verdict", allowed ? "confirmed" : VERDICT_REFUSED);
+        audit.accept(line);
+        if (!allowed) {
+            return false;
+        }
+        synchronized (this) {
+            if (cancelledTurns.containsKey(turnId)) {
+                return false;
+            }
+            trustedConfirmedActs.put(turnId + "/" + actId, Boolean.TRUE);
+            return true;
+        }
+    }
+
+    public synchronized boolean isTrustedConfirmed(String turnId, String actId) {
+        return turnId != null && actId != null && trustedConfirmedActs.containsKey(turnId + "/" + actId);
     }
 
     public synchronized int escalationCount(String goalId) {
@@ -214,8 +247,11 @@ public final class AgentTeamBus {
             return refuse(msg, VERDICT_ACTUATOR_EGRESS, "an actuator role never reaches a cloud backend or egress");
         }
         String rule;
+        boolean trustedConfirmed;
         synchronized (this) {
-            rule = stateRule(msg, ownerAuthorized);
+            String id = actId(msg.payload);
+            trustedConfirmed = id != null && trustedConfirmedActs.containsKey(msg.turnId + "/" + id);
+            rule = stateRule(msg, ownerAuthorized, trustedConfirmed);
             if (rule == null && msg.kind == AgentMsg.Kind.ESCALATE) {
                 escalations.put(msg.goalId, escalationCount(msg.goalId) + 1);
             }
@@ -228,14 +264,14 @@ public final class AgentTeamBus {
             return refuse(msg, rule, ruleReason(rule));
         }
         if (!msg.from.actuator && isExecutor(msg.to) && msg.kind != AgentMsg.Kind.CANCEL
-                && irreversible(msg.payload) && !msg.payload.optBoolean("confirmed_by_trusted_path", false)) {
+                && irreversible(msg.payload) && !trustedConfirmed) {
             return reroute(msg, depth);
         }
         return deliver(msg, msg.isVeto() ? VERDICT_VETO : VERDICT_DELIVERED, depth);
     }
 
     /** The stateful refusals, under the lock; null when the envelope may go. */
-    private String stateRule(AgentMsg msg, boolean ownerAuthorized) {
+    private String stateRule(AgentMsg msg, boolean ownerAuthorized, boolean trustedConfirmed) {
         if (msg.kind != AgentMsg.Kind.CANCEL && cancelledTurns.containsKey(msg.turnId)) {
             return VERDICT_TURN_CANCELLED;
         }
@@ -246,8 +282,7 @@ public final class AgentTeamBus {
             String actId = actId(msg.payload);
             String vetoReason = actId == null ? null : vetoedActs.get(msg.turnId + "/" + actId);
             if (vetoReason != null && !overrides.containsKey(msg.goalId + "/" + msg.turnId)
-                    && !("needs_confirmation".equals(vetoReason)
-                            && msg.payload.optBoolean("confirmed_by_trusted_path", false))) {
+                    && !("needs_confirmation".equals(vetoReason) && trustedConfirmed)) {
                 return VERDICT_VETO_RETRY;
             }
         }

@@ -85,16 +85,18 @@ public final class ActuatorTeamRuntime {
         if (turnId == null || turnId.isEmpty()) {
             return null;
         }
+        String why = reason == null ? "cancel" : reason;
         try {
+            AgentTeamBus.CancelReport rep = bus.cancelTurn(STOP_ROLE, turnId, turnId, why);
             AgentTeamBus.RoleHandler self = local.get(STOP_ROLE);
-            if (self != null && !bus.isCancelled(turnId)) {
+            if (self != null && !rep.refused && !rep.alreadyCancelled) {
                 try {
-                    self.onCancel(turnId, turnId, reason == null ? "cancel" : reason);
+                    self.onCancel(turnId, turnId, why);
                 } catch (RuntimeException e) {
                     auditSelfStopFailure(turnId, e);
                 }
             }
-            return bus.cancelTurn(STOP_ROLE, turnId, turnId, reason == null ? "cancel" : reason);
+            return rep;
         } catch (RuntimeException e) { // the turn still has to close
             auditSelfStopFailure(turnId, e);
             return null;

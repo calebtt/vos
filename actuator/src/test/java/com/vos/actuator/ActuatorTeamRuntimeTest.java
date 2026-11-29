@@ -106,7 +106,7 @@ public class ActuatorTeamRuntimeTest {
         for (Role r : new Role[] {op, du, fi, an}) {
             assertEquals(List.of("turn-7|owner stop: tile"), r.cancels);
         }
-        assertTrue("the stop role stopped itself first", an.cancelAt.get(0) <= op.cancelAt.get(0));
+        assertTrue("bus marked cancelled and fanned out before self-stop", op.cancelAt.get(0) <= an.cancelAt.get(0));
         long cancelLines = audit.stream().filter(l -> "cancel".equals(l.get("verdict")) && "agent.msg".equals(l.get("event")))
                 .peek(l -> assertEquals("announcer", l.get("from_role")))
                 .count();
@@ -156,6 +156,10 @@ public class ActuatorTeamRuntimeTest {
         assertTrue(rep.actuatorCancelled.isEmpty());
         assertTrue("nothing to fan out, nothing written", audit.isEmpty());
         assertTrue(rt.cancelTurn("bad/turn id", "x").refused);
+        Role an = new Role();
+        rt.register(AgentMsg.Role.ANNOUNCER, an);
+        assertTrue(rt.cancelTurn("bad/turn id", "x").refused);
+        assertTrue("invalid turnId must not invoke announcer onCancel", an.cancels.isEmpty());
     }
 
     @Test
