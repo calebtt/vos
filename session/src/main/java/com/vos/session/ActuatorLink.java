@@ -140,7 +140,7 @@ final class ActuatorLink implements TypedTurns.Actuator, UiStepRunner.Actuator {
         CompletableFuture<IVosActuator> ready = new CompletableFuture<>();
         send(ready::complete);
         try {
-            return AgentMsgWire.parseResponse(ready.get(2, TimeUnit.SECONDS).sendAgentMsg(wire));
+            return AgentMsgWire.parseResponse(ready.get(2, TimeUnit.SECONDS).sendAgentMsg(wire), msg);
         } catch (Exception e) {
             return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
                     AgentMsgWire.VERDICT_REFUSED_WIRE, "the actuator could not be reached", null);

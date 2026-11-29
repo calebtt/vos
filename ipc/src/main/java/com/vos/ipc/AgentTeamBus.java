@@ -339,6 +339,12 @@ public final class AgentTeamBus {
     private DispatchResult deliver(AgentMsg msg, String verdict, int depth) {
         RoleHandler h = handlers.get(msg.to);
         if (h == null) {
+            if (depth > 0 && msg.crossesUid()) {
+                // Reply addressed to a role in the opposite UID: validated by dispatch() rules
+                // above and audited here for return over Binder without a spurious no_handler line.
+                audit.accept(msg.auditLine(verdict));
+                return new DispatchResult(Outcome.DELIVERED, verdict, null, msg, 0, null, null);
+            }
             audit.accept(msg.auditLine(VERDICT_NO_HANDLER));
             return new DispatchResult(Outcome.NO_HANDLER, VERDICT_NO_HANDLER, "no handler for " + msg.to.wire(), null,
                     0, null, null);

@@ -91,9 +91,10 @@ public final class ActuatorService extends Service {
 
         @Override
         public String sendAgentMsg(String msgJson) {
-            guard.require(Binder.getCallingUid(), Grant.SESSION_CORE);
+            int callerUid = Binder.getCallingUid();
+            guard.require(callerUid, Grant.SESSION_CORE);
             ActuatorApp app = (ActuatorApp) getApplication();
-            return AgentMsgWire.handleFromSession(msgJson, app.teamRuntime().bus(), app.audit()::record);
+            return AgentMsgWire.handleFromSession(msgJson, callerUid, app.teamRuntime().bus(), app.audit()::record);
         }
     };
 

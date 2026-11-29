@@ -64,9 +64,10 @@ public final class SessionService extends Service {
 
         @Override
         public String sendAgentMsg(String msgJson) {
-            guard.require(Binder.getCallingUid(), Grant.ACTUATOR_CORE);
+            int callerUid = Binder.getCallingUid();
+            guard.require(callerUid, Grant.ACTUATOR_CORE);
             SessionApp app = (SessionApp) getApplication();
-            return AgentMsgWire.handleFromActuator(msgJson, app.teamRuntime().bus(), app.audit()::record);
+            return AgentMsgWire.handleFromActuator(msgJson, callerUid, app.teamRuntime().bus(), app.audit()::record);
         }
     };
 
