@@ -37,7 +37,6 @@ release-signing.properties
 eval/runs/
 
 # Data that never goes into the repo
-research/*.json
 *.err
 *.jsonl
 *.png
