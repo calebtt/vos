@@ -179,6 +179,7 @@ public final class UiAgentBridge {
     private final TakeoverController takeover;
     private final ThermalGuard thermal;
     private final Supplier<ThermalReading> thermalReading;
+    private final ScrollDisplacementVerifier scrollVerifier = new ScrollDisplacementVerifier();
     private final Map<String, TaskScope> pinnedScopes = new LinkedHashMap<>();
     private final Map<String, ObservedEpoch> lastObserved = new LinkedHashMap<>();
     /** Per-turn taint engine, pinned to that turn's {@link TaskScope} and evicted with it. */
@@ -595,8 +596,46 @@ public final class UiAgentBridge {
                     yield auditAndReturn(turnId, actId, "VETOED", occEnd.reason(), occEnd.detail(), occEnd);
                 }
                 boolean ok = platform.scrollVector(sx, sy, ex, ey);
-                yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
-                        ok ? "scrolled " + action.scrollToward : "scroll gesture failed", null);
+                if (!ok) {
+                    yield auditAndReturn(turnId, actId, "FAILED", "scroll_failed", "scroll gesture failed", null);
+                }
+                ScreenSnapshot after = platform.capture();
+                ScrollDisplacementVerifier.Result disp =
+                        scrollVerifier.verifyScroll(snap, after, action.scrollToward, rtl, rev);
+                yield auditAndReturnDisplacement(turnId, actId, "scrolled " + action.scrollToward, disp);
+            }
+            case PAN -> {
+                if (action.panReveal == null) {
+                    yield auditAndReturn(turnId, actId, "FAILED", "invalid_action", "missing pan reveal", null);
+                }
+                UiRect r = new UiRect(0, snap.insets.top, snap.dispW, snap.dispH - snap.insets.bottom);
+                int cx = r.centerX(), cy = r.centerY();
+                int dy = Math.max(100, (int) (r.height() * 0.35));
+                int dx = Math.max(100, (int) (r.width() * 0.35));
+                int sx = cx, sy = cy, ex = cx, ey = cy;
+                switch (action.panReveal) {
+                    case N -> { sy = cy - dy / 2; ey = cy + dy / 2; } // reveal north: drag down -> content moves down
+                    case S -> { sy = cy + dy / 2; ey = cy - dy / 2; } // reveal south: drag up -> content moves up
+                    case E -> { sx = cx + dx / 2; ex = cx - dx / 2; } // reveal east: drag left -> content moves left
+                    case W -> { sx = cx - dx / 2; ex = cx + dx / 2; } // reveal west: drag right -> content moves right
+                }
+                String expectedPkg = snap.foregroundPackage;
+                UiSafetyGate.Veto occStart = checkGesturePointOcclusion(snap, actId, sx, sy, expectedPkg);
+                if (occStart != null) {
+                    yield auditAndReturn(turnId, actId, "VETOED", occStart.reason(), occStart.detail(), occStart);
+                }
+                UiSafetyGate.Veto occEnd = checkGesturePointOcclusion(snap, actId, ex, ey, expectedPkg);
+                if (occEnd != null) {
+                    yield auditAndReturn(turnId, actId, "VETOED", occEnd.reason(), occEnd.detail(), occEnd);
+                }
+                boolean ok = platform.scrollVector(sx, sy, ex, ey);
+                if (!ok) {
+                    yield auditAndReturn(turnId, actId, "FAILED", "pan_failed", "pan gesture failed", null);
+                }
+                ScreenSnapshot after = platform.capture();
+                ScrollDisplacementVerifier.Result disp =
+                        scrollVerifier.verifyPan(snap, after, action.panReveal);
+                yield auditAndReturnDisplacement(turnId, actId, "panned reveal " + action.panReveal, disp);
             }
             case ZOOM -> runZoom(turnId, action, snap, scope);
             case TAP_SEQ -> runTapSeq(turnId, action, snap, scope, origin);
@@ -1417,6 +1456,64 @@ public final class UiAgentBridge {
             case "FILL_VAULT" -> WorkLog.Action.SET;
             default -> null;
         };
+    }
+
+    private String auditAndReturnDisplacement(
+            String turnId, String actId, String actionDesc, ScrollDisplacementVerifier.Result disp) {
+        String status;
+        String reason;
+        switch (disp.status()) {
+            case VERIFIED_DISPLACEMENT -> {
+                status = "VERIFIED";
+                reason = null;
+            }
+            case WRONG_DIRECTION -> {
+                status = "FAILED";
+                reason = "wrong_scroll_direction";
+            }
+            case NO_MOVEMENT -> {
+                status = "UNVERIFIED";
+                reason = "no_scroll_movement";
+            }
+            default -> {
+                status = "UNVERIFIED";
+                reason = "insufficient_scroll_anchors";
+            }
+        }
+        String detail = actionDesc + " (" + disp.status().name().toLowerCase(Locale.ROOT)
+                + ", anchors=" + disp.matchedAnchors() + ")";
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("event", "ui.action");
+        line.put("turnId", turnId);
+        line.put("actId", actId);
+        line.put("status", status);
+        if (reason != null) {
+            line.put("reason", reason);
+        }
+        line.put("detail", detail);
+        line.put("scroll_displacement_status", disp.status().name());
+        line.put("scroll_matched_anchors", disp.matchedAnchors());
+        line.put("scroll_median_dx", disp.medianDx());
+        line.put("scroll_median_dy", disp.medianDy());
+        audit.accept(line);
+        recordWorkOutcome(actId, status, reason);
+        try {
+            JSONObject o = new JSONObject();
+            o.put("status", status);
+            o.put("actId", actId);
+            if (reason != null) {
+                o.put("reason", reason);
+            }
+            o.put("detail", detail);
+            o.put("scroll_displacement", new JSONObject()
+                    .put("status", disp.status().name())
+                    .put("matched_anchors", disp.matchedAnchors())
+                    .put("median_dx", disp.medianDx())
+                    .put("median_dy", disp.medianDy()));
+            return o.toString();
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private String auditAndReturn(String turnId, String actId, String status, String reason,
