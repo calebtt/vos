@@ -38,9 +38,10 @@ public final class TurnTimingEvaluator {
     public static final String SCHEMA = "vos.eval.turn_timing.v1";
 
     /** Decision 31 informational targets (reported, never hard-gated per 2026-10-18). */
-    public static final long TARGET_FIRST_AUDIO_P50_MS = 900L;
-    public static final long TARGET_FIRST_AUDIO_P95_MS = 1_500L;
-    public static final double TARGET_MAX_FALSE_CUT_IN_RATE = 0.10;
+    public static final long TARGET_FIRST_AUDIO_P50_MS = 1_000L;
+    public static final long TARGET_FIRST_AUDIO_P50_STRETCH_MS = 800L;
+    public static final long TARGET_FIRST_AUDIO_P95_MS = 2_000L;
+    public static final double TARGET_MAX_FALSE_CUT_IN_RATE = 0.05;
 
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:\\-]{0,95}");
 
@@ -179,6 +180,7 @@ public final class TurnTimingEvaluator {
                         .put("longPatienceNoWorseThanStandard", longPatienceNoWorseThanStandard)
                         .put("passesSmokeGate", passesSmokeGate)
                         .put("targetFirstAudioP50Ms", TARGET_FIRST_AUDIO_P50_MS)
+                        .put("targetFirstAudioP50StretchMs", TARGET_FIRST_AUDIO_P50_STRETCH_MS)
                         .put("targetFirstAudioP95Ms", TARGET_FIRST_AUDIO_P95_MS)
                         .put("targetMaxFalseCutInRate", TARGET_MAX_FALSE_CUT_IN_RATE)
                         .put("perPatience", levels);

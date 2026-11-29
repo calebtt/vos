@@ -60,12 +60,21 @@ public class TurnTimingEvaluatorTest {
         assertEquals(0.15, std.falseCutInRate(), 1e-9);
         assertEquals(1_150.0, std.firstAudioP50Ms(), 1e-9);
         assertEquals(1_600.0, std.firstAudioP95Ms(), 1e-9);
-        assertFalse(std.withinCutInTarget());
+        assertFalse("1150 ms > 1000 ms p50 target", std.withinP50Target());
+        assertTrue("1600 ms <= 2000 ms p95 target", std.withinP95Target());
+        assertFalse("15% > 5% false cut-in target", std.withinCutInTarget());
 
         assertEquals(PatienceLevel.LONG, lng.patience());
         assertEquals(0.05, lng.falseCutInRate(), 1e-9);
-        assertTrue(lng.withinCutInTarget());
-        assertFalse(lng.withinP50Target());
+        assertTrue("5% <= 5% false cut-in target", lng.withinCutInTarget());
+        assertFalse("1660 ms > 1000 ms p50 target", lng.withinP50Target());
+        assertTrue("2020 ms > 2000 ms p95 target -> withinP95Target false", !lng.withinP95Target());
+
+        // Verify decision-31 constants match docs/TARGET-PLAN.md
+        assertEquals(1_000L, TurnTimingEvaluator.TARGET_FIRST_AUDIO_P50_MS);
+        assertEquals(800L, TurnTimingEvaluator.TARGET_FIRST_AUDIO_P50_STRETCH_MS);
+        assertEquals(2_000L, TurnTimingEvaluator.TARGET_FIRST_AUDIO_P95_MS);
+        assertEquals(0.05, TurnTimingEvaluator.TARGET_MAX_FALSE_CUT_IN_RATE, 1e-9);
 
         // Audit lines carry structured tokens only
         assertEquals(40, audit.size());
