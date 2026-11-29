@@ -345,7 +345,7 @@ public final class TreeBlindnessAnalyzer {
             long displayArea,
             List<UiNode> inWindow,
             Map<String, String> parentById) {
-        if (container.scrollable || container.isInteractive() || !container.label().isEmpty()) {
+        if (container.scrollable || container.isInteractive() || !container.text.isBlank()) {
             return false;
         }
         if (isOpaqueSurfaceNode(container)) {
@@ -398,7 +398,8 @@ public final class TreeBlindnessAnalyzer {
         if (OPAQUE_SURFACE_ROLES.contains(role)) {
             return true;
         }
-        return hasResourceIdToken(n.resourceId, OPAQUE_SURFACE_ID_TOKENS);
+        return hasResourceIdToken(n.resourceId, OPAQUE_SURFACE_ID_TOKENS)
+                || hasToken(n.contentDesc, OPAQUE_SURFACE_ID_TOKENS);
     }
 
     private static boolean hasResourceIdToken(String resourceId, Set<String> tokens) {
@@ -407,7 +408,14 @@ public final class TreeBlindnessAnalyzer {
         }
         int slash = resourceId.lastIndexOf('/');
         String entry = slash >= 0 ? resourceId.substring(slash + 1) : resourceId;
-        String lower = entry.toLowerCase(Locale.ROOT);
+        return hasToken(entry, tokens);
+    }
+
+    private static boolean hasToken(String value, Set<String> tokens) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        String lower = value.toLowerCase(Locale.ROOT);
         if (tokens.contains(lower)) {
             return true;
         }
