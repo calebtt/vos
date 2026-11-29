@@ -236,6 +236,11 @@ public final class OwnerPresence {
         return locked;
     }
 
+    /** True once {@link #pinPhysicalPanel} accepted a physical touchscreen (Leg (b) is wired). */
+    public synchronized boolean isPanelPinned() {
+        return panelPinned;
+    }
+
     public synchronized boolean isUnlockedAndInteractive() {
         return !locked && interactive;
     }

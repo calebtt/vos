@@ -19,8 +19,6 @@ import com.vos.actuator.screen.ScreenControl;
 import com.vos.actuator.sensors.TypedDataQueryEngine;
 import com.vos.actuator.sessionguard.UnlockPresenceLease;
 import com.vos.actuator.teach.SkillLibrary;
-import com.vos.actuator.timer.AlarmScheduler;
-import com.vos.actuator.timer.TimerEntry;
 import com.vos.actuator.timer.TimerScheduler;
 import com.vos.actuator.tools.Scratchpad;
 import com.vos.actuator.trust.OwnerPresence;
@@ -108,13 +106,88 @@ public final class ActuatorApp extends Application {
                         });
                     }
 
-                    @Override public void holdInternalTimers() { }
-                    @Override public void releaseHeldInternalTimers() { }
-                    @Override public void notifyQuietSuggestion(ModeController.QuietSuggestionReason r, String d) { }
+                    // TimerScheduler holds internal wakeups itself when one fires in Paused, and
+                    // onModeResumed needs a FireHandler that does not exist yet; calling it with a no-op
+                    // handler would drop held wakeups. Until timer delivery lands, these hooks only audit.
+                    @Override
+                    public void holdInternalTimers() {
+                        audit.record(modeTimersAuditLine(true));
+                    }
+
+                    @Override
+                    public void releaseHeldInternalTimers() {
+                        audit.record(modeTimersAuditLine(false));
+                    }
+
+                    @Override
+                    public void notifyQuietSuggestion(ModeController.QuietSuggestionReason reason, String detail) {
+                        audit.record(quietSuggestionAuditLine(reason, detail));
+                    }
                 },
                 SystemClock::uptimeMillis,
                 line -> audit.record(line));
         ownerPresence = new OwnerPresence(SystemClock::uptimeMillis, line -> audit.record(line));
+    }
+
+    /** Max characters of a Quiet suggestion detail kept in the audit line. */
+    static final int QUIET_DETAIL_MAX = 120;
+
+    /** The audit line for {@link ModeController.Hooks#holdInternalTimers} / {@code releaseHeldInternalTimers}. */
+    static java.util.Map<String, Object> modeTimersAuditLine(boolean held) {
+        java.util.Map<String, Object> line = new java.util.LinkedHashMap<>();
+        line.put("event", held ? "mode.timers_held" : "mode.timers_released");
+        line.put("audit_class", "mode");
+        return line;
+    }
+
+    /** The audit line for {@link ModeController.Hooks#notifyQuietSuggestion} (non-binding, decision 20). */
+    static java.util.Map<String, Object> quietSuggestionAuditLine(
+            ModeController.QuietSuggestionReason reason, String detail) {
+        String d = detail == null ? "" : detail.replaceAll("\\p{Cntrl}", " ").trim();
+        if (d.length() > QUIET_DETAIL_MAX) {
+            d = d.substring(0, QUIET_DETAIL_MAX);
+        }
+        java.util.Map<String, Object> line = new java.util.LinkedHashMap<>();
+        line.put("event", "mode.quiet_suggestion");
+        line.put("audit_class", "mode");
+        line.put("reason", reason == null ? "unknown" : reason.wire);
+        line.put("detail", d);
+        return line;
+    }
+
+    /**
+     * The {@code ownerPresent} gate for {@link UiAgentBridge} (§5.7). Locked: only
+     * {@link OwnerPresence.SummonSource#PHONE_LOCKED} presence counts (a trusted headset unbroken since a human
+     * unlock; never an unlock). Unlocked: once a presence source is wired (a pinned panel, an allowlisted
+     * headset, or a live unbroken headset link) {@link OwnerPresence.SummonSource#PHONE_UNLOCKED} presence is
+     * required; before that, unlocked and interactive is enough so Tier S and emulator flows keep working.
+     * A null tracker fails closed.
+     */
+    static boolean evaluateOwnerPresence(OwnerPresence presence, boolean keyguardLocked, boolean interactive) {
+        if (presence == null) {
+            return false;
+        }
+        if (keyguardLocked) {
+            return presence.check(OwnerPresence.SummonSource.PHONE_LOCKED, null).present();
+        }
+        boolean sourcesWired = presence.isPanelPinned()
+                || !presence.allowlistedHeadsets().isEmpty()
+                || presence.hasAnyUnbrokenHeadsetAcl();
+        if (sourcesWired) {
+            return presence.check(OwnerPresence.SummonSource.PHONE_UNLOCKED, null).present();
+        }
+        return interactive;
+    }
+
+    /** Live keyguard / interactive reads for {@link #evaluateOwnerPresence}; a missing service fails closed. */
+    private boolean ownerPresentNow() {
+        KeyguardManager km = getSystemService(KeyguardManager.class);
+        if (km == null) {
+            return false;
+        }
+        android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+        boolean interactive = pm != null && pm.isInteractive();
+        return evaluateOwnerPresence(ownerPresence, km.isKeyguardLocked(), interactive);
     }
 
     /** The owner's settings (decision 19, M1-CFG-01). */
@@ -316,12 +389,7 @@ public final class ActuatorApp extends Application {
                     appMemory(),
                     turnId -> typedChat().isOpen(turnId) || TurnService.isOpen(turnId),
                     () -> modeController.isPaused(),
-                    () -> {
-                        // TODO(§5.7): replace with verified headset-ACL / physical-panel touch <=60 s
-                        // presence source once OwnerPresence lands; fail closed when KeyguardManager is null.
-                        KeyguardManager km = getSystemService(KeyguardManager.class);
-                        return km != null && !km.isKeyguardLocked();
-                    },
+                    this::ownerPresentNow,
                     audit::writable,
                     line -> audit.record(line),
                     new UiAgentBridge.ActingHook() {
@@ -361,7 +429,7 @@ public final class ActuatorApp extends Application {
         if (screenControl == null) {
             screenControl = new ScreenControl(
                     new AndroidScreenControlPlatform(this),
-                    ScreenControl.RevertScheduler.NOOP,
+                    AndroidRevertScheduler.onMainLooper(),
                     audit::writable,
                     line -> audit.record(line));
         }
@@ -412,16 +480,7 @@ public final class ActuatorApp extends Application {
             timerScheduler = new TimerScheduler(
                     new File(deDir, "timers/schedule.json"),
                     TimerScheduler.Clock.SYSTEM,
-                    new AlarmScheduler() {
-                        @Override
-                        public void arm(TimerEntry entry, boolean alarmClock) {
-                            // Persistence is durable; AlarmManager broadcast wiring lands with M4 receiver.
-                        }
-
-                        @Override
-                        public void disarm(String id) {
-                        }
-                    },
+                    AndroidAlarmScheduler.forContext(this, line -> audit.record(line)),
                     audit::writable,
                     line -> audit.record(line));
         }
@@ -479,7 +538,7 @@ public final class ActuatorApp extends Application {
                     null,
                     null,
                     null,
-                    null);
+                    AndroidVtbCallerResolver.forPackageManager(getPackageManager()));
         }
         return vtbRuntimeBridge;
     }
