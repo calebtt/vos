@@ -761,12 +761,23 @@ public class XaiRealtimeBackendTest {
         }
         assertEquals(List.of("owner:hello", "vos:hi there"), roles);
 
-        // The egress line is written when the socket closes; give the close handshake a moment.
+        // The egress line is written when the socket closes; wait until the full JSONL line is flushed.
         File log = new File(egressDir, "requests.jsonl");
-        for (int i = 0; i < 50 && !log.isFile(); i++) {
+        List<String> egressLines = List.of();
+        for (int i = 0; i < 100; i++) {
+            if (log.isFile()) {
+                byte[] raw = Files.readAllBytes(log.toPath());
+                if (raw.length > 0 && raw[raw.length - 1] == '\n') {
+                    egressLines = Files.readAllLines(log.toPath());
+                    if (!egressLines.isEmpty()) {
+                        break;
+                    }
+                }
+            }
             Thread.sleep(20);
         }
-        JSONObject line = new JSONObject(Files.readAllLines(log.toPath()).get(0));
+        assertTrue("expected egress requests.jsonl line after socket close", !egressLines.isEmpty());
+        JSONObject line = new JSONObject(egressLines.get(0));
         assertEquals("ws", line.getString("kind"));
         assertEquals(HOST, line.getString("host"));
         assertEquals("t-1", line.getString("turn_id"));
