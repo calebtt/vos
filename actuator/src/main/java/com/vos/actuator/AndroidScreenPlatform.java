@@ -25,9 +25,11 @@ import com.vos.actuator.ui.UiLoopController;
 import com.vos.actuator.ui.UiNode;
 import com.vos.actuator.ui.UiRect;
 import com.vos.actuator.ui.UiSafetyGate;
+import com.vos.actuator.ui.WindowObservationCodec;
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -47,7 +49,8 @@ import java.util.regex.Pattern;
  * and browser URL-bar host extraction for strict domain matching. Note: stock Android's
  * {@link AccessibilityWindowInfo} does not expose {@code FLAG_SECURE}; blocked/sensitive packages
  * are marked secure at the window level here, and full {@code FLAG_SECURE} detection lands with
- * Tier F patch {@code F5}.
+ * Tier F patch {@code F5}. Each window also carries its {@code CloudMinimizer} kind and bounded, redacted
+ * text snippets ({@link WindowObservationCodec}) for the observation's {@code windows} array.
  */
 final class AndroidScreenPlatform implements UiLoopController.Platform {
     private static final int MAX_NODES_WALKED = 400;
@@ -129,11 +132,26 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         String activePkg = "";
         String pageTitle = "";
         String[] activeDomain = {null};
-        List<AccessibilityWindowInfo> windows = hands.getWindows();
+        List<AccessibilityWindowInfo> windows;
+        try {
+            windows = hands.getWindows();
+        } catch (RuntimeException e) { // SecurityException / binder death: fall back to the active window
+            windows = null;
+        }
         int[] counter = {0};
 
         if (windows != null && !windows.isEmpty()) {
+            boolean splitScreen = false;
             for (AccessibilityWindowInfo w : windows) {
+                if (w != null && w.getType() == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) {
+                    splitScreen = true;
+                    break;
+                }
+            }
+            for (AccessibilityWindowInfo w : windows) {
+                if (w == null) {
+                    continue;
+                }
                 AccessibilityNodeInfo root = w.getRoot();
                 String pkg = root != null && root.getPackageName() != null ? root.getPackageName().toString() : "";
                 Rect wr = new Rect();
@@ -152,19 +170,25 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                         pageTitle = w.getTitle().toString();
                     }
                 }
+                List<UiNode> windowNodes = new ArrayList<>();
+                if (root != null) {
+                    walkNode(root, null, w.getId(), pkg, secureWin, w.isActive(), false, dispH, activeDomain, sb,
+                            counter, windowNodes);
+                }
+                String title = w.getTitle() == null ? "" : w.getTitle().toString();
+                WindowObservationCodec.WindowKind kind = WindowObservationCodec.kindFor(
+                        w.getType(), pkg, title, splitScreen, w.isInPictureInPictureMode());
                 sb.addWindow(new ScreenSnapshot.WindowInfo(
                         w.getId(), pkg.isEmpty() ? null : pkg, wType,
-                        new UiRect(wr.left, wr.top, wr.right, wr.bottom), secureWin, w.getLayer()));
-                if (root != null) {
-                    walkNode(root, null, w.getId(), pkg, secureWin, w.isActive(), false, dispH, activeDomain, sb, counter);
-                }
+                        new UiRect(wr.left, wr.top, wr.right, wr.bottom), secureWin, w.getLayer(),
+                        kind, WindowObservationCodec.snippets(windowNodes, secureWin)));
             }
         } else {
             AccessibilityNodeInfo root = hands.getRootInActiveWindow();
             if (root != null) {
                 activePkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
                 boolean secureWin = isSecurePackage(activePkg);
-                walkNode(root, null, 0, activePkg, secureWin, true, false, dispH, activeDomain, sb, counter);
+                walkNode(root, null, 0, activePkg, secureWin, true, false, dispH, activeDomain, sb, counter, null);
             }
         }
         sb.foregroundPackage(activePkg).pageTitle(pageTitle);
@@ -180,7 +204,7 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
 
     private void walkNode(AccessibilityNodeInfo node, String parentId, int windowId, String windowPkg,
             boolean secureWin, boolean activeWin, boolean inWebView, int dispH, String[] activeDomain,
-            ScreenSnapshot.Builder sb, int[] counter) {
+            ScreenSnapshot.Builder sb, int[] counter, List<UiNode> windowNodes) {
         if (node == null || counter[0] >= MAX_NODES_WALKED) {
             return;
         }
@@ -228,11 +252,14 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
                 .otpHint(isOtpHint)
                 .build();
         sb.addNode(uiNode);
+        if (windowNodes != null) {
+            windowNodes.add(uiNode);
+        }
         liveNodes.put(id, node);
         int childCount = node.getChildCount();
         for (int i = 0; i < childCount && counter[0] < MAX_NODES_WALKED; i++) {
             walkNode(node.getChild(i), id, windowId, windowPkg, secureWin, activeWin, nodeIsWebView,
-                    dispH, activeDomain, sb, counter);
+                    dispH, activeDomain, sb, counter, windowNodes);
         }
     }
 

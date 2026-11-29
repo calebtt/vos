@@ -106,9 +106,10 @@ public final class ActuatorApp extends Application {
                         });
                     }
 
-                    // TimerScheduler holds internal wakeups itself when one fires in Paused, and
-                    // onModeResumed needs a FireHandler that does not exist yet; calling it with a no-op
-                    // handler would drop held wakeups. Until timer delivery lands, these hooks only audit.
+                    // TimerScheduler holds internal wakeups itself when one fires in Paused, so entering
+                    // Paused only audits. Leaving Paused releases the held wakeups through the real
+                    // TimerFireAudit handler. The hook runs under the ModeController lock, so the release
+                    // is posted to the main looper and re-reads the mode there (Paused again: no-op).
                     @Override
                     public void holdInternalTimers() {
                         audit.record(modeTimersAuditLine(true));
@@ -117,6 +118,8 @@ public final class ActuatorApp extends Application {
                     @Override
                     public void releaseHeldInternalTimers() {
                         audit.record(modeTimersAuditLine(false));
+                        main.post(() -> releaseHeldTimers(
+                                timerScheduler(), modeController.mode(), timerFireHandler()));
                     }
 
                     @Override
@@ -127,6 +130,19 @@ public final class ActuatorApp extends Application {
                 SystemClock::uptimeMillis,
                 line -> audit.record(line));
         ownerPresence = new OwnerPresence(SystemClock::uptimeMillis, line -> audit.record(line));
+    }
+
+    /**
+     * Releases the internal wakeups held while Paused (decision 20) via {@link TimerScheduler#onModeResumed}.
+     * A null or Paused {@code mode} releases nothing. Returns how many fired.
+     */
+    static int releaseHeldTimers(TimerScheduler scheduler, com.vos.actuator.mode.AgentMode mode,
+            TimerScheduler.FireHandler handler) {
+        if (scheduler == null || handler == null || mode == null
+                || mode == com.vos.actuator.mode.AgentMode.PAUSED) {
+            return 0;
+        }
+        return scheduler.onModeResumed(TimerFireAudit.schedulerMode(mode), handler);
     }
 
     /** Max characters of a Quiet suggestion detail kept in the audit line. */
@@ -485,6 +501,16 @@ public final class ActuatorApp extends Application {
                     line -> audit.record(line));
         }
         return timerScheduler;
+    }
+
+    private TimerFireAudit timerFireHandler;
+
+    /** Delivers timer fires as {@code timer.delivered} audit lines under the live agent mode (#58). */
+    synchronized TimerScheduler.FireHandler timerFireHandler() {
+        if (timerFireHandler == null) {
+            timerFireHandler = new TimerFireAudit(line -> audit.record(line), () -> modeController.mode());
+        }
+        return timerFireHandler;
     }
 
     /** Strict locked-screen command allowlist (M4-LOCK-01, decision 43). */

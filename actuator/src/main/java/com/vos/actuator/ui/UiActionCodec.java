@@ -208,6 +208,11 @@ public final class UiActionCodec {
                 }
             }
             root.put("vault_directory", va);
+            // Multi-window metadata for the session's CloudMinimizer (decision 32); never on a
+            // blocked surface or with an empty scope, where the observation reveals nothing.
+            if (!suppress && snap.windows != null && !snap.windows.isEmpty()) {
+                root.put("windows", WindowObservationCodec.toJson(snap.windows, allowedPackages));
+            }
             return root.toString();
         } catch (JSONException e) {
             throw new IllegalStateException(e);
