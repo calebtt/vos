@@ -52,14 +52,30 @@ public final class ScreenSnapshot {
         public final boolean secure;
         /** Higher layer renders on top (z-order). */
         public final int layer;
+        /** The session's {@code CloudMinimizer.WindowKind}; derived from {@link #type} when not given. */
+        public final WindowObservationCodec.WindowKind kind;
+        /** Bounded, redacted text snippets (empty for secure windows or when not captured). */
+        public final List<String> texts;
 
         public WindowInfo(int windowId, String pkg, String type, UiRect bounds, boolean secure, int layer) {
+            this(windowId, pkg, type, bounds, secure, layer, null, null);
+        }
+
+        /**
+         * Full multi-window entry: {@code kind} null derives it from {@code type}; {@code texts} null is
+         * empty, and a secure window never keeps text.
+         */
+        public WindowInfo(int windowId, String pkg, String type, UiRect bounds, boolean secure, int layer,
+                WindowObservationCodec.WindowKind kind, List<String> texts) {
             this.windowId = windowId;
             this.pkg = pkg;
             this.type = type == null ? "application" : type;
             this.bounds = bounds;
             this.secure = secure;
             this.layer = layer;
+            this.kind = kind != null ? kind : WindowObservationCodec.kindForLegacyType(this.type);
+            this.texts = secure || texts == null
+                    ? List.of() : Collections.unmodifiableList(new ArrayList<>(texts));
         }
     }
 

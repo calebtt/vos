@@ -28,8 +28,7 @@ import java.util.regex.Pattern;
  *
  * <p>Each alarm is an immutable explicit broadcast {@link PendingIntent} to the existing non-exported
  * {@link BootCheck} receiver, keyed by the entry id in the intent data, so arming an id again replaces it.
- * Delivery to {@code TimerScheduler.onAlarmFired} is not wired yet: {@code BootCheck} ignores this action
- * until a timer fire handler exists.
+ * {@code BootCheck} delivers each fire to {@code TimerScheduler.onAlarmFired} with {@link TimerFireAudit}.
  */
 final class AndroidAlarmScheduler implements AlarmScheduler {
     static final String ACTION_TIMER_FIRE = "com.vos.actuator.action.TIMER_FIRE";
