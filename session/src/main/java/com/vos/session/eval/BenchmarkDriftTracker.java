@@ -41,6 +41,7 @@ public final class BenchmarkDriftTracker {
     public static final double MIN_REPLAY_SPEEDUP_RATIO = 2.0;
 
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:\\-]{0,95}");
+    private static final Pattern VERSION_NAME = Pattern.compile("[\\x20-\\x7e]{1,64}");
 
     public enum FailureCategory {
         NONE,
@@ -73,7 +74,10 @@ public final class BenchmarkDriftTracker {
             if (versionCode <= 0L) {
                 throw new IllegalArgumentException("versionCode must be > 0");
             }
-            requireToken("versionName", versionName);
+            Objects.requireNonNull(versionName, "versionName");
+            if (versionName.isBlank() || !VERSION_NAME.matcher(versionName).matches()) {
+                throw new IllegalArgumentException("versionName must be non-blank printable ASCII (<= 64 chars)");
+            }
             if (coldLatencyMs < 0L) {
                 throw new IllegalArgumentException("coldLatencyMs must be >= 0");
             }
@@ -102,7 +106,7 @@ public final class BenchmarkDriftTracker {
             requireToken("taskId", taskId);
             requireToken("packageName", packageName);
             Objects.requireNonNull(failureCategory, "failureCategory");
-            suggestedAction = suggestedAction == null ? "" : suggestedAction;
+            requireToken("suggestedAction", suggestedAction);
         }
 
         public JSONObject toJson() throws JSONException {
@@ -163,6 +167,7 @@ public final class BenchmarkDriftTracker {
     private final Map<String, TrialRecord> lastPassingByTask = new LinkedHashMap<>();
     private final List<TrialRecord> trials = new ArrayList<>();
     private final List<DriftNote> driftNotes = new ArrayList<>();
+    private final java.util.Set<String> openedDriftKeys = new java.util.HashSet<>();
     private int versionRefreshes;
 
     public BenchmarkDriftTracker(Consumer<Map<String, Object>> audit) {
@@ -201,23 +206,27 @@ public final class BenchmarkDriftTracker {
                 TrialRecord prevPass = lastPassingByTask.get(trial.taskId());
                 if (prevPass != null
                         && prevPass.packageName().equals(trial.packageName())
-                        && prevPass.versionCode() != trial.versionCode()) {
-                    opened = new DriftNote(
-                            trial.taskId(),
-                            trial.packageName(),
-                            prevPass.versionCode(),
-                            trial.versionCode(),
-                            trial.failureCategory(),
-                            suggestedActionFor(trial.failureCategory()));
-                    driftNotes.add(opened);
-                    Map<String, Object> ev = new LinkedHashMap<>();
-                    ev.put("event", EVENT_DRIFT_NOTE);
-                    ev.put("taskId", opened.taskId());
-                    ev.put("packageName", opened.packageName());
-                    ev.put("previousVersionCode", opened.previousVersionCode());
-                    ev.put("currentVersionCode", opened.currentVersionCode());
-                    ev.put("failureCategory", opened.failureCategory().token());
-                    driftEvent = Collections.unmodifiableMap(ev);
+                        && trial.versionCode() > prevPass.versionCode()) {
+                    String driftKey = trial.taskId() + "\u0000" + trial.packageName() + "\u0000"
+                            + prevPass.versionCode() + "\u0000" + trial.versionCode();
+                    if (openedDriftKeys.add(driftKey)) {
+                        opened = new DriftNote(
+                                trial.taskId(),
+                                trial.packageName(),
+                                prevPass.versionCode(),
+                                trial.versionCode(),
+                                trial.failureCategory(),
+                                suggestedActionFor(trial.failureCategory()));
+                        driftNotes.add(opened);
+                        Map<String, Object> ev = new LinkedHashMap<>();
+                        ev.put("event", EVENT_DRIFT_NOTE);
+                        ev.put("taskId", opened.taskId());
+                        ev.put("packageName", opened.packageName());
+                        ev.put("previousVersionCode", opened.previousVersionCode());
+                        ev.put("currentVersionCode", opened.currentVersionCode());
+                        ev.put("failureCategory", opened.failureCategory().token());
+                        driftEvent = Collections.unmodifiableMap(ev);
+                    }
                 }
             }
         }
@@ -243,10 +252,12 @@ public final class BenchmarkDriftTracker {
                 replayCount++;
                 if (t.passed()) {
                     replayPass++;
-                    if (t.coldLatencyMs() > 0L && t.replayLatencyMs() > 0L) {
-                        coldLatencies.add(t.coldLatencyMs());
-                        replayLatencies.add(t.replayLatencyMs());
-                    }
+                }
+                // Include EVERY route-replayed trial (passing or failing) in latency medians so
+                // slow failed replays/timeouts cannot be hidden to false-pass the 2.0x gate.
+                if (t.coldLatencyMs() > 0L && t.replayLatencyMs() > 0L) {
+                    coldLatencies.add(t.coldLatencyMs());
+                    replayLatencies.add(t.replayLatencyMs());
                 }
             }
         }
