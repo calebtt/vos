@@ -56,6 +56,11 @@ public final class AuthProbe extends Instrumentation {
             finish("true".equals(r.getString("pass")) ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r);
             return;
         }
+        if ("adapters".equals(args.getString("probe"))) { // ActuatorAdapterProbe (actuator androidTest)
+            Bundle r = runReflectiveProbe("com.vos.actuator.ActuatorAdapterProbe", ctx);
+            finish("true".equals(r.getString("pass")) ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r);
+            return;
+        }
         String target = args.getString("target", "actuator");
         String expect = args.getString("expect", "ok");
         String via = args.getString("via", "link");
@@ -190,6 +195,19 @@ public final class AuthProbe extends Instrumentation {
         } finally {
             reply.recycle();
             data.recycle();
+        }
+    }
+
+    private static Bundle runReflectiveProbe(String className, Context ctx) {
+        try {
+            Class<?> cls = Class.forName(className);
+            return (Bundle) cls.getMethod("run", Context.class).invoke(null, ctx);
+        } catch (Throwable t) {
+            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            Bundle err = new Bundle();
+            err.putString("pass", "false");
+            err.putString("failures", cause.getClass().getSimpleName() + ": " + cause.getMessage());
+            return err;
         }
     }
 }
