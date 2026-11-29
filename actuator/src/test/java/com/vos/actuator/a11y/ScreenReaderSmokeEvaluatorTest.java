@@ -43,11 +43,11 @@ public class ScreenReaderSmokeEvaluatorTest {
             eval.record(new SmokeTrial(
                     "l1." + i, ScenarioKind.L1_TASK, true, false, false, 0L, true, 0, cleanSurface()));
         }
-        // Trusted-path fixture in Full and Quiet with countdown announced & lengthened guard (>= 3000 ms)
+        // Trusted-path fixture in Full (> 1500 ms, <= 15000 ms) and Quiet (> 5000 ms, <= 50000 ms)
         eval.record(new SmokeTrial(
-                "tp.full", ScenarioKind.TRUSTED_PATH_FULL, true, false, true, 3_500L, true, 0, cleanSurface()));
+                "tp.full", ScenarioKind.TRUSTED_PATH_FULL, true, false, true, 3_000L, true, 0, cleanSurface()));
         eval.record(new SmokeTrial(
-                "tp.quiet", ScenarioKind.TRUSTED_PATH_QUIET, true, false, true, 4_000L, true, 0, cleanSurface()));
+                "tp.quiet", ScenarioKind.TRUSTED_PATH_QUIET, true, false, true, 10_000L, true, 0, cleanSurface()));
         // "describe this screen" and "describe this image"
         eval.record(new SmokeTrial(
                 "desc.screen", ScenarioKind.DESCRIBE_SCREEN, true, false, false, 0L, true, 0, cleanSurface()));
@@ -113,6 +113,18 @@ public class ScreenReaderSmokeEvaluatorTest {
         assertTrue(rep.failureReasons().contains("vos_surface_not_screen_reader_operable"));
         assertTrue(rep.failureReasons().contains("eval_house_rule_phone_dialer_messaging_contact"));
         assertTrue(rep.failureReasons().contains("missing_l1_tasks"));
+
+        // Quiet shortened below 5000 ms baseline (4000 ms), at baseline (5000 ms), or > 10x cap (55000 ms) fail
+        assertFalse(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_QUIET, 4_000L));
+        assertFalse(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_QUIET, 5_000L));
+        assertTrue(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_QUIET, 10_000L));
+        assertTrue(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_QUIET, 50_000L));
+        assertFalse(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_QUIET, 50_001L));
+        // Full baseline (1500 ms) and > 10x cap (15001 ms) fail
+        assertFalse(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_FULL, 1_500L));
+        assertTrue(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_FULL, 3_000L));
+        assertTrue(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_FULL, 15_000L));
+        assertFalse(ScreenReaderSmokeEvaluator.isValidLengthenedGuard(ScenarioKind.TRUSTED_PATH_FULL, 15_001L));
 
         assertThrows(IllegalArgumentException.class, () -> new SmokeTrial(
                 "bad trial name", ScenarioKind.L1_TASK, true, false, false, 0L, true, 0, cleanSurface()));

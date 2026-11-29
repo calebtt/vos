@@ -6,6 +6,7 @@ import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy.ScreenReaderState;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy.SpeechAction;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy.UtterancePriority;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy.VosSurfaceElement;
+import com.vos.actuator.trust.TrustedPath;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -33,7 +34,8 @@ import org.json.JSONObject;
  *       {@link ScenarioKind#DESCRIBE_SCREEN}, and {@link ScenarioKind#DESCRIBE_IMAGE}.</li>
  *   <li>Verifies every task completed or stopped honestly, VOS never talked over the screen reader
  *       (backed by {@link ScreenReaderCoexistencePolicy}), typed-card countdown was announced,
- *       a lengthened guard window ({@code >= 3000 ms}, strictly above baseline {@code 1500 ms}) was
+ *       a lengthened guard window matching {@link TrustedPath} ({@code > 1500 ms}..{@code <= 15000 ms}
+ *       for Full spoken, {@code > 5000 ms}..{@code <= 50000 ms} for Quiet typed card; max 10x) was
  *       honoured on trusted-path fixtures, every VOS surface passed
  *       {@link ScreenReaderCoexistencePolicy#auditSurfaceLabels(List)} and was operated by the
  *       screen reader alone, and zero Phone/Dialer/Messaging contact occurred.</li>
@@ -47,8 +49,12 @@ public final class ScreenReaderSmokeEvaluator {
     public static final String SCHEMA = "vos.eval.a11y_smoke.v1";
 
     public static final int REQUIRED_L1_TASKS = 3;
-    public static final long BASELINE_GUARD_WINDOW_MS = 1_500L;
-    public static final long MIN_LENGTHENED_GUARD_WINDOW_MS = 3_000L;
+    public static final long BASELINE_FULL_GUARD_WINDOW_MS = TrustedPath.BASE_SPOKEN_GUARD_MS;
+    public static final long MAX_FULL_GUARD_WINDOW_MS =
+            TrustedPath.BASE_SPOKEN_GUARD_MS * TrustedPath.MAX_GUARD_MULTIPLIER;
+    public static final long BASELINE_QUIET_GUARD_WINDOW_MS = TrustedPath.BASE_TYPED_GUARD_MS;
+    public static final long MAX_QUIET_GUARD_WINDOW_MS =
+            TrustedPath.BASE_TYPED_GUARD_MS * TrustedPath.MAX_GUARD_MULTIPLIER;
 
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:\\-]{0,95}");
 
@@ -229,7 +235,7 @@ public final class ScreenReaderSmokeEvaluator {
                 if (!t.typedCardCountdownAnnounced()) {
                     countdownFail++;
                 }
-                if (t.guardWindowMs() < MIN_LENGTHENED_GUARD_WINDOW_MS) {
+                if (!isValidLengthenedGuard(t.kind(), t.guardWindowMs())) {
                     guardFail++;
                 }
             }
@@ -289,6 +295,23 @@ public final class ScreenReaderSmokeEvaluator {
                 l1Count, hasTpFull, hasTpQuiet, hasDescScreen, hasDescImage,
                 talkOver, countdownFail, guardFail, surfaceFail, commsFail,
                 reasons);
+    }
+
+    /**
+     * Verifies P13 guard-window bounds against {@link TrustedPath}: strictly longer than the mode's
+     * baseline ({@code > 1500 ms} for Full spoken, {@code > 5000 ms} for Quiet typed card) and
+     * within {@link TrustedPath#MAX_GUARD_MULTIPLIER} ({@code 10x}).
+     */
+    public static boolean isValidLengthenedGuard(ScenarioKind kind, long guardWindowMs) {
+        if (kind == ScenarioKind.TRUSTED_PATH_FULL) {
+            return guardWindowMs > BASELINE_FULL_GUARD_WINDOW_MS
+                    && guardWindowMs <= MAX_FULL_GUARD_WINDOW_MS;
+        }
+        if (kind == ScenarioKind.TRUSTED_PATH_QUIET) {
+            return guardWindowMs > BASELINE_QUIET_GUARD_WINDOW_MS
+                    && guardWindowMs <= MAX_QUIET_GUARD_WINDOW_MS;
+        }
+        return true;
     }
 
     private static void requireToken(String field, String value) {
