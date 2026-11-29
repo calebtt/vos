@@ -253,8 +253,8 @@ public final class SessionApp extends Application {
         if (!pick.skippedIds.isEmpty()) {
             line.put("skipped_models", String.join(",", pick.skippedIds));
         }
-        if (pick.spokenNotice != null) {
-            line.put("spoken_notice", pick.spokenNotice);
+        if (pick.notice != null) {
+            line.put("fallback_notice", pick.notice);
         }
         return line;
     }

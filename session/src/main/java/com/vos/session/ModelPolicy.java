@@ -116,17 +116,17 @@ public final class ModelPolicy {
         public final boolean overrideUsed;
         public final boolean fallbackUsed;
         public final List<String> skippedIds;
-        public final String spokenNotice;
+        public final String notice;
 
         PickOutcome(String taskClass, Entry selected, String primaryId, boolean overrideUsed,
-                boolean fallbackUsed, List<String> skippedIds, String spokenNotice) {
+                boolean fallbackUsed, List<String> skippedIds, String notice) {
             this.taskClass = taskClass;
             this.selected = selected;
             this.primaryId = primaryId;
             this.overrideUsed = overrideUsed;
             this.fallbackUsed = fallbackUsed;
             this.skippedIds = Collections.unmodifiableList(new ArrayList<>(skippedIds));
-            this.spokenNotice = spokenNotice;
+            this.notice = notice;
         }
     }
 
@@ -140,10 +140,10 @@ public final class ModelPolicy {
     }
 
     /**
-     * Like {@link #pick}, plus fallback metadata and a spoken notice whenever a higher-priority
-     * policy candidate was unavailable and VOS fell back to a later entry (or found none).
-     * A debug override is tracked separately via {@link PickOutcome#overrideUsed} and never
-     * misreported as the policy primary.
+     * Like {@link #pick}, plus fallback metadata and a concise notice text whenever a
+     * higher-priority policy candidate was unavailable and VOS fell back to a later entry (or
+     * found none). A debug override is tracked separately via {@link PickOutcome#overrideUsed} and
+     * never misreported as the policy primary.
      */
     public PickOutcome pickWithFallback(
             String taskClass, String override, boolean debugBuild, Predicate<Entry> available) {

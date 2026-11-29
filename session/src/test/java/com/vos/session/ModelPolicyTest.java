@@ -136,14 +136,14 @@ public class ModelPolicyTest {
         assertEquals("actuator:offline_grammar_extended", p.candidates("offline_grammar").get(0));
         assertEquals("actuator:offline_grammar_strict", p.candidates("offline_grammar").get(1));
 
-        // Primary available -> no override, no fallback, no spoken notice.
+        // Primary available -> no override, no fallback, no notice.
         ModelPolicy.PickOutcome primary = p.pickWithFallback("chat_voice", null, false, x -> true);
         assertEquals("xai:grok-voice-3.0", primary.selected.id);
         assertEquals("xai:grok-voice-3.0", primary.primaryId);
         assertFalse(primary.overrideUsed);
         assertFalse(primary.fallbackUsed);
         assertTrue(primary.skippedIds.isEmpty());
-        assertNull(primary.spokenNotice);
+        assertNull(primary.notice);
 
         // Debug override selected -> overrideUsed=true, fallbackUsed=false, primaryId stays the policy primary.
         ModelPolicy.PickOutcome ovOk = p.pickWithFallback("chat_voice", "debug:echo", true, x -> true);
@@ -151,7 +151,7 @@ public class ModelPolicyTest {
         assertEquals("xai:grok-voice-3.0", ovOk.primaryId);
         assertTrue(ovOk.overrideUsed);
         assertFalse(ovOk.fallbackUsed);
-        assertNull(ovOk.spokenNotice);
+        assertNull(ovOk.notice);
         assertEquals(Boolean.TRUE, SessionApp.modelPickAuditLine(ovOk).get("override_used"));
 
         // Unavailable debug override falling back to real policy primary -> NOT reported as a primary failure.
@@ -161,7 +161,7 @@ public class ModelPolicyTest {
         assertEquals("xai:grok-voice-3.0", ovUnavailable.primaryId);
         assertFalse(ovUnavailable.overrideUsed);
         assertFalse(ovUnavailable.fallbackUsed);
-        assertNull(ovUnavailable.spokenNotice);
+        assertNull(ovUnavailable.notice);
         assertEquals(java.util.List.of("debug:echo"), ovUnavailable.skippedIds);
 
         // Multi-backend policy: missing primary key/model falls back to second policy entry with a notice + audit.
@@ -176,7 +176,7 @@ public class ModelPolicyTest {
         assertFalse(fallback.overrideUsed);
         assertTrue(fallback.fallbackUsed);
         assertEquals(java.util.List.of("voice:a"), fallback.skippedIds);
-        assertTrue(fallback.spokenNotice != null && fallback.spokenNotice.contains("voice:b"));
+        assertTrue(fallback.notice != null && fallback.notice.contains("voice:b"));
 
         java.util.Map<String, Object> auditLine = SessionApp.modelPickAuditLine(fallback);
         assertEquals("model.pick", auditLine.get("event"));
@@ -185,7 +185,7 @@ public class ModelPolicyTest {
         assertEquals("voice:a", auditLine.get("primary_model"));
         assertEquals(Boolean.TRUE, auditLine.get("fallback_used"));
         assertEquals("voice:a", auditLine.get("skipped_models"));
-        assertEquals(fallback.spokenNotice, auditLine.get("spoken_notice"));
+        assertEquals(fallback.notice, auditLine.get("fallback_notice"));
 
         // Switching policy order selects the second registered backend on the next turn without code change.
         String raw = new String(Files.readAllBytes(Path.of("src/main/res/raw/model_policy.json")),
@@ -196,11 +196,11 @@ public class ModelPolicyTest {
         ModelPolicy swapped = new ModelPolicy(edited.toString());
         assertEquals("actuator:offline_grammar_strict", swapped.pick("offline_grammar", null, false, x -> true).id);
 
-        // No available backend -> null selected + spoken notice.
+        // No available backend -> null selected + notice.
         ModelPolicy.PickOutcome none = twoVoice.pickWithFallback("chat_voice", null, false, x -> false);
         assertNull(none.selected);
         assertFalse(none.fallbackUsed);
         assertEquals(2, none.skippedIds.size());
-        assertTrue(none.spokenNotice != null && none.spokenNotice.contains("chat_voice"));
+        assertTrue(none.notice != null && none.notice.contains("chat_voice"));
     }
 }
