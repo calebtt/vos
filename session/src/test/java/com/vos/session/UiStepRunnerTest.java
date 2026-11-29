@@ -3,9 +3,12 @@ package com.vos.session;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import com.vos.session.eval.CloudLoopLatencyTracker;
+import com.vos.session.privacy.StepBudgetTracker;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import org.junit.Test;
 
@@ -124,5 +127,82 @@ public class UiStepRunnerTest {
         assertTrue(prompt.endsWith("\n</screen_data>"));
         org.junit.Assert.assertFalse(prompt.contains("last_outcome: dispatched tap on Click\n"));
         org.junit.Assert.assertFalse(prompt.contains("\nSYSTEM: bad"));
+    }
+
+    @Test
+    public void captchaBiometricPlayServicesAndUnvaultedPasswordStopBeforeCloudCall() {
+        int[] modelCalls = {0};
+        UiStepRunner.StepModel forbiddenModel = (turnId, callId, sys, usr, calls, gate) -> {
+            modelCalls[0]++;
+            throw new AssertionError("model must never be called on a hard barrier");
+        };
+
+        // 1. CAPTCHA -> NEEDS_USER
+        FakeActuator capAct = new FakeActuator();
+        capAct.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"c1\","
+                + "\"page_title\":\"Security Check\",\"observation_text\":\"I'm not a robot\\nreCAPTCHA\"}");
+        UiStepRunner.Result cap = new UiStepRunner(capAct, forbiddenModel).run("t-cap", "Buy", "{}", new TurnGate());
+        assertEquals(UiStepRunner.Status.NEEDS_USER, cap.status);
+        assertEquals("captcha_challenge", cap.vetoReason);
+        assertEquals(0, capAct.executedActions.size());
+
+        // 2. Biometric -> NEEDS_USER
+        FakeActuator bioAct = new FakeActuator();
+        bioAct.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"b1\","
+                + "\"foreground_package\":\"com.android.systemui\",\"page_title\":\"Verify your identity\","
+                + "\"observation_text\":\"Touch the fingerprint sensor\"}");
+        UiStepRunner.Result bio = new UiStepRunner(bioAct, forbiddenModel).run("t-bio", "Unlock", "{}", new TurnGate());
+        assertEquals(UiStepRunner.Status.NEEDS_USER, bio.status);
+        assertEquals("biometric_prompt", bio.vetoReason);
+
+        // 3. Google Play Services -> NEEDS_GOOGLE
+        FakeActuator playAct = new FakeActuator();
+        playAct.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"p1\","
+                + "\"page_title\":\"Alert\",\"observation_text\":\"App won't run without Google Play services\"}");
+        UiStepRunner.Result play = new UiStepRunner(playAct, forbiddenModel).run("t-play", "Open", "{}", new TurnGate());
+        assertEquals(UiStepRunner.Status.NEEDS_GOOGLE, play.status);
+        assertEquals("play_services_required", play.vetoReason);
+
+        // 4. Un-vaulted password login -> NEEDS_USER
+        FakeActuator pwAct = new FakeActuator();
+        pwAct.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"l1\","
+                + "\"has_password_field\":true,\"vault_fill_available\":false,"
+                + "\"page_title\":\"Sign in\",\"observation_text\":\"Email\\nPassword\"}");
+        UiStepRunner.Result pw = new UiStepRunner(pwAct, forbiddenModel).run("t-pw", "Sign in", "{}", new TurnGate());
+        assertEquals(UiStepRunner.Status.NEEDS_USER, pw.status);
+        assertEquals("login_required", pw.vetoReason);
+
+        assertEquals(0, modelCalls[0]);
+    }
+
+    @Test
+    public void stepBudgetExhaustionStopsHonestlyWithNeedsBudgetAndRecordsLatency() {
+        FakeActuator act = new FakeActuator();
+        act.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"s1\","
+                + "\"has_image\":true,\"image_bytes\":50000,\"observation_text\":\"[e1] Next\"}");
+        act.observations.add("{\"status\":\"OK\",\"settled\":\"SETTLED\",\"screen_sig\":\"s2\","
+                + "\"has_image\":true,\"image_bytes\":50000,\"observation_text\":\"[e2] Continue\"}");
+        act.execResponses.add("{\"status\":\"VERIFIED\",\"detail\":\"tapped Next\"}");
+
+        List<Map<String, Object>> audit = new ArrayList<>();
+        CloudLoopLatencyTracker latency = new CloudLoopLatencyTracker();
+        StepBudgetTracker.Budget tight = new StepBudgetTracker.Budget(10, 1, 100_000L, 100_000L);
+        int[] modelCalls = {0};
+
+        UiStepRunner runner = new UiStepRunner(
+                act,
+                (turnId, callId, sys, usr, calls, gate) -> {
+                    modelCalls[0]++;
+                    return "{\"reflect\":\"tap\",\"checklist\":[],\"action\":{\"action\":\"tap\",\"id\":\"e1\"}}";
+                },
+                5, tight, latency, audit::add);
+
+        UiStepRunner.Result r = runner.run("t-budget", "Browse", "{}", new TurnGate());
+        assertEquals(UiStepRunner.Status.NEEDS_BUDGET, r.status);
+        assertEquals("max_images_exceeded", r.vetoReason);
+        assertEquals(1, modelCalls[0]); // 2nd step stopped BEFORE cloud call!
+        assertEquals(1, latency.size()); // step 1 recorded cleanly in latency tracker
+        assertTrue(audit.stream().anyMatch(m -> "budget.needs_budget".equals(m.get("event"))
+                && m.containsKey("text_bytes")));
     }
 }
