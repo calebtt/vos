@@ -1,17 +1,27 @@
 package com.vos.actuator;
 
+import com.vos.actuator.audio.AudioFocusAnnounceGuard;
+import com.vos.actuator.locked.WakeRoutePolicy;
+import com.vos.actuator.sessionguard.AppAssistStopGuard;
+import com.vos.actuator.wake.WakeAecController;
+import com.vos.actuator.wake.WakeSettingsSchema;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 
 /**
  * The one component that decides what is heard, through which device, and who holds the mic
  * (§3.3). This is the M1 skeleton: IDLE → CAPTURE → CONVERSE → RESTORE → IDLE, with one audit
- * line per transition and RESTORE of everything a turn changed. NOTICE, ANNOUNCE (M2 trusted path),
- * APP_ASSIST (M4) and HOLD's offline-only summon are declared but not reachable yet: a summon
- * during a call is refused.
+ * line per transition and RESTORE of everything a turn changed. ANNOUNCE is live through
+ * {@link AudioFocusAnnounceGuard} (M4-AUD-01, #187) and APP_ASSIST through {@link AppAssistStopGuard}
+ * (M4-AUD-09, #195); each is entered only from IDLE and returns to IDLE. Wake-word decisions combine
+ * {@link WakeRoutePolicy} (#198) and {@link WakeAecController} (#199) in {@link #evaluateWake}.
+ * NOTICE and HOLD's offline-only summon are declared but not reachable yet: a summon during a call
+ * is refused.
  *
  * <p>Media: at the summon a playing session is paused explicitly through its MediaController and
  * recorded as {@code pausedPkg}; RESTORE resumes it only if this turn paused it and the owner did
@@ -60,6 +70,21 @@ public final class AudioPlane {
         void transition(Map<String, Object> line);
     }
 
+    /**
+     * One wake evaluation: the route and gate decision, and the wake-stream AEC configuration.
+     * {@code aecDecision} is null when the route decision keeps the mic closed (no stream to configure).
+     */
+    public record WakeEvaluation(
+            WakeRoutePolicy.WakeDecision routeDecision, WakeAecController.AecDecision aecDecision) {
+        public WakeEvaluation {
+            Objects.requireNonNull(routeDecision, "routeDecision");
+        }
+
+        public boolean micOpens() {
+            return routeDecision.micOpens();
+        }
+    }
+
     /** {@code AudioManager.MODE_IN_COMMUNICATION}, kept here so the class stays free of android.* */
     static final int MODE_IN_COMMUNICATION = 3;
     /** {@code AudioManager} modes that mean a call: RINGTONE, IN_CALL, CALL_SCREENING, CALL_REDIRECT, COMMUNICATION_REDIRECT. */
@@ -82,9 +107,49 @@ public final class AudioPlane {
     /** Bumped by every summon, so RESTORE's media re-checks never act after a later turn has begun. */
     private long epoch;
 
+    private final AudioFocusAnnounceGuard announceGuard;
+    private final AppAssistStopGuard appAssistGuard;
+    private final WakeRoutePolicy wakeRoutePolicy;
+    private final WakeAecController wakeAecController;
+
     public AudioPlane(Platform platform, Audit audit) {
+        this(platform, audit, () -> System.nanoTime() / 1_000_000L);
+    }
+
+    /** As {@link #AudioPlane(Platform, Audit)} with an injected monotonic clock (deterministic tests). */
+    public AudioPlane(Platform platform, Audit audit, LongSupplier monotonicClockMs) {
         this.platform = platform;
         this.audit = audit;
+        Objects.requireNonNull(monotonicClockMs, "monotonicClockMs");
+        this.announceGuard = new AudioFocusAnnounceGuard(new AudioFocusAnnounceGuard.AudioFocusHost() {
+            @Override
+            public boolean requestTransientDuck() {
+                return platform.requestFocus();
+            }
+
+            @Override
+            public boolean requestTransientExclusive() {
+                return platform.requestFocus();
+            }
+
+            @Override
+            public void abandonFocus() {
+                platform.abandonFocus();
+            }
+
+            @Override
+            public boolean activeMediaPlaying() {
+                return platform.playingMediaPackage() != null;
+            }
+
+            @Override
+            public boolean inVoiceCall() {
+                return platform.callActive();
+            }
+        }, audit::transition);
+        this.appAssistGuard = new AppAssistStopGuard(monotonicClockMs, null, audit::transition);
+        this.wakeRoutePolicy = new WakeRoutePolicy(audit::transition);
+        this.wakeAecController = new WakeAecController(audit::transition);
     }
 
     public synchronized State state() {
@@ -381,6 +446,139 @@ public final class AudioPlane {
         }
     }
 
+    // ---- ANNOUNCE (M4-AUD-01, #187) ----
+
+    /**
+     * Opens an ANNOUNCE window: IDLE → ANNOUNCE when {@link AudioFocusAnnounceGuard} grants focus
+     * (duck for a short alert, transient exclusive otherwise). Refused (audited, state unchanged)
+     * when a turn, announcement or app-assist session already holds the plane, in Quiet/Paused
+     * (except critical safety), during a call, or when the platform denies focus.
+     */
+    public synchronized AudioFocusAnnounceGuard.FocusAction beginAnnounce(
+            String announcementId, AudioFocusAnnounceGuard.AnnounceKind kind, String agentModeWire) {
+        if (state != State.IDLE) {
+            refuse("announce", "plane busy (" + state.name() + ")", announcementId);
+            return AudioFocusAnnounceGuard.FocusAction.REFUSED_OVERLAP;
+        }
+        AudioFocusAnnounceGuard.FocusAction action;
+        try {
+            action = announceGuard.beginAnnouncement(announcementId, kind, agentModeWire);
+        } catch (RuntimeException e) { // the audio server is down: no window, nothing held
+            refuse("announce", "audio error: " + e.getClass().getSimpleName(), announcementId);
+            return AudioFocusAnnounceGuard.FocusAction.REFUSED_FOCUS_DENIED;
+        }
+        if (action == AudioFocusAnnounceGuard.FocusAction.GRANTED_DUCK
+                || action == AudioFocusAnnounceGuard.FocusAction.GRANTED_PAUSE_EXCLUSIVE) {
+            move(State.ANNOUNCE, "announce " + kind.name() + " " + action.name());
+        }
+        return action;
+    }
+
+    /** Ends the announcement {@code announcementId} owns: focus is abandoned once, ANNOUNCE → IDLE. */
+    public synchronized boolean finishAnnounce(String announcementId) {
+        boolean abandoned;
+        try {
+            abandoned = announceGuard.finishAnnouncement(announcementId);
+        } catch (RuntimeException e) { // the guard released its hold before the host call failed
+            abandoned = true;
+        }
+        if (abandoned && state == State.ANNOUNCE) {
+            move(State.IDLE, "announce finished");
+        }
+        return abandoned;
+    }
+
+    /** Drops any announce window (barge-in, stop): ANNOUNCE → IDLE once the guard holds no focus. */
+    public synchronized void abortAnnounce() {
+        try {
+            announceGuard.abortAll();
+        } catch (RuntimeException e) {
+            // the guard cleared its hold before the host call failed
+        }
+        if (state == State.ANNOUNCE && !announceGuard.focusHeld()) {
+            move(State.IDLE, "announce aborted");
+        }
+    }
+
+    // ---- APP_ASSIST (M4-AUD-09, #195) ----
+
+    /**
+     * Starts an APP_ASSIST session: IDLE → APP_ASSIST. Returns the token every step must present, or
+     * null if refused (the plane is busy, or a call is active).
+     */
+    public synchronized AppAssistStopGuard.AssistToken beginAppAssist(String turnId, String targetPackage) {
+        if (state != State.IDLE) {
+            refuse("app_assist", "plane busy (" + state.name() + ")", turnId);
+            return null;
+        }
+        boolean call;
+        try {
+            call = platform.callActive();
+        } catch (RuntimeException e) {
+            refuse("app_assist", "audio error: " + e.getClass().getSimpleName(), turnId);
+            return null;
+        }
+        if (call) {
+            refuse("app_assist", "call active", turnId);
+            return null;
+        }
+        AppAssistStopGuard.AssistToken token = appAssistGuard.beginAppAssist(turnId, targetPackage);
+        move(State.APP_ASSIST, "app assist session " + token.sessionId());
+        return token;
+    }
+
+    /** True only while in APP_ASSIST and {@code token} is the current, un-stopped session. Call before every step. */
+    public synchronized boolean canExecuteAppAssistStep(AppAssistStopGuard.AssistToken token) {
+        return state == State.APP_ASSIST && appAssistGuard.canExecuteStep(token);
+    }
+
+    /**
+     * Stops the APP_ASSIST session from any thread. The guard's cancel flag is set before this
+     * method takes the plane's lock, so no step passes {@link #canExecuteAppAssistStep} after the
+     * stop begins; then APP_ASSIST → IDLE.
+     */
+    public AppAssistStopGuard.StopResult stopAppAssist(String reason) {
+        AppAssistStopGuard.StopResult result = appAssistGuard.requestStop(reason);
+        synchronized (this) {
+            if (state == State.APP_ASSIST && appAssistGuard.activeSessionId() == 0L) {
+                move(State.IDLE, "app assist stopped");
+            }
+        }
+        return result;
+    }
+
+    /** Normal completion of the session {@code token} names: APP_ASSIST → IDLE. False for a stale or stopped token. */
+    public synchronized boolean finishAppAssist(AppAssistStopGuard.AssistToken token) {
+        boolean finished = appAssistGuard.finish(token);
+        if (finished && state == State.APP_ASSIST) {
+            move(State.IDLE, "app assist finished");
+        }
+        return finished;
+    }
+
+    // ---- Wake (M4-WAKE-01 #198, M4-WAKE-02 #199) ----
+
+    /**
+     * Evaluates a wake-word hit or direct summon: the route and gates first, then (only if the mic
+     * opens) the wake-stream AEC configuration. Both decisions are audited.
+     */
+    public WakeEvaluation evaluateWake(
+            WakeRoutePolicy.WakeInput wakeInput,
+            boolean directSummon,
+            WakeSettingsSchema.WakeSettings settings,
+            boolean mediaOrNavPlaying,
+            boolean hardwareAecAvailable,
+            boolean bluetoothScoActive) {
+        WakeRoutePolicy.WakeDecision route = wakeRoutePolicy.evaluate(wakeInput, directSummon);
+        WakeAecController.AecDecision aec = null;
+        if (route.micOpens()) {
+            aec = wakeAecController.evaluate(new WakeAecController.AecInput(
+                    settings, mediaOrNavPlaying, hardwareAecAvailable, bluetoothScoActive,
+                    wakeInput.agentModeWire()));
+        }
+        return new WakeEvaluation(route, aec);
+    }
+
     static boolean isCallMode(int mode) {
         for (int m : CALL_MODES) {
             if (m == mode) {
@@ -418,7 +616,7 @@ public final class AudioPlane {
         Map<String, Object> l = new LinkedHashMap<>();
         l.put("event", event);
         l.put("state", state.name());
-        l.put("focus", focusHeld ? "GAIN_TRANSIENT" : "none");
+        l.put("focus", focusHeld || announceGuard.focusHeld() ? "GAIN_TRANSIENT" : "none");
         l.put("mode", modeForAudit());
         l.put("inDev", inDev);
         l.put("outDev", outDev);
