@@ -281,14 +281,17 @@ public final class HandsService extends AccessibilityService {
      * {@code ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (3)} on back-to-back steps.
      */
     void probeTakeScreenshotPaced(Consumer<ScreenshotProbeResult> callback) {
-        long now = SystemClock.elapsedRealtime();
+        long wait;
         synchronized (this) {
-            long wait = screenshotCooldownRemainingMs(now, lastScreenshotUptimeMs, DEFAULT_SCREENSHOT_COOLDOWN_MS);
-            if (wait > 0L) {
-                callback.accept(new ScreenshotProbeResult(false, ERROR_PACED_COOLDOWN, wait, 0, 0, false));
-                return;
+            long now = SystemClock.elapsedRealtime();
+            wait = screenshotCooldownRemainingMs(now, lastScreenshotUptimeMs, DEFAULT_SCREENSHOT_COOLDOWN_MS);
+            if (wait == 0L) {
+                lastScreenshotUptimeMs = now;
             }
-            lastScreenshotUptimeMs = now;
+        }
+        if (wait > 0L) {
+            callback.accept(new ScreenshotProbeResult(false, ERROR_PACED_COOLDOWN, wait, 0, 0, false));
+            return;
         }
         probeTakeScreenshot(callback);
     }
@@ -303,8 +306,9 @@ public final class HandsService extends AccessibilityService {
             callback.accept(new ScreenshotProbeResult(false, -1, 0L, 0, 0, false));
             return;
         }
-        final long startMs = SystemClock.elapsedRealtime();
+        final long startMs;
         synchronized (this) {
+            startMs = SystemClock.elapsedRealtime();
             lastScreenshotUptimeMs = startMs;
         }
         try {

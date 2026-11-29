@@ -244,13 +244,13 @@ public final class TreeBlindnessAnalyzer {
             }
             // Any node covering >= opaqueAreaRatio of the viewport with <= maxOpaqueInteractive
             // (default 0) visible interactive descendants inside its own subtree is opaque, UNLESS
-            // it is a passive (!scrollable && !interactive) background/scrim sibling sitting behind
-            // >= 2 overlapping interactive controls (e.g. launcher wallpaper/drag-layer behind icons).
+            // it is a passive, unlabeled, non-surface background/scrim sibling whose interior is
+            // actually populated by overlapping interactive controls (leaving no >= opaqueAreaRatio
+            // contiguous bare viewport band) or explicitly identified as a scrim/backdrop view.
             int subInteractive = countInteractiveDescendants(n, childrenByParent, interactiveSubtreeCache,
                     new HashSet<>());
             if (subInteractive <= maxOpaqueInteractive) {
-                if (!n.scrollable && !n.isInteractive()
-                        && countOverlappingInteractiveSiblings(n, clipped, inWindow, parentById) >= 2) {
+                if (isPassiveBackdropSibling(n, clipped, displayArea, inWindow, parentById)) {
                     continue;
                 }
                 foundOpaqueContainer = true;
@@ -332,12 +332,26 @@ public final class TreeBlindnessAnalyzer {
         return total;
     }
 
-    private static int countOverlappingInteractiveSiblings(
+    private static final Set<String> OPAQUE_SURFACE_ROLES = Set.of("webview", "surface", "canvas");
+    private static final Set<String> OPAQUE_SURFACE_ID_TOKENS = Set.of(
+            "webview", "surface", "surfaceview", "textureview", "canvas", "map", "mapview",
+            "flutter", "gl", "player", "video");
+    private static final Set<String> BACKDROP_ID_TOKENS = Set.of(
+            "scrim", "backdrop", "wallpaper", "background", "drag_layer", "draglayer");
+
+    private boolean isPassiveBackdropSibling(
             UiNode container,
             UiRect containerClipped,
+            long displayArea,
             List<UiNode> inWindow,
             Map<String, String> parentById) {
-        int count = 0;
+        if (container.scrollable || container.isInteractive() || !container.label().isEmpty()) {
+            return false;
+        }
+        if (isOpaqueSurfaceNode(container)) {
+            return false;
+        }
+        List<int[]> yIntervals = new ArrayList<>();
         for (UiNode other : inWindow) {
             if (other == container || !other.isInteractive()) {
                 continue;
@@ -348,13 +362,61 @@ public final class TreeBlindnessAnalyzer {
             }
             UiRect overlap = containerClipped.intersect(other.bounds);
             if (overlap != null && !overlap.isEmpty()) {
-                count++;
-                if (count >= 2) {
-                    return count;
-                }
+                yIntervals.add(new int[]{overlap.top, overlap.bottom});
             }
         }
-        return count;
+        if (yIntervals.size() < 2) {
+            return false;
+        }
+        if (hasResourceIdToken(container.resourceId, BACKDROP_ID_TOKENS)) {
+            return true;
+        }
+        // Compute the largest contiguous vertical strip of containerClipped with zero overlapping
+        // interactive siblings. A full-screen canvas behind a top/bottom toolbar leaves a large
+        // uncovered middle band (>= opaqueAreaRatio of the display) and stays MERGED_OPAQUE_CONTAINER.
+        yIntervals.sort((a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(a[1], b[1]));
+        int cursor = containerClipped.top;
+        int maxGapH = 0;
+        for (int[] iv : yIntervals) {
+            if (iv[0] > cursor) {
+                maxGapH = Math.max(maxGapH, iv[0] - cursor);
+            }
+            if (iv[1] > cursor) {
+                cursor = iv[1];
+            }
+        }
+        if (containerClipped.bottom > cursor) {
+            maxGapH = Math.max(maxGapH, containerClipped.bottom - cursor);
+        }
+        long bareArea = (long) containerClipped.width() * (long) maxGapH;
+        double bareRatio = Math.min(1.0, (double) bareArea / (double) displayArea);
+        return bareRatio < opaqueAreaRatio;
+    }
+
+    private static boolean isOpaqueSurfaceNode(UiNode n) {
+        String role = n.role == null ? "" : n.role.toLowerCase(Locale.ROOT);
+        if (OPAQUE_SURFACE_ROLES.contains(role)) {
+            return true;
+        }
+        return hasResourceIdToken(n.resourceId, OPAQUE_SURFACE_ID_TOKENS);
+    }
+
+    private static boolean hasResourceIdToken(String resourceId, Set<String> tokens) {
+        if (resourceId == null || resourceId.isEmpty()) {
+            return false;
+        }
+        int slash = resourceId.lastIndexOf('/');
+        String entry = slash >= 0 ? resourceId.substring(slash + 1) : resourceId;
+        String lower = entry.toLowerCase(Locale.ROOT);
+        if (tokens.contains(lower)) {
+            return true;
+        }
+        for (String tok : lower.split("[^a-z0-9]+")) {
+            if (!tok.isEmpty() && tokens.contains(tok)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isDescendantOf(String nodeId, String ancestorId, Map<String, String> parentById) {

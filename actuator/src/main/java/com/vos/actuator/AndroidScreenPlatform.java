@@ -473,6 +473,11 @@ final class AndroidScreenPlatform implements UiLoopController.Platform {
         if (n.isCheckable()) return "switch";
         if (n.isEditable()) return "edit";
         String lower = cls.toLowerCase(Locale.ROOT);
+        if (lower.contains("webview")) return "webview";
+        if (lower.contains("surfaceview") || lower.contains("textureview")
+                || lower.contains("flutterview") || lower.contains("mapview")) {
+            return "surface";
+        }
         if (lower.contains("button")) return "button";
         if (lower.contains("textview")) return "text";
         if (lower.contains("imageview")) return "image";
