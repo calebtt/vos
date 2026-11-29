@@ -177,6 +177,17 @@ public class AppInteropAndMapLookAroundTest {
         assertFalse(wait1.readyToSpeak());
         assertEquals("waiting for reroute oracle must not burn explore budget", 1, reroute.exploreStepsTaken());
 
+        // Leaving AWAIT_REROUTE_ORACLE with prevActionOraclePassed=false must NOT reverse an older pan
+        MapLookAroundPlanner awaitLeave = new MapLookAroundPlanner("map.await_leave", 4, e -> { });
+        awaitLeave.nextStep(new MapFrame(0, false, false, false, Direction.LEFT, true, true, false));
+        assertEquals(Action.AWAIT_REROUTE_ORACLE,
+                awaitLeave.nextStep(new MapFrame(1, true, true, false, Direction.NONE, true, true, false)).action());
+        PlanStep afterHold = awaitLeave.nextStep(
+                new MapFrame(2, false, false, false, Direction.NORTH, false, true, false));
+        assertEquals("leaving hold must follow suggested direction, not reverse stale LEFT pan",
+                Action.PAN, afterHold.action());
+        assertEquals(Direction.NORTH, afterHold.direction());
+
         // Once reroute oracle verified -> CONFIRM_REROUTE
         PlanStep r3 = reroute.nextStep(new MapFrame(3, true, true, false, Direction.NONE, true, true, true));
         assertEquals(Action.CONFIRM_REROUTE, r3.action());

@@ -180,7 +180,9 @@ public final class MapLookAroundPlanner {
                     && !frame.pinObscuredOrWrongSide()) {
                 if (frame.rerouteRequested()) {
                     // Target is visible and ready; hold confirmation without moving the map or
-                    // burning explore step budget until the reroute oracle arrives.
+                    // burning explore step budget until the reroute oracle arrives. Clear
+                    // lastExploreAction so leaving the hold never reverses an older pan.
+                    lastExploreAction = Action.AWAIT_REROUTE_ORACLE;
                     step = new PlanStep(
                             Action.AWAIT_REROUTE_ORACLE, Direction.NONE, false, false,
                             "await_reroute_oracle");

@@ -2,6 +2,7 @@ package com.vos.session;
 
 import android.util.Log;
 import com.vos.ipc.Ipc;
+import com.vos.session.eval.TurnTimingEvaluator;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -85,6 +86,52 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
      * The log line at a reply's first audio (one per reply). It starts as before ("first reply audio
      * speech_end_to_audio_ms=N", which the eval scripts match), then the settings in use.
      */
+    /**
+     * Records a live M1-VOICE-01 first-audio timing observation into {@code evaluator} (if wired
+     * and {@code speechEndedAt > 0}). Pure-JVM testable; never throws on malformed turn IDs.
+     */
+    static void recordTurnTiming(
+            TurnTimingEvaluator evaluator,
+            String turnId,
+            int seq,
+            TurnDetection td,
+            long speechEndedAt,
+            long firstAudioAt) {
+        if (evaluator == null || speechEndedAt <= 0L) {
+            return;
+        }
+        long fa = Math.max(speechEndedAt, firstAudioAt);
+        TurnTimingEvaluator.PatienceLevel level = patienceLevelOf(td);
+        String trialId = sanitizeTimingToken("voice." + (turnId == null ? "turn" : turnId) + "." + seq);
+        evaluator.record(new TurnTimingEvaluator.UtteranceTrial(
+                trialId, level, 0L, speechEndedAt, speechEndedAt, fa, false));
+    }
+
+    static TurnTimingEvaluator.PatienceLevel patienceLevelOf(TurnDetection td) {
+        if (td == null || td.patience == null) {
+            return TurnTimingEvaluator.PatienceLevel.STANDARD;
+        }
+        return switch (td.patience) {
+            case "long" -> TurnTimingEvaluator.PatienceLevel.LONG;
+            case "extra_long" -> TurnTimingEvaluator.PatienceLevel.EXTRA_LONG;
+            default -> TurnTimingEvaluator.PatienceLevel.STANDARD;
+        };
+    }
+
+    private static String sanitizeTimingToken(String raw) {
+        StringBuilder sb = new StringBuilder(Math.min(raw.length(), 80));
+        for (int i = 0; i < raw.length() && sb.length() < 80; i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '.' || c == '-' || c == ':') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        return sb.length() == 0 ? "voice.turn" : sb.toString();
+    }
+
     static String firstAudioLine(String turnId, long speechEndToAudioMs, TurnDetection td) {
         return "turn " + turnId + " first reply audio speech_end_to_audio_ms=" + speechEndToAudioMs + " " + td;
     }
@@ -114,6 +161,8 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
         long noteAckMs = 5_000;
         /** The vendor's end-of-turn settings for this turn (patience, #247). */
         TurnDetection turnDetection = TurnDetection.VENDOR_DEFAULT;
+        /** Optional M1-VOICE-01 turn-timing telemetry sink (null-safe for unit tests). */
+        TurnTimingEvaluator timingEvaluator;
     }
 
     private final Egress egress;
@@ -185,6 +234,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
         final Object idleLock = new Object();
         volatile boolean responseDone; // a completed (not cancelled) reply has all its audio queued
         volatile boolean firstAudioOfReply = true;
+        final java.util.concurrent.atomic.AtomicInteger timingSeq = new java.util.concurrent.atomic.AtomicInteger(0);
         volatile long configuredAt;
         volatile long speechEndedAt;
         volatile long idleDeadline = Long.MAX_VALUE;
@@ -782,8 +832,11 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
             }
             if (firstAudioOfReply) {
                 firstAudioOfReply = false;
-                Log.i(TAG, firstAudioLine(turnId, speechEndedAt > 0 ? now() - speechEndedAt : -1,
+                long firstAudioAt = now();
+                Log.i(TAG, firstAudioLine(turnId, speechEndedAt > 0 ? firstAudioAt - speechEndedAt : -1,
                         timing.turnDetection));
+                recordTurnTiming(timing.timingEvaluator, turnId, timingSeq.incrementAndGet(),
+                        timing.turnDetection, speechEndedAt, firstAudioAt);
             }
             replyQueue.add(new Chunk(responseId, pcm, reply));
         }
