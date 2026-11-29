@@ -2,6 +2,7 @@ package com.vos.actuator;
 
 import com.vos.actuator.comms.NotificationReader;
 import com.vos.actuator.comms.NotificationReplier;
+import com.vos.actuator.locked.LockedCommandGate;
 import com.vos.actuator.memory.OwnerMemory;
 import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.mode.ModeController;
@@ -106,6 +107,7 @@ public final class M2ToolBridge {
     private final NotificationReplier notificationReplier;
     private final TrustedPath trustedPath;
     private final BooleanSupplier auditWritable;
+    private final LockedCommandGate lockedCommandGate;
 
     public M2ToolBridge(
             ModeController modeController,
@@ -118,6 +120,32 @@ public final class M2ToolBridge {
             NotificationReplier notificationReplier,
             TrustedPath trustedPath,
             BooleanSupplier auditWritable) {
+        this(
+                modeController,
+                screenControl,
+                undoJournal,
+                settingsPlatform,
+                timerScheduler,
+                ownerMemory,
+                notificationReader,
+                notificationReplier,
+                trustedPath,
+                auditWritable,
+                new LockedCommandGate(fields -> { }));
+    }
+
+    public M2ToolBridge(
+            ModeController modeController,
+            ScreenControl screenControl,
+            UndoJournal undoJournal,
+            SettingsPlatform settingsPlatform,
+            TimerScheduler timerScheduler,
+            OwnerMemory ownerMemory,
+            NotificationReader notificationReader,
+            NotificationReplier notificationReplier,
+            TrustedPath trustedPath,
+            BooleanSupplier auditWritable,
+            LockedCommandGate lockedCommandGate) {
         this.modeController = modeController;
         this.screenControl = screenControl;
         this.undoJournal = undoJournal;
@@ -128,6 +156,9 @@ public final class M2ToolBridge {
         this.notificationReplier = notificationReplier;
         this.trustedPath = trustedPath;
         this.auditWritable = auditWritable == null ? () -> true : auditWritable;
+        this.lockedCommandGate = lockedCommandGate == null
+                ? new LockedCommandGate(fields -> { })
+                : lockedCommandGate;
     }
 
     public static boolean knows(String name) {
@@ -160,7 +191,24 @@ public final class M2ToolBridge {
             return FastTools.Result.of(FastTools.Status.FAILED, "detail", "arguments are not a JSON object");
         }
 
+        LockedCommandGate.LockedReadScope readScope = LockedCommandGate.LockedReadScope.NONE;
+        if (ctx.deviceLocked()) {
+            String gateCommand = mapLockedGateCommand(name, args);
+            LockedCommandGate.Decision gateDecision = lockedCommandGate.evaluate(
+                    gateCommand, null, true, ctx.lockedPrivateReadPresent());
+            if (!gateDecision.allowed()) {
+                return FastTools.Result.of(
+                        FastTools.Status.FAILED,
+                        "detail", "unlock_required",
+                        "spoken", gateDecision.spokenMessage(),
+                        "personal_data_spoken", gateDecision.personalDataSpoken(),
+                        "tool_dispatches", gateDecision.toolDispatches());
+            }
+            readScope = gateDecision.readScope();
+        }
+
         try {
+            final LockedCommandGate.LockedReadScope enforcedReadScope = readScope;
             return switch (name) {
                 case "screen_wake" -> handleScreenWake(ctx, args);
                 case "screen_sleep" -> handleScreenSleep(ctx, args);
@@ -180,7 +228,7 @@ public final class M2ToolBridge {
                 case "memory_lookup" -> handleMemoryLookup(ctx, args);
                 case "memory_forget" -> handleMemoryForget(args);
                 case "memory_forget_last" -> handleMemoryForgetLast(args);
-                case "notifications_read" -> handleNotificationsRead(ctx, args);
+                case "notifications_read" -> handleNotificationsRead(ctx, args, enforcedReadScope);
                 case "notifications_reply" -> handleNotificationsReply(ctx, args);
                 case "mode_set" -> handleModeSet(ctx, args);
                 default -> FastTools.Result.of(FastTools.Status.FAILED, "detail", "unknown M2 tool");
@@ -188,6 +236,28 @@ public final class M2ToolBridge {
         } catch (BadArgs e) {
             return FastTools.Result.of(FastTools.Status.FAILED, "detail", e.getMessage());
         }
+    }
+
+    private String mapLockedGateCommand(String name, JSONObject args) {
+        if (!"mode_set".equals(name)) {
+            return name;
+        }
+        AgentMode target = AgentMode.fromWire(args.optString("mode", ""));
+        AgentMode current = modeController == null ? AgentMode.FULL : modeController.mode();
+        if (target != null && isModeTightening(current, target)) {
+            return "mode_tighten";
+        }
+        return "mode_loosen";
+    }
+
+    private static boolean isModeTightening(AgentMode current, AgentMode target) {
+        if (current == AgentMode.FULL) {
+            return target == AgentMode.QUIET || target == AgentMode.PAUSED;
+        }
+        if (current == AgentMode.QUIET) {
+            return target == AgentMode.PAUSED;
+        }
+        return false;
     }
 
     // ---- ScreenControl ----
@@ -472,14 +542,19 @@ public final class M2ToolBridge {
 
     // ---- Notifications (M2-INJ-01 & M2-REPLY-01) ----
 
-    private FastTools.Result handleNotificationsRead(CallContext ctx, JSONObject args) throws BadArgs {
+    private FastTools.Result handleNotificationsRead(
+            CallContext ctx, JSONObject args, LockedCommandGate.LockedReadScope enforcedScope) throws BadArgs {
         allowOnly(args, "filter");
         if (notificationReader == null) {
             return unavailable("notifications");
         }
         String filter = args.has("filter") && !args.isNull("filter") ? args.optString("filter", "") : null;
+        // Decision 43 (M4-LOCK-01): while locked, COUNT_ONLY never releases personal content even if presence is claimed.
+        boolean allowLockedPrivate = !ctx.deviceLocked()
+                && ctx.lockedPrivateReadPresent()
+                && enforcedScope != LockedCommandGate.LockedReadScope.COUNT_ONLY;
         NotificationReader.ReadResult r = notificationReader.readNotifications(
-                ctx.turnId(), ctx.deviceLocked(), ctx.lockedPrivateReadPresent(), filter);
+                ctx.turnId(), ctx.deviceLocked(), allowLockedPrivate, filter);
         return FastTools.Result.of(r.status(),
                 "active_count", r.activeCount(),
                 "withheld_locked", r.contentWithheldLocked(),

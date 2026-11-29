@@ -255,4 +255,60 @@ public final class M2ToolBridgeTest {
         assertEquals(FastTools.Status.FAILED, auditBlocked.status);
         assertEquals(FastTools.AUDIT_REFUSED, auditBlocked.json.optString("detail"));
     }
+
+    @Test
+    public void lockedScreenEnforcesAllowlistCountOnlyReadAndModeTighteningOnly() throws Exception {
+        FakeScreenAndSettings hw = new FakeScreenAndSettings();
+        List<Map<String, Object>> audit = new ArrayList<>();
+        AtomicReference<String> storedMode = new AtomicReference<>("full");
+        AtomicBoolean auditWritable = new AtomicBoolean(true);
+        M2ToolBridge bridge = buildBridge(
+                hw, storedMode, auditWritable, audit, new AtomicLong(10_000L), new AtomicLong(10_000L));
+
+        // Seed personal memory while unlocked so we can verify 0 personal data leaks while locked
+        M2ToolBridge.CallContext unlocked = M2ToolBridge.CallContext.unlocked("t-seed", 10001, false);
+        assertEquals(FastTools.Status.VERIFIED,
+                bridge.run(unlocked, "memory_save", "{\"fact\": \"Owner lives on Maple Street\"}").status);
+
+        // Locked context even claiming lockedPrivateReadPresent=true must still obey M4-LOCK-01
+        M2ToolBridge.CallContext locked = new M2ToolBridge.CallContext(
+                "t-lock", 10001, true, true, false, true,
+                OwnerMemory.Origin.OWNER_TURN, ModeSource.SESSION_TOOL);
+
+        // Allowlisted locked commands pass
+        assertEquals(FastTools.Status.VERIFIED, bridge.run(locked, "screen_wake", "{}").status);
+        assertEquals(FastTools.Status.VERIFIED,
+                bridge.run(locked, "timer_set", "{\"duration_ms\": 30000, \"label\": \"tea\"}").status);
+
+        // Non-allowlisted personal commands fail closed with "Unlock to do that." and 0 personal data
+        for (String blockedTool : new String[] {"memory_lookup", "memory_save", "notifications_reply", "screen_keep_awake", "undo_last"}) {
+            FastTools.Result res = bridge.run(locked, blockedTool, "{}");
+            assertEquals(blockedTool, FastTools.Status.FAILED, res.status);
+            assertEquals(blockedTool, "unlock_required", res.json.optString("detail"));
+            assertEquals(blockedTool, "Unlock to do that.", res.json.optString("spoken"));
+            assertEquals(blockedTool, 0, res.json.optInt("personal_data_spoken", -1));
+            assertEquals(blockedTool, 0, res.json.optInt("tool_dispatches", -1));
+            assertFalse(blockedTool, res.json.toString().contains("Maple"));
+        }
+
+        // Locked notifications_read enforces COUNT_ONLY even when lockedPrivateReadPresent=true
+        FastTools.Result notifLocked = bridge.run(locked, "notifications_read", "{}");
+        assertEquals(FastTools.Status.VERIFIED, notifLocked.status);
+        assertTrue(notifLocked.json.getBoolean("withheld_locked"));
+        assertEquals("", notifLocked.json.getString("framed_data"));
+        assertFalse(notifLocked.json.toString().contains("Sam"));
+
+        // Mode tightening (FULL -> QUIET) via human source is allowed while locked; loosening is refused!
+        M2ToolBridge.CallContext lockedHuman = M2ToolBridge.CallContext.withModeSource(
+                "t-lock-mode", 10001, true, false, ModeSource.QS_TILE);
+        FastTools.Result tighten = bridge.run(lockedHuman, "mode_set", "{\"mode\": \"quiet\"}");
+        assertEquals(FastTools.Status.VERIFIED, tighten.status);
+        assertEquals("quiet", storedMode.get());
+
+        FastTools.Result loosen = bridge.run(lockedHuman, "mode_set", "{\"mode\": \"full\"}");
+        assertEquals(FastTools.Status.FAILED, loosen.status);
+        assertEquals("unlock_required", loosen.json.optString("detail"));
+        assertEquals("Unlock to do that.", loosen.json.optString("spoken"));
+        assertEquals("quiet", storedMode.get());
+    }
 }

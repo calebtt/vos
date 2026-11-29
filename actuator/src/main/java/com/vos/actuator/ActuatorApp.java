@@ -6,6 +6,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import com.vos.actuator.comms.NotificationReader;
+import com.vos.actuator.locked.LockedCommandGate;
+import com.vos.actuator.locked.WakeRoutePolicy;
 import com.vos.actuator.memory.KeystoreSealer;
 import com.vos.actuator.memory.OwnerMemory;
 import com.vos.actuator.mode.AgentMode;
@@ -153,6 +155,8 @@ public final class ActuatorApp extends Application {
     private ScreenControl screenControl;
     private OwnerMemory ownerMemory;
     private NotificationReader notificationReader;
+    private LockedCommandGate lockedCommandGate;
+    private WakeRoutePolicy wakeRoutePolicy;
     private M2ToolBridge m2ToolBridge;
     private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
@@ -283,6 +287,22 @@ public final class ActuatorApp extends Application {
         return notificationReader;
     }
 
+    /** Strict locked-screen command allowlist (M4-LOCK-01, decision 43). */
+    public synchronized LockedCommandGate lockedCommandGate() {
+        if (lockedCommandGate == null) {
+            lockedCommandGate = new LockedCommandGate(fields -> audit.record(fields));
+        }
+        return lockedCommandGate;
+    }
+
+    /** Wake-word route & mic gate policy (M4-WAKE-01, M4-BFU-01, M4-ROLE-01). */
+    public synchronized WakeRoutePolicy wakeRoutePolicy() {
+        if (wakeRoutePolicy == null) {
+            wakeRoutePolicy = new WakeRoutePolicy(fields -> audit.record(fields));
+        }
+        return wakeRoutePolicy;
+    }
+
     /** Unified M2 tool bridge dispatched by {@link TurnService} and {@link TypedChat}. */
     synchronized M2ToolBridge m2ToolBridge() {
         if (m2ToolBridge == null) {
@@ -299,7 +319,8 @@ public final class ActuatorApp extends Application {
                     notificationReader(),
                     null,
                     null,
-                    audit::writable);
+                    audit::writable,
+                    lockedCommandGate());
         }
         return m2ToolBridge;
     }

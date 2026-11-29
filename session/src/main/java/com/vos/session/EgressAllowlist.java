@@ -28,6 +28,11 @@ public final class EgressAllowlist {
         return h != null && hosts.contains(h);
     }
 
+    /** Immutable set of normalized allowlisted hosts (used by M6-DATA-01 data-flow generation). */
+    public Set<String> hosts() {
+        return hosts;
+    }
+
     private static String normalize(String host) {
         if (host == null) {
             return null;
