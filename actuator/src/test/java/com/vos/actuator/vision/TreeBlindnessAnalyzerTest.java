@@ -167,6 +167,44 @@ public class TreeBlindnessAnalyzerTest {
                 cDist.blind());
         assertEquals(Cause.READABLE, cDist.cause());
 
+        // 2b. AOSP Launcher3 live shape: passive View with contentDesc="Home" (text="", no resourceId)
+        // behind Search bar (top), Gallery (lower-middle), and Hotseat icons (bottom) -> READABLE!
+        ScreenSnapshot launcherHomePane = snap("com.android.launcher3", 3L, List.of(
+                UiNode.builder("drag_layer", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.launcher3")
+                        .role("view").resourceId("com.android.launcher3:id/drag_layer").build(),
+                UiNode.builder("scrim", new UiRect(0, 0, 1080, 2400)).parentId("drag_layer")
+                        .windowPkg("com.android.launcher3").role("view")
+                        .resourceId("com.android.launcher3:id/scrim_view").build(),
+                UiNode.builder("home_pane", new UiRect(0, 136, 1080, 2274)).parentId("drag_layer")
+                        .windowPkg("com.android.launcher3").role("view").contentDesc("Home").build(),
+                UiNode.builder("search", new UiRect(174, 294, 1021, 408)).parentId("drag_layer")
+                        .windowPkg("com.android.launcher3").role("text").clickable(true).build(),
+                UiNode.builder("gallery", new UiRect(230, 1664, 437, 2039)).parentId("drag_layer")
+                        .windowPkg("com.android.launcher3").role("text").text("Gallery").clickable(true).build(),
+                UiNode.builder("phone", new UiRect(23, 2106, 230, 2272)).parentId("drag_layer")
+                        .windowPkg("com.android.launcher3").role("text").text("Phone").clickable(true).build()));
+        Classification cHomePane = analyzer.analyze(launcherHomePane, false);
+        assertFalse("AOSP Launcher3 passive contentDesc=Home pane behind distributed icons must be READABLE",
+                cHomePane.blind());
+        assertEquals(Cause.READABLE, cHomePane.cause());
+
+        // 2c. Passive view with opaque-surface contentDesc ("Map canvas") even under distributed controls -> BLIND!
+        ScreenSnapshot labeledMapCanvas = snap("com.example.maps", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.example.maps")
+                        .role("view").build(),
+                UiNode.builder("canvas", new UiRect(0, 0, 1080, 2400)).parentId("root")
+                        .windowPkg("com.example.maps").role("view").contentDesc("Map canvas").build(),
+                UiNode.builder("top_btn", new UiRect(40, 200, 240, 320)).parentId("root")
+                        .windowPkg("com.example.maps").role("button").text("Search").clickable(true).build(),
+                UiNode.builder("mid_btn", new UiRect(40, 1100, 240, 1220)).parentId("root")
+                        .windowPkg("com.example.maps").role("button").text("Recenter").clickable(true).build(),
+                UiNode.builder("bot_btn", new UiRect(40, 2000, 240, 2120)).parentId("root")
+                        .windowPkg("com.example.maps").role("button").text("Go").clickable(true).build()));
+        Classification cLabeledCanvas = analyzer.analyze(labeledMapCanvas, false);
+        assertTrue("passive view with contentDesc='Map canvas' must remain MERGED_OPAQUE_CONTAINER",
+                cLabeledCanvas.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, cLabeledCanvas.cause());
+
         // 3. Passive full-screen canvas (role=view, !scrollable, !clickable, unlabeled) behind a
         // 2-control top toolbar AND bottom nav bar leaves an uncovered >60% middle band -> STILL BLIND!
         ScreenSnapshot passiveCanvasWithToolbar = snap("com.example.canvas", 1L, List.of(
