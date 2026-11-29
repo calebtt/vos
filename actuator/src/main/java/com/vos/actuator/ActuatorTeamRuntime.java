@@ -1,6 +1,7 @@
 package com.vos.actuator;
 
 import com.vos.ipc.AgentMsg;
+import com.vos.ipc.AgentMsgWire;
 import com.vos.ipc.AgentTeamBus;
 import java.util.EnumSet;
 import java.util.Map;
@@ -28,11 +29,19 @@ public final class ActuatorTeamRuntime {
     /** Whose name the actuator's stop fan-out goes out in: the owner-facing actuator role. */
     static final AgentMsg.Role STOP_ROLE = AgentMsg.Role.ANNOUNCER;
 
+    /** Pluggable Binder transport for actuator → session envelopes ({@link SessionAgentLink#sendAgentMsg}). */
+    public interface CrossUidTransport {
+        AgentMsgWire.WireResponse send(AgentMsg msg);
+    }
+
+    public static final String VERDICT_OUTBOUND_CROSS_UID = "outbound_cross_uid";
+
     private static ActuatorTeamRuntime shared; // guarded by ActuatorTeamRuntime.class
 
     private final AgentTeamBus bus;
     private final Map<AgentMsg.Role, AgentTeamBus.RoleHandler> local = new ConcurrentHashMap<>();
     private final Consumer<Map<String, Object>> audit;
+    private volatile CrossUidTransport crossUidTransport;
 
     ActuatorTeamRuntime(Consumer<Map<String, Object>> audit, LongSupplier clockMs, Executor sessionExecutor) {
         this.audit = audit;
@@ -71,9 +80,111 @@ public final class ActuatorTeamRuntime {
         }
     }
 
+    /** Installs (or clears when null) the cross-UID transport to {@code com.vos.session}. */
+    public void routeCrossUidTo(CrossUidTransport transport) {
+        this.crossUidTransport = transport;
+    }
+
     /** An envelope from the session (across IVosActuator) or between actuator roles. */
     public AgentTeamBus.DispatchResult deliver(AgentMsg msg) {
         return bus.dispatch(msg);
+    }
+
+    /**
+     * Sends an actuator → session envelope across {@code IVosSession.sendAgentMsg}, enforcing
+     * UID direction, zero-egress, envelope invariants, and local turn cancellation before crossing
+     * Binder. Any authenticated session reply is re-verified against the originating request and
+     * dispatched into the local actuator bus.
+     */
+    public AgentMsgWire.WireResponse sendToSession(AgentMsg msg) {
+        if (msg == null) {
+            Map<String, Object> line = new java.util.LinkedHashMap<>();
+            line.put("event", "agent.msg");
+            line.put("from_role", null);
+            line.put("cross_uid", true);
+            line.put("verdict", AgentTeamBus.VERDICT_REFUSED);
+            line.put("reason", "null envelope");
+            audit.accept(line);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_REFUSED, "null envelope", null);
+        }
+        String bad = msg.check();
+        if (bad != null) {
+            auditRefusal(msg, AgentTeamBus.VERDICT_REFUSED, bad);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_REFUSED, bad, null);
+        }
+        if (!msg.from.actuator || msg.to.actuator) {
+            String why = "actuator may only send from an actuator role to a session role";
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why, null);
+        }
+        if (AgentTeamBus.attemptsEgress(msg.payload)) {
+            String why = "an actuator role never reaches a cloud backend or egress";
+            auditRefusal(msg, AgentTeamBus.VERDICT_ACTUATOR_EGRESS, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_ACTUATOR_EGRESS, why, null);
+        }
+        if (msg.kind != AgentMsg.Kind.CANCEL && bus.isCancelled(msg.turnId)) {
+            String why = "the turn was cancelled";
+            auditRefusal(msg, AgentTeamBus.VERDICT_TURN_CANCELLED, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_TURN_CANCELLED, why, null);
+        }
+        CrossUidTransport tx = crossUidTransport;
+        if (tx == null) {
+            String why = "cross-UID transport not configured";
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+        }
+        audit.accept(msg.auditLine(VERDICT_OUTBOUND_CROSS_UID));
+        AgentMsgWire.WireResponse resp;
+        try {
+            resp = tx.send(msg);
+        } catch (RuntimeException e) {
+            String why = "cross-UID transport failed: " + e.getClass().getSimpleName();
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+        }
+        if (resp == null) {
+            String why = "null wire response";
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+        }
+        AgentMsg reply = resp.reply();
+        if (reply != null) {
+            if (resp.refused()) {
+                String why = "refused response must not carry reply";
+                auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                        AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+            }
+            if (reply.check() != null
+                    || reply.from.actuator
+                    || reply.to != msg.from
+                    || !msg.goalId.equals(reply.goalId)
+                    || !msg.turnId.equals(reply.turnId)) {
+                String why = "wire reply violates UID boundary or request ids";
+                auditRefusal(reply, AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why);
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                        AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why, null);
+            }
+            AgentTeamBus.DispatchResult replyRes = bus.dispatch(reply);
+            if (replyRes.refused()) {
+                return new AgentMsgWire.WireResponse(resp.outcome(), resp.verdict(), resp.reason(), null);
+            }
+        }
+        return resp;
+    }
+
+    private void auditRefusal(AgentMsg msg, String verdict, String reason) {
+        Map<String, Object> line = msg.auditLine(verdict);
+        line.put("reason", reason);
+        audit.accept(line);
     }
 
     /**

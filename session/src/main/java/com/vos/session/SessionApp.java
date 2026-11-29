@@ -63,8 +63,10 @@ public final class SessionApp extends Application {
     public void onCreate() {
         super.onCreate();
         audit = new JsonlAudit(this);
-        // Wave 8A follow-up: the team bus audits to the app's audit file, not logcat.
-        SessionTeamRuntime.shared(this).auditTo(audit::record);
+        // Wave 8A/11C: the team bus audits to the app's audit file and routes cross-UID sends via ActuatorLink.
+        SessionTeamRuntime team = SessionTeamRuntime.shared(this);
+        team.auditTo(audit::record);
+        team.routeCrossUidTo(msg -> actuatorLink().sendAgentMsg(msg));
         actuatorGuard = new BinderGuard("SessionService", Ipc.ACTUATOR_PACKAGE,
                 AndroidGuardPlatform.ownCertSha256(this), GrantTable.of(Ipc.ACTUATOR_PACKAGE, Grant.ACTUATOR_CORE),
                 new AndroidGuardPlatform(getPackageManager()), audit);

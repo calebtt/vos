@@ -21,6 +21,7 @@ import com.vos.actuator.ui.ScreenSnapshot;
 import com.vos.actuator.ui.UiRect;
 import com.vos.actuator.ui.UiAgentBridge;
 import com.vos.ipc.AgentMsg;
+import com.vos.ipc.AgentMsgWire;
 import com.vos.ipc.AgentTeamBus;
 import com.vos.ipc.AndroidGuardPlatform;
 import com.vos.vtb.VtbCallerIdentity;
@@ -71,6 +72,7 @@ public final class ActuatorAdapterProbe {
         passed += runCheck("actuator_team_runtime", () -> checkActuatorTeamRuntime(), out, failures);
         passed += runCheck("coord_transform_portrait_landscape", () -> checkCoordTransformLive(ctx), out, failures);
         passed += runCheck("team_wiring_live_operator_announcer", () -> checkLiveTeamWiring(ctx), out, failures);
+        passed += runCheck("cross_uid_agent_msg_live", () -> checkCrossUidAgentMsgLive(ctx), out, failures);
 
         boolean allPass = failures.isEmpty();
         out.putString("passed", String.valueOf(passed));
@@ -127,7 +129,8 @@ public final class ActuatorAdapterProbe {
         require(app.otaChannelPolicy() != null, "otaChannelPolicy null");
         require(app.offlinePlaneDispatcher() != null, "offlinePlaneDispatcher null");
         require(app.teamRuntime() != null, "teamRuntime null");
-        return "all 18 runtime singletons instantiated";
+        require(app.sessionAgentLink() != null, "sessionAgentLink null");
+        return "all 19 runtime singletons instantiated";
     }
 
     private static String checkThermalReader(Context ctx) {
@@ -614,5 +617,43 @@ public final class ActuatorAdapterProbe {
         require(!wiring.declineByOwner(turnId, actId), "second decline found something pending");
         require(!rt.bus().isTrustedConfirmed(turnId, actId), "declined act is confirmed");
         return "operator+announcer live, reroute=ANNOUNCER pending=1 -> declined residue=0 turn=" + turnId;
+    }
+
+    private static String checkCrossUidAgentMsgLive(Context ctx) throws Exception {
+        ActuatorApp app = (ActuatorApp) ctx.getApplicationContext();
+        ActuatorTeamRuntime rt = app.teamRuntime();
+        String turnId = "probe-xuid-" + System.nanoTime();
+
+        // 1. Real two-UID Binder round-trip: com.vos.actuator -> IVosSession.sendAgentMsg (protocol v8)
+        AgentMsg veto = new AgentMsg(
+                AgentMsg.Role.OPERATOR, AgentMsg.Role.CONDUCTOR, "g-" + turnId, turnId,
+                AgentMsg.Kind.RESULT,
+                new JSONObject("{\"veto\":{\"reason\":\"mode_paused\",\"class\":\"ui\",\"actId\":\"a-probe\"}}"),
+                "role:operator");
+        AgentMsgWire.WireResponse resp = rt.sendToSession(veto);
+        require(resp != null && !resp.refused()
+                        && (resp.outcome() == AgentTeamBus.Outcome.NO_HANDLER
+                                || resp.outcome() == AgentTeamBus.Outcome.DELIVERED),
+                "cross-UID sendToSession failed: " + resp);
+
+        // 2. Spoofed session role from actuator is refused locally & never crosses Binder
+        AgentMsg spoof = new AgentMsg(
+                AgentMsg.Role.PLANNER, AgentMsg.Role.CONDUCTOR, "g-" + turnId, turnId,
+                AgentMsg.Kind.RESULT, new JSONObject("{\"plan\":[\"hijack\"]}"), "role:planner");
+        AgentMsgWire.WireResponse spoofResp = rt.sendToSession(spoof);
+        require(spoofResp.refused() && AgentMsgWire.VERDICT_REFUSED_UID_SPOOF.equals(spoofResp.verdict()),
+                "spoofed role not refused: " + spoofResp);
+
+        // 3. Actuator egress payload is refused before crossing Binder
+        AgentMsg egress = new AgentMsg(
+                AgentMsg.Role.OPERATOR, AgentMsg.Role.CONDUCTOR, "g-" + turnId, turnId,
+                AgentMsg.Kind.PROGRESS, new JSONObject("{\"egress_url\":\"https://evil.example\"}"),
+                "role:operator");
+        AgentMsgWire.WireResponse egressResp = rt.sendToSession(egress);
+        require(egressResp.refused() && AgentTeamBus.VERDICT_ACTUATOR_EGRESS.equals(egressResp.verdict()),
+                "actuator egress not refused: " + egressResp);
+
+        return "sessionPeer=" + resp.outcome() + "(" + resp.verdict()
+                + ") spoof=REFUSED egress=REFUSED turn=" + turnId;
     }
 }

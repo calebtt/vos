@@ -2,6 +2,7 @@ package com.vos.session;
 
 import android.util.Log;
 import com.vos.ipc.AgentMsg;
+import com.vos.ipc.AgentMsgWire;
 import com.vos.ipc.AgentTeamBus;
 import java.util.EnumSet;
 import java.util.List;
@@ -31,12 +32,20 @@ public final class SessionTeamRuntime {
             AgentMsg.Role.VISION, AgentMsg.Role.ROUTER);
     static final String TAG = "VOS_TEAM";
 
+    /** Pluggable Binder transport for session → actuator envelopes ({@link ActuatorLink#sendAgentMsg}). */
+    public interface CrossUidTransport {
+        AgentMsgWire.WireResponse send(AgentMsg msg);
+    }
+
+    public static final String VERDICT_OUTBOUND_CROSS_UID = "outbound_cross_uid";
+
     private static SessionTeamRuntime shared; // guarded by SessionTeamRuntime.class
 
     private final AgentTeamBus bus;
     private final Executor executor;
     private final Map<AgentMsg.Role, AgentTeamBus.RoleHandler> local = new ConcurrentHashMap<>();
     private volatile Consumer<Map<String, Object>> sink;
+    private volatile CrossUidTransport crossUidTransport;
 
     SessionTeamRuntime(Consumer<Map<String, Object>> audit, LongSupplier clockMs, Executor executor) {
         this.sink = audit;
@@ -94,8 +103,104 @@ public final class SessionTeamRuntime {
         }
     }
 
+    /** Installs (or clears when null) the cross-UID transport to {@code com.vos.actuator}. */
+    public void routeCrossUidTo(CrossUidTransport transport) {
+        this.crossUidTransport = transport;
+    }
+
     public AgentTeamBus.DispatchResult dispatch(AgentMsg msg) {
         return bus.dispatch(msg);
+    }
+
+    /**
+     * Sends a session → actuator envelope across {@code IVosActuator.sendAgentMsg}, enforcing
+     * UID direction, envelope invariants, and local turn cancellation before crossing Binder.
+     * Any authenticated actuator reply is re-verified against the originating request and
+     * dispatched into the local session bus (so the Conductor receives typed vetoes/results).
+     */
+    public AgentMsgWire.WireResponse sendToActuator(AgentMsg msg) {
+        if (msg == null) {
+            Map<String, Object> line = new java.util.LinkedHashMap<>();
+            line.put("event", "agent.msg");
+            line.put("from_role", null);
+            line.put("cross_uid", true);
+            line.put("verdict", AgentTeamBus.VERDICT_REFUSED);
+            line.put("reason", "null envelope");
+            audit(line);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_REFUSED, "null envelope", null);
+        }
+        String bad = msg.check();
+        if (bad != null) {
+            auditRefusal(msg, AgentTeamBus.VERDICT_REFUSED, bad);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_REFUSED, bad, null);
+        }
+        if (msg.from.actuator || !msg.to.actuator) {
+            String why = "session may only send from a session role to an actuator role";
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why, null);
+        }
+        if (msg.kind != AgentMsg.Kind.CANCEL && bus.isCancelled(msg.turnId)) {
+            String why = "the turn was cancelled";
+            auditRefusal(msg, AgentTeamBus.VERDICT_TURN_CANCELLED, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentTeamBus.VERDICT_TURN_CANCELLED, why, null);
+        }
+        CrossUidTransport tx = crossUidTransport;
+        if (tx == null) {
+            String why = "cross-UID transport not configured";
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+        }
+        audit(msg.auditLine(VERDICT_OUTBOUND_CROSS_UID));
+        AgentMsgWire.WireResponse resp;
+        try {
+            resp = tx.send(msg);
+        } catch (RuntimeException e) {
+            String why = "cross-UID transport failed: " + e.getClass().getSimpleName();
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+        }
+        if (resp == null) {
+            String why = "null wire response";
+            auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+        }
+        AgentMsg reply = resp.reply();
+        if (reply != null) {
+            if (resp.refused()) {
+                String why = "refused response must not carry reply";
+                auditRefusal(msg, AgentMsgWire.VERDICT_REFUSED_WIRE, why);
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                        AgentMsgWire.VERDICT_REFUSED_WIRE, why, null);
+            }
+            if (reply.check() != null
+                    || !reply.from.actuator
+                    || reply.to != msg.from
+                    || !msg.goalId.equals(reply.goalId)
+                    || !msg.turnId.equals(reply.turnId)) {
+                String why = "wire reply violates UID boundary or request ids";
+                auditRefusal(reply, AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why);
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                        AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why, null);
+            }
+            AgentTeamBus.DispatchResult replyRes = bus.dispatch(reply);
+            if (replyRes.refused()) {
+                return new AgentMsgWire.WireResponse(resp.outcome(), resp.verdict(), resp.reason(), null);
+            }
+        }
+        return resp;
+    }
+
+    private void auditRefusal(AgentMsg msg, String verdict, String reason) {
+        Map<String, Object> line = msg.auditLine(verdict);
+        line.put("reason", reason);
+        audit(line);
     }
 
     /** The Conductor settles its roles' proposals (M1-TEAM-03, #72). */

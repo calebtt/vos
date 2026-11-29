@@ -249,8 +249,9 @@ public final class ActuatorApp extends Application {
 
     /**
      * The actuator UID's agent team runtime (§3.7) with the live Operator and Announcer roles
-     * installed once: the Operator executes through {@link #uiAgentBridge()}, the Announcer holds
-     * irreversible acts for the owner's trusted-path confirmation.
+     * installed once and cross-UID routing wired to {@link #sessionAgentLink()}: the Operator
+     * executes through {@link #uiAgentBridge()}, the Announcer holds irreversible acts for the
+     * owner's trusted-path confirmation.
      */
     public synchronized ActuatorTeamRuntime teamRuntime() {
         ActuatorTeamRuntime rt = ActuatorTeamRuntime.shared(this);
@@ -258,8 +259,17 @@ public final class ActuatorApp extends Application {
             teamWiring = ActuatorTeamWiring.install(rt,
                     (turnId, actionJson, scopeJson) -> uiAgentBridge().execute(turnId, actionJson, scopeJson),
                     line -> audit.record(line));
+            rt.routeCrossUidTo(msg -> sessionAgentLink().sendAgentMsg(msg));
         }
         return rt;
+    }
+
+    /** Cross-UID Binder client to {@code IVosSession.sendAgentMsg} (protocol v8). */
+    synchronized SessionAgentLink sessionAgentLink() {
+        if (sessionAgentLink == null) {
+            sessionAgentLink = new SessionAgentLink(this);
+        }
+        return sessionAgentLink;
     }
 
     /** The live Operator/Announcer wiring ({@link #teamRuntime()} installs it). */
@@ -300,6 +310,7 @@ public final class ActuatorApp extends Application {
     private OtaChannelPolicy otaChannelPolicy;
     private M2ToolBridge m2ToolBridge;
     private OfflinePlaneDispatcher offlinePlaneDispatcher;
+    private SessionAgentLink sessionAgentLink;
     private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
     /** Typed chat (decision 21): the actuator-owned typed turns and the chat thread. */
