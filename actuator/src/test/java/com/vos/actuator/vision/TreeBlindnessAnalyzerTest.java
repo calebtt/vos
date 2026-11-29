@@ -38,14 +38,16 @@ public class TreeBlindnessAnalyzerTest {
         List<Map<String, Object>> audit = new ArrayList<>();
         TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(audit::add);
 
-        // 1. Normal 1-button dialog with a full-screen window root must stay READABLE (not blind!)
+        // 1. Normal Android 1-button dialog (decor -> content -> OK button) must stay READABLE!
         ScreenSnapshot oneButtonDialog = snap("com.android.settings", 1L, List.of(
-                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.settings")
+                UiNode.builder("decor", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.settings")
                         .role("view").build(),
-                UiNode.builder("ok", new UiRect(300, 1100, 780, 1240)).parentId("root")
+                UiNode.builder("content", new UiRect(0, 80, 1080, 2320)).parentId("decor")
+                        .windowPkg("com.android.settings").role("view").build(),
+                UiNode.builder("ok", new UiRect(300, 1100, 780, 1240)).parentId("content")
                         .windowPkg("com.android.settings").role("button").text("OK").clickable(true).build()));
         Classification c1 = analyzer.analyze(oneButtonDialog, false);
-        assertFalse("1-button dialog with root wrapper must be READABLE", c1.blind());
+        assertFalse("1-button dialog (decor->content->button) must be READABLE", c1.blind());
         assertEquals(Cause.READABLE, c1.cause());
 
         // 2. Maps screen with 2 interactive toolbar buttons PLUS an opaque >=60% MapView child -> BLIND!
@@ -66,6 +68,20 @@ public class TreeBlindnessAnalyzerTest {
         assertEquals(Cause.MERGED_OPAQUE_CONTAINER, c2.cause());
         assertTrue(c2.maxOpaqueContainerAreaRatio() > 0.75);
 
+        // 2b. Clickable non-scrolling WebView/canvas leaf (>=60%, 0 children) beside toolbar -> BLIND!
+        ScreenSnapshot clickableWebView = snap("com.example.webview", 1L, List.of(
+                UiNode.builder("decor", new UiRect(0, 0, 1080, 2400))
+                        .windowPkg("com.example.webview").role("view").build(),
+                UiNode.builder("back", new UiRect(20, 60, 140, 160)).parentId("decor")
+                        .windowPkg("com.example.webview").role("button").contentDesc("Back")
+                        .clickable(true).build(),
+                UiNode.builder("canvas", new UiRect(0, 200, 1080, 2200)).parentId("decor")
+                        .windowPkg("com.example.webview").role("view").contentDesc("Web canvas")
+                        .clickable(true).build()));
+        Classification c2b = analyzer.analyze(clickableWebView, false);
+        assertTrue("clickable leaf WebView >=60% with 0 descendants must be classified blind", c2b.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, c2b.cause());
+
         // 3. Empty tree on custom canvas app
         Classification c3 = analyzer.analyze(snap("com.custom.canvas", 1L, List.of()), false);
         assertTrue(c3.blind());
@@ -77,9 +93,9 @@ public class TreeBlindnessAnalyzerTest {
         assertEquals(Cause.STALE_TREE, c4.cause());
 
         SummaryReport rep = analyzer.report();
-        assertEquals(4, rep.totalScreens());
-        assertEquals(3, rep.blindScreens());
-        assertEquals(0.75, rep.aggregateBlindRate(), 1e-9);
+        assertEquals(5, rep.totalScreens());
+        assertEquals(4, rep.blindScreens());
+        assertEquals(0.80, rep.aggregateBlindRate(), 1e-9);
         assertTrue(rep.detectorRecommended());
 
         // Audit lines contain structured metadata only (zero raw label/screen text)
@@ -88,6 +104,7 @@ public class TreeBlindnessAnalyzerTest {
                     ev.keySet());
             assertFalse(ev.toString().contains("Search"));
             assertFalse(ev.toString().contains("Map canvas"));
+            assertFalse(ev.toString().contains("Web canvas"));
         }
         JSONObject json = rep.toJson();
         assertEquals(TreeBlindnessAnalyzer.SCHEMA, json.getString("schema"));

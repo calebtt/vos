@@ -128,7 +128,7 @@ TIER_S_MATRIX: tuple[ShellContractRow, ...] = (
             "actuator/src/test/java/com/vos/actuator/locked/LockedAndWakePolicyTest.java",
         ),
         emulator_verified=False,
-        notes="JVM comms.call irreversible-reroute & locked-call refusal verified; real SIM call check delayed until Pixel 8a (Phone B never).",
+        notes="JVM comms.call irreversible-reroute (AgentTeamBusTest) & locked-device comms.call refusal (LockedAndWakePolicyTest) verified; real SIM/Telecom call check delayed until Pixel 8a (Phone B never).",
     ),
     ShellContractRow(
         row=9,
