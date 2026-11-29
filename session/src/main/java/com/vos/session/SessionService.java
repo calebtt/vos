@@ -7,6 +7,7 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
+import com.vos.ipc.AgentMsgWire;
 import com.vos.ipc.BinderGuard;
 import com.vos.ipc.Grant;
 import com.vos.ipc.IVosSession;
@@ -59,6 +60,14 @@ public final class SessionService extends Service {
         public String recentThread(int max) {
             guard.require(Binder.getCallingUid(), Grant.ACTUATOR_CORE);
             return ((SessionApp) getApplication()).recentThread(Math.max(0, Math.min(max, 200)));
+        }
+
+        @Override
+        public String sendAgentMsg(String msgJson) {
+            int callerUid = Binder.getCallingUid();
+            guard.require(callerUid, Grant.ACTUATOR_CORE);
+            SessionApp app = (SessionApp) getApplication();
+            return AgentMsgWire.handleFromActuator(msgJson, callerUid, app.teamRuntime().bus(), app.audit()::record);
         }
     };
 

@@ -320,6 +320,10 @@ public final class SessionApp extends Application {
         return actuatorGuard;
     }
 
+    JsonlAudit audit() {
+        return audit;
+    }
+
     KeyVault keyVault() {
         return keyVault;
     }

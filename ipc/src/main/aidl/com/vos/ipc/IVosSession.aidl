@@ -43,4 +43,13 @@ interface IVosSession {
      * show, never input: nothing in it opens a turn.
      */
     String recentThread(int max);
+
+    /**
+     * Dispatches one cross-UID {@link com.vos.ipc.AgentMsg} JSON envelope from an actuator role
+     * ({@code from.actuator}) to a session role ({@code !to.actuator}) through the session's
+     * {@link com.vos.ipc.AgentTeamBus} (protocol v8, §3.4, §3.7). Refuses any spoofed session
+     * {@code from_role}, oversized payload, or malformed JSON; returns JSON
+     * {@code {outcome, verdict, reason?, reply?}}.
+     */
+    String sendAgentMsg(String msgJson);
 }
