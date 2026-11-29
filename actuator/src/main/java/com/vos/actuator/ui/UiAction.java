@@ -48,7 +48,7 @@ public final class UiAction {
     public final PanReveal panReveal;
     public final String targetPackage; // OPEN_APP
     public final String imageId; // TAP_POINT, TAP_BOX
-    public final double[] coords; // TAP_POINT [a,b] or TAP_BOX [a1,b1,a2,b2]
+    public final double[] coords; // TAP_POINT [a,b], TAP_BOX [a1,b1,a2,b2], ZOOM [x1,y1,x2,y2]
     public final String vaultRef; // FILL_VAULT
     public final String vaultField; // FILL_VAULT
     public final boolean confirmedByTrustedPath;
@@ -100,6 +100,7 @@ public final class UiAction {
             case OPEN_APP -> "OPEN_APP:" + targetPackage;
             case FILL_VAULT -> "FILL_VAULT:" + elementId + ":" + vaultRef + "#" + vaultField;
             case TAP_POINT, TAP_BOX -> kind.name() + ":" + imageId;
+            case ZOOM -> elementId != null ? "ZOOM:" + elementId : "ZOOM:box";
             default -> kind.name();
         };
     }
@@ -138,6 +139,19 @@ public final class UiAction {
 
     public static UiAction tapPoint(String imageId, double a, double b) {
         return new Builder(Kind.TAP_POINT).imageId(imageId).coords(new double[]{a, b}).build();
+    }
+
+    /**
+     * Read-only {@code screen.zoom} on a display box {@code [x1,y1,x2,y2]}: pixels, or fractions of
+     * the display when every value is within {@code 0..1}.
+     */
+    public static UiAction zoom(double x1, double y1, double x2, double y2) {
+        return new Builder(Kind.ZOOM).coords(new double[]{x1, y1, x2, y2}).build();
+    }
+
+    /** Read-only {@code screen.zoom} on one observed element's bounds (padded). */
+    public static UiAction zoomElement(String elementId) {
+        return new Builder(Kind.ZOOM).elementId(elementId).build();
     }
 
     public static UiAction fillVault(String elementId, String ref, String field) {

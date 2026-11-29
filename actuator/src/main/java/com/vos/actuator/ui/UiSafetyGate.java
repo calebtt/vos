@@ -128,10 +128,11 @@ public final class UiSafetyGate {
         // Non-target navigation / stop / answer actions.
         if (action.kind == UiAction.Kind.BACK || action.kind == UiAction.Kind.HOME
                 || action.kind == UiAction.Kind.ANSWER || action.kind == UiAction.Kind.GOAL_REACHED
-                || action.kind == UiAction.Kind.NEEDS_USER || action.kind == UiAction.Kind.GIVE_UP
-                || action.kind == UiAction.Kind.ZOOM) {
+                || action.kind == UiAction.Kind.NEEDS_USER || action.kind == UiAction.Kind.GIVE_UP) {
             return null;
         }
+        // ZOOM is read-only (changesState() is false, never a commit tap) but releases pixels, so it
+        // takes every check below plus the secure-window check (#101 M3-TOOL-03).
         // Blocked screen title check (keyguard/PIN/security settings).
         if (BLOCKED_TITLES.matcher(snapshot.pageTitle).find()) {
             return new Veto("blocked_area", "settings.security", actId,
@@ -149,6 +150,10 @@ public final class UiSafetyGate {
         if (scope != null && !scope.allowsApp(targetPkg)) {
             return new Veto("scope_violation", "window", actId,
                     "target window package outside task_scope: " + targetPkg);
+        }
+
+        if (action.kind == UiAction.Kind.ZOOM) {
+            return checkZoomPixels(action, snapshot, target, targetPkg, actId);
         }
 
         // Exact-copy high-risk taint check on typed text (decision 32).
@@ -176,6 +181,117 @@ public final class UiSafetyGate {
             }
         }
         return null;
+    }
+
+    /**
+     * The secure-pixel rule for {@code screen.zoom}: no crop of a secure window (a {@code secure}
+     * {@link ScreenSnapshot.WindowInfo}, a secure target node, or a {@link #DEFAULT_SENSITIVE_PACKAGES}
+     * or finance/comms package standing in for {@code FLAG_SECURE}), and no crop over a blocked
+     * package's window.
+     */
+    private Veto checkZoomPixels(UiAction action, ScreenSnapshot snapshot, UiNode target,
+            String targetPkg, String actId) {
+        if (target != null && target.secureWindow) {
+            return new Veto("secure_pixels", "screen.zoom", actId, "cannot zoom on secure window");
+        }
+        if (isSensitivePackage(targetPkg) && hasSecureSignal(snapshot)) {
+            return new Veto("secure_pixels", "screen.zoom", actId, "cannot zoom on secure window");
+        }
+        if (DEFAULT_SENSITIVE_PACKAGES.contains(targetPkg)) {
+            return new Veto("secure_pixels", "screen.zoom", actId, "cannot zoom on secure window");
+        }
+        UiRect crop = zoomCrop(action, snapshot);
+        if (snapshot.windows == null) {
+            return null;
+        }
+        for (ScreenSnapshot.WindowInfo w : snapshot.windows) {
+            if (w == null || w.bounds == null) {
+                continue;
+            }
+            boolean overlaps = crop != null && !crop.intersect(w.bounds).isEmpty();
+            boolean targetWindow = target != null && w.windowId == target.windowId
+                    && (w.pkg == null || w.pkg.equals(target.windowPkg));
+            if (!overlaps && !targetWindow) {
+                continue;
+            }
+            if (w.secure || DEFAULT_SENSITIVE_PACKAGES.contains(w.pkg)) {
+                return new Veto("secure_pixels", "screen.zoom", actId, "cannot zoom on secure window");
+            }
+            if (w.pkg != null && BLOCKED_PACKAGES.contains(w.pkg)) {
+                return new Veto("blocked_area", "screen.zoom", actId,
+                        "zoom region covers blocked package " + w.pkg);
+            }
+        }
+        return null;
+    }
+
+    private boolean isSensitivePackage(String pkg) {
+        return pkg != null && financeAndCommsPackages.contains(pkg);
+    }
+
+    private static boolean hasSecureSignal(ScreenSnapshot snapshot) {
+        if (snapshot.windows != null) {
+            for (ScreenSnapshot.WindowInfo w : snapshot.windows) {
+                if (w != null && w.secure) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Padding added around an element's bounds for {@code screen.zoom} on an element id. */
+    public static final int ZOOM_ELEMENT_PAD_PX = 24;
+
+    /**
+     * The display crop for a {@link UiAction.Kind#ZOOM}, clamped to the display, or null when it is
+     * empty, off-screen, or its element is missing/invisible. A box whose {@code x2} and {@code y2}
+     * are both at most 1.0 is in display fractions; otherwise it is in display pixels.
+     */
+    public static UiRect zoomCrop(UiAction action, ScreenSnapshot snap) {
+        if (action == null || snap == null || action.kind != UiAction.Kind.ZOOM
+                || snap.dispW <= 0 || snap.dispH <= 0) {
+            return null;
+        }
+        UiRect raw;
+        if (action.elementId != null) {
+            UiNode n = snap.nodeById(action.elementId);
+            if (n == null || !n.visible || n.bounds == null || n.bounds.isEmpty()) {
+                return null;
+            }
+            raw = new UiRect(n.bounds.left - ZOOM_ELEMENT_PAD_PX, n.bounds.top - ZOOM_ELEMENT_PAD_PX,
+                    n.bounds.right + ZOOM_ELEMENT_PAD_PX, n.bounds.bottom + ZOOM_ELEMENT_PAD_PX);
+        } else {
+            double[] c = action.coords;
+            if (c == null || c.length != 4) {
+                return null;
+            }
+            for (double d : c) {
+                if (Double.isNaN(d) || Double.isInfinite(d)) {
+                    return null;
+                }
+            }
+            if (!(c[2] > c[0]) || !(c[3] > c[1])) {
+                return null;
+            }
+            boolean normalized = c[2] <= 1.0 && c[3] <= 1.0;
+            double sx = normalized ? snap.dispW : 1.0;
+            double sy = normalized ? snap.dispH : 1.0;
+            raw = new UiRect(clampToInt(Math.floor(c[0] * sx)), clampToInt(Math.floor(c[1] * sy)),
+                    clampToInt(Math.ceil(c[2] * sx)), clampToInt(Math.ceil(c[3] * sy)));
+        }
+        UiRect crop = raw.intersect(new UiRect(0, 0, snap.dispW, snap.dispH));
+        return crop.isEmpty() ? null : crop;
+    }
+
+    private static int clampToInt(double d) {
+        if (d >= Integer.MAX_VALUE / 2.0) {
+            return Integer.MAX_VALUE / 2;
+        }
+        if (d <= Integer.MIN_VALUE / 2.0) {
+            return Integer.MIN_VALUE / 2;
+        }
+        return (int) d;
     }
 
     /** Whether tapping {@code target} matches the commit lexicon or a finance/comms submit button. */
