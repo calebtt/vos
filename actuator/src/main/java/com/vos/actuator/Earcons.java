@@ -22,7 +22,11 @@ final class Earcons {
 
     /** Tracks still playing, so they are not collected mid-tone. */
     private static final java.util.Set<AudioTrack> PLAYING = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /** Created on first play, so the status-to-tone mapping loads (and is tested) on a plain JVM. */
+    private static final class Main {
+        static final android.os.Handler HANDLER = new android.os.Handler(android.os.Looper.getMainLooper());
+    }
 
     /** Plays the earcon for {@code status}; never throws, so the tool's result and audit line always follow. */
     static void play(Context context, FastTools.Status status, boolean silent) {
@@ -30,18 +34,7 @@ final class Earcons {
             Log.i(VoiceTurn.TAG, "earcon " + status + " (file speaker: not played)");
             return;
         }
-        short[] pcm;
-        switch (status) {
-            case VERIFIED:
-                pcm = tones(new int[] {880, 1320}, 70);
-                break;
-            case UNVERIFIED:
-                pcm = tones(new int[] {440}, 160);
-                break;
-            default:
-                pcm = tones(new int[] {660, 330}, 90);
-                break;
-        }
+        short[] pcm = pcmFor(status);
         AudioTrack t = null;
         try {
             t = new AudioTrack.Builder()
@@ -74,7 +67,7 @@ final class Earcons {
             // collected (its finalizer releases the native track) mid-tone. Held until it is done.
             PLAYING.add(t);
             AudioTrack held = t;
-            MAIN.postDelayed(() -> done(held), pcm.length * 1000L / RATE + 1000); // if the marker never comes
+            Main.HANDLER.postDelayed(() -> done(held), pcm.length * 1000L / RATE + 1000); // if the marker never comes
             t.play();
             Log.i(VoiceTurn.TAG, "earcon " + status);
         } catch (RuntimeException e) { // the verdict still goes back; only the tone is lost
@@ -83,6 +76,22 @@ final class Earcons {
                 done(t);
             }
         }
+    }
+
+    /**
+     * The earcon for {@code status}: VERIFIED two rising tones (880 then 1320 Hz, 70 ms each),
+     * UNVERIFIED one low tone (440 Hz, 160 ms), FAILED (and null) two falling tones (660 then 330 Hz,
+     * 90 ms each). Pure, so the mapping is checked on the JVM: the "done" tones never sound for an
+     * act the oracle did not see.
+     */
+    static short[] pcmFor(FastTools.Status status) {
+        if (status == FastTools.Status.VERIFIED) {
+            return tones(new int[] {880, 1320}, 70);
+        }
+        if (status == FastTools.Status.UNVERIFIED) {
+            return tones(new int[] {440}, 160);
+        }
+        return tones(new int[] {660, 330}, 90);
     }
 
     private static void done(AudioTrack t) {

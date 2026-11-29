@@ -1,13 +1,24 @@
 package com.vos.actuator;
 
 import android.content.Context;
+import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.util.DisplayMetrics;
+import android.view.Display;
+import android.view.DisplayCutout;
+import android.view.Surface;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.WindowMetrics;
 import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.sensors.TypedDataQueryEngine;
 import com.vos.actuator.timer.TimerScheduler;
+import com.vos.actuator.ui.CoordTransform;
+import com.vos.actuator.ui.ScreenSnapshot;
+import com.vos.actuator.ui.UiRect;
 import com.vos.actuator.ui.UiAgentBridge;
 import com.vos.ipc.AgentMsg;
 import com.vos.ipc.AgentTeamBus;
@@ -17,6 +28,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -57,6 +69,8 @@ public final class ActuatorAdapterProbe {
         passed += runCheck("alarm_and_bootcheck_dispatch", () -> checkAlarmAndBootCheck(ctx), out, failures);
         passed += runCheck("offline_plane_dispatcher", () -> checkOfflinePlaneDispatcher(ctx), out, failures);
         passed += runCheck("actuator_team_runtime", () -> checkActuatorTeamRuntime(), out, failures);
+        passed += runCheck("coord_transform_portrait_landscape", () -> checkCoordTransformLive(ctx), out, failures);
+        passed += runCheck("team_wiring_live_operator_announcer", () -> checkLiveTeamWiring(ctx), out, failures);
 
         boolean allPass = failures.isEmpty();
         out.putString("passed", String.valueOf(passed));
@@ -112,7 +126,8 @@ public final class ActuatorAdapterProbe {
         require(app.playbackCaptureRingBuffer() != null, "playbackCaptureRingBuffer null");
         require(app.otaChannelPolicy() != null, "otaChannelPolicy null");
         require(app.offlinePlaneDispatcher() != null, "offlinePlaneDispatcher null");
-        return "all 17 runtime singletons instantiated";
+        require(app.teamRuntime() != null, "teamRuntime null");
+        return "all 18 runtime singletons instantiated";
     }
 
     private static String checkThermalReader(Context ctx) {
@@ -333,5 +348,271 @@ public final class ActuatorAdapterProbe {
         require(late.refused() && AgentTeamBus.VERDICT_TURN_CANCELLED.equals(late.verdict),
                 "late act after cancel must be refused");
         return "reroute=ANNOUNCER cancelMs=" + rep.actuatorStopMs + " lateAct=REFUSED";
+    }
+
+    /** The panel's real geometry: natural (portrait) size, density, and system-bar + cutout insets. */
+    private static final class LiveGeometry {
+        int natW;
+        int natH;
+        int densityDpi;
+        int rotation;
+        /** Insets on the panel's natural edges (as if in portrait): top, bottom, left, right. */
+        int nTop;
+        int nBottom;
+        int nLeft;
+        int nRight;
+        String source;
+    }
+
+    private static int rotationDegrees(int surfaceRotation) {
+        switch (surfaceRotation) {
+            case Surface.ROTATION_90:
+                return 90;
+            case Surface.ROTATION_180:
+                return 180;
+            case Surface.ROTATION_270:
+                return 270;
+            default:
+                return 0;
+        }
+    }
+
+    @SuppressWarnings("deprecation") // Display.getRealMetrics: the fallback when WindowMetrics is unavailable
+    private static LiveGeometry readLiveGeometry(Context ctx) {
+        DisplayManager dm = ctx.getSystemService(DisplayManager.class);
+        Display display = dm.getDisplay(Display.DEFAULT_DISPLAY);
+        require(display != null, "default display null");
+        LiveGeometry g = new LiveGeometry();
+        g.rotation = rotationDegrees(display.getRotation());
+        g.densityDpi = ctx.getResources().getDisplayMetrics().densityDpi;
+
+        int curW;
+        int curH;
+        int top = 0;
+        int bottom = 0;
+        int left = 0;
+        int right = 0;
+        String source;
+        try {
+            // A window context on the default display: WindowManager metrics need a visual context.
+            Context wctx = ctx.createDisplayContext(display)
+                    .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null);
+            WindowMetrics wm = wctx.getSystemService(WindowManager.class).getMaximumWindowMetrics();
+            curW = wm.getBounds().width();
+            curH = wm.getBounds().height();
+            android.graphics.Insets in = wm.getWindowInsets().getInsetsIgnoringVisibility(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            top = in.top;
+            bottom = in.bottom;
+            left = in.left;
+            right = in.right;
+            source = "WindowMetrics";
+        } catch (RuntimeException e) {
+            DisplayMetrics real = new DisplayMetrics();
+            display.getRealMetrics(real);
+            curW = real.widthPixels;
+            curH = real.heightPixels;
+            DisplayCutout cutout = display.getCutout();
+            if (cutout != null) {
+                top = cutout.getSafeInsetTop();
+                bottom = cutout.getSafeInsetBottom();
+                left = cutout.getSafeInsetLeft();
+                right = cutout.getSafeInsetRight();
+            }
+            source = "DisplayMetrics(" + e.getClass().getSimpleName() + ")";
+        }
+        require(curW > 0 && curH > 0, "display size " + curW + "x" + curH);
+        boolean sideways = g.rotation == 90 || g.rotation == 270;
+        g.natW = sideways ? curH : curW;
+        g.natH = sideways ? curW : curH;
+        // Current-rotation insets back onto the panel's natural edges (inverse of displayToNatural).
+        switch (g.rotation) {
+            case 90: // display left = natural top, top = natural right
+                g.nTop = left;
+                g.nRight = top;
+                g.nBottom = right;
+                g.nLeft = bottom;
+                break;
+            case 180:
+                g.nTop = bottom;
+                g.nBottom = top;
+                g.nLeft = right;
+                g.nRight = left;
+                break;
+            case 270: // display right = natural top, top = natural left
+                g.nTop = right;
+                g.nLeft = top;
+                g.nBottom = left;
+                g.nRight = bottom;
+                break;
+            default:
+                g.nTop = top;
+                g.nBottom = bottom;
+                g.nLeft = left;
+                g.nRight = right;
+                break;
+        }
+        if (g.nTop + g.nBottom + g.nLeft + g.nRight == 0) {
+            // A headless display with no bars: a 24 dp status band, so the inset rejection is still exercised.
+            g.nTop = Math.max(1, Math.round(24 * g.densityDpi / 160f));
+            source += "+synthetic_status_band";
+        }
+        g.source = source;
+        return g;
+    }
+
+    /** The natural-edge insets as seen in {@code rotation}'s display frame. */
+    private static ScreenSnapshot.Insets insetsFor(LiveGeometry g, int rotation) {
+        switch (rotation) {
+            case 90: // Insets(top, bottom, left, right)
+                return new ScreenSnapshot.Insets(g.nRight, g.nLeft, g.nTop, g.nBottom);
+            case 270:
+                return new ScreenSnapshot.Insets(g.nLeft, g.nRight, g.nBottom, g.nTop);
+            case 180:
+                return new ScreenSnapshot.Insets(g.nBottom, g.nTop, g.nRight, g.nLeft);
+            default:
+                return new ScreenSnapshot.Insets(g.nTop, g.nBottom, g.nLeft, g.nRight);
+        }
+    }
+
+    private static CoordTransform.Record liveRecord(LiveGeometry g, String id, int rotation, long treeGen,
+            long capturedMs) {
+        boolean sideways = rotation == 90 || rotation == 270;
+        int dw = sideways ? g.natH : g.natW;
+        int dh = sideways ? g.natW : g.natH;
+        // The model sees a 1000 px long-edge downscale, as the vision path sends it.
+        double s = 1000.0 / Math.max(dw, dh);
+        int iw = (int) Math.round(dw * s);
+        int ih = (int) Math.round(dh * s);
+        return CoordTransform.Record.builder(id)
+                .capturedUptimeMs(capturedMs).treeGen(treeGen)
+                .naturalSize(g.natW, g.natH).rotation(rotation).displaySize(dw, dh)
+                .densityDpi(g.densityDpi).crop(new UiRect(0, 0, dw, dh))
+                .scale((double) iw / dw, (double) ih / dh).imageSize(iw, ih)
+                .insets(insetsFor(g, rotation))
+                .coordMode(CoordTransform.CoordMode.NORM1000).build();
+    }
+
+    private static CoordTransform.Resolution resolveLive(CoordTransform.Record rec, double a, double b,
+            ScreenSnapshot live, long now) {
+        return CoordTransform.resolvePoint(Map.of(rec.imageId, rec), rec.imageId, rec.imageId, a, b, live, now,
+                Set.of(), ScreenSnapshot.TreeTrust.TREE_BLIND);
+    }
+
+    /** A norm1000 coordinate for display pixel {@code (x, y)} of {@code rec}. */
+    private static double[] normFor(CoordTransform.Record rec, int x, int y) {
+        CoordTransform.PointD img = CoordTransform.forward(rec, x + 0.5, y + 0.5);
+        return new double[] {img.u() / rec.imgW * 1000.0, img.v() / rec.imgH * 1000.0};
+    }
+
+    private static String checkCoordTransformLive(Context ctx) {
+        LiveGeometry g = readLiveGeometry(ctx);
+        require(g.natW > 0 && g.natH > 0 && g.densityDpi > 0, "bad live geometry");
+        long now = android.os.SystemClock.uptimeMillis();
+        int checked = 0;
+        for (int rotation : new int[] {0, 90}) {
+            CoordTransform.Record rec = liveRecord(g, "probe-coord-" + rotation, rotation, 100, now);
+            ScreenSnapshot.Insets in = rec.insets;
+            ScreenSnapshot live = ScreenSnapshot.builder().treeGen(100).rotation(rotation)
+                    .naturalSize(g.natW, g.natH).displaySize(rec.dispW, rec.dispH)
+                    .densityDpi(g.densityDpi).insets(in).build();
+
+            // The center of the safe area resolves within a pixel and round-trips through the natural frame.
+            int cx = (in.left + rec.dispW - in.right) / 2;
+            int cy = (in.top + rec.dispH - in.bottom) / 2;
+            double[] n = normFor(rec, cx, cy);
+            CoordTransform.Resolution c = resolveLive(rec, n[0], n[1], live, now);
+            require(c.ok, "rot " + rotation + " center rejected: " + c.reject + " " + c.detail);
+            require(Math.abs(c.displayPoint.x() - cx) <= 2 && Math.abs(c.displayPoint.y() - cy) <= 2,
+                    "rot " + rotation + " center drift: " + c.displayPoint + " vs (" + cx + ", " + cy + ")");
+            CoordTransform.Point back = CoordTransform.naturalToDisplay(rotation, g.natW, g.natH,
+                    c.naturalPoint.x(), c.naturalPoint.y());
+            require(back.equals(c.displayPoint), "rot " + rotation + " natural round trip " + back);
+            require(c.naturalPoint.equals(CoordTransform.displayToNatural(rotation, g.natW, g.natH,
+                    c.displayPoint.x(), c.displayPoint.y())), "rot " + rotation + " natural mismatch");
+            checked++;
+
+            // The cutout/status band (the panel's natural top edge) must be rejected where it lands.
+            int bx;
+            int by;
+            if (rotation == 0) {
+                bx = rec.dispW / 2;
+                by = 0;
+                require(in.top > 0, "portrait top inset 0");
+            } else { // rotation 90: the natural top edge is on the display's left
+                bx = 0;
+                by = rec.dispH / 2;
+                require(in.left > 0, "landscape left inset 0");
+            }
+            double[] e = normFor(rec, bx, by);
+            CoordTransform.Resolution edge = resolveLive(rec, e[0], e[1], live, now);
+            require(!edge.ok && edge.reject == CoordTransform.Reject.SYSTEM_INSET,
+                    "rot " + rotation + " cutout/inset not rejected: " + edge.reject + " at " + edge.displayPoint);
+            checked++;
+
+            // Stale rotation: the screen turned (new tree), so this image is stale.
+            int other = rotation == 0 ? 90 : 0;
+            ScreenSnapshot turned = ScreenSnapshot.builder().treeGen(101).rotation(other)
+                    .naturalSize(g.natW, g.natH).displaySize(rec.dispH, rec.dispW).build();
+            CoordTransform.Resolution stale = resolveLive(rec, n[0], n[1], turned, now);
+            require(!stale.ok && stale.reject == CoordTransform.Reject.STALE_IMAGE,
+                    "rot " + rotation + " stale rotation not rejected: " + stale.reject);
+            checked++;
+
+            // A masked region (IME across the lower third) is rejected.
+            CoordTransform.Record masked = CoordTransform.Record.builder(rec.imageId + "-m")
+                    .capturedUptimeMs(now).treeGen(100).naturalSize(g.natW, g.natH).rotation(rotation)
+                    .displaySize(rec.dispW, rec.dispH).densityDpi(g.densityDpi).crop(rec.crop)
+                    .scale(rec.sx, rec.sy).imageSize(rec.imgW, rec.imgH).insets(in)
+                    .addMask(new ScreenSnapshot.MaskRect(
+                            new UiRect(0, rec.dispH * 2 / 3, rec.dispW, rec.dispH), "ime"))
+                    .coordMode(CoordTransform.CoordMode.NORM1000).build();
+            double[] m = normFor(masked, cx, rec.dispH * 2 / 3 + (rec.dispH / 3 - in.bottom) / 2);
+            CoordTransform.Resolution mr = resolveLive(masked, m[0], m[1], live, now);
+            require(!mr.ok && mr.reject == CoordTransform.Reject.MASKED_REGION,
+                    "rot " + rotation + " mask not rejected: " + mr.reject);
+            checked++;
+        }
+        return "nat=" + g.natW + "x" + g.natH + " dpi=" + g.densityDpi + " liveRot=" + g.rotation
+                + " insets(t,b,l,r)=" + g.nTop + "," + g.nBottom + "," + g.nLeft + "," + g.nRight
+                + " src=" + g.source + " checks=" + checked;
+    }
+
+    private static String checkLiveTeamWiring(Context ctx) throws Exception {
+        ActuatorApp app = (ActuatorApp) ctx.getApplicationContext();
+        ActuatorTeamRuntime rt = app.teamRuntime();
+        require(rt != null, "teamRuntime null");
+        require(app.teamRuntime() == rt, "teamRuntime is not a singleton");
+        require(rt.bus().isRegistered(AgentMsg.Role.OPERATOR), "live OPERATOR not registered");
+        require(rt.bus().isRegistered(AgentMsg.Role.ANNOUNCER), "live ANNOUNCER not registered");
+        ActuatorTeamWiring wiring = app.teamWiring();
+        require(wiring != null, "teamWiring null");
+        require(app.teamWiring() == wiring, "teamWiring reinstalled");
+
+        String turnId = "probe-live-wiring-" + System.nanoTime();
+        String actId = "probe-send-1";
+        require(wiring.pendingForTurn(turnId).isEmpty(), "fresh probe turn already has pending acts");
+        // No ui_action: should the reroute ever fail, the live Operator still has nothing to execute.
+        AgentTeamBus.DispatchResult d = rt.deliver(new AgentMsg(
+                AgentMsg.Role.CONDUCTOR, AgentMsg.Role.OPERATOR, "g-" + turnId, turnId, AgentMsg.Kind.GOAL,
+                new JSONObject().put("act_class", "comms.send").put("actId", actId), "role:conductor"));
+        try {
+            require(d.outcome == AgentTeamBus.Outcome.REROUTED_TO_ANNOUNCER,
+                    "irreversible comms.send not rerouted: " + d.outcome + " " + d.verdict);
+            ActuatorTeamWiring.PendingConfirmation p = wiring.pending(turnId, actId);
+            require(p != null, "live ANNOUNCER holds no pending confirmation");
+            require("comms.send".equals(p.actClass), "pending act_class " + p.actClass);
+            require("operator".equals(p.reroutedFrom), "pending reroutedFrom " + p.reroutedFrom);
+            require(turnId.equals(p.turnId) && actId.equals(p.actId), "pending ids mismatch");
+            require(wiring.pendingForTurn(turnId).size() == 1, "expected exactly one pending act");
+            require(!rt.bus().isTrustedConfirmed(turnId, actId), "act confirmed without the owner");
+        } finally {
+            wiring.declineByOwner(turnId, actId); // always leave the live runtime clean
+        }
+        require(wiring.pending(turnId, actId) == null, "pending entry survived decline");
+        require(wiring.pendingForTurn(turnId).isEmpty(), "residue after decline");
+        require(!wiring.declineByOwner(turnId, actId), "second decline found something pending");
+        require(!rt.bus().isTrustedConfirmed(turnId, actId), "declined act is confirmed");
+        return "operator+announcer live, reroute=ANNOUNCER pending=1 -> declined residue=0 turn=" + turnId;
     }
 }
