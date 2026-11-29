@@ -276,11 +276,75 @@ public class AgentMsgWireTest {
 
         // Brackets inside a string literal must NOT trigger depth limit
         AgentMsg stringBrackets = new AgentMsg(CONDUCTOR, OPERATOR, "g-1", "t-str", GOAL,
-                new JSONObject().put("text", "[".repeat(60) + "{" .repeat(60) + "\\\"quoted\\\""),
+                new JSONObject().put("text", "[".repeat(60) + "{".repeat(60) + "\\\"quoted\\\""),
                 "role:conductor");
         AgentMsgWire.WireResponse rOk = AgentMsgWire.parseResponse(
                 AgentMsgWire.handleFromSession(stringBrackets.toJson(), bus, audit::add), stringBrackets);
         assertEquals(AgentTeamBus.Outcome.DELIVERED, rOk.outcome());
+
+        // Single-quoted string containing '"' and comments containing '"' must NOT bypass depth limit
+        String singleQuoteBypass = "{ '\"': " + "[".repeat(1_000) + "]".repeat(1_000) + ", 'z': '\"' }";
+        assertTrue("single-quoted '\"' bypass must be caught",
+                AgentMsgWire.exceedsMaxJsonDepth(singleQuoteBypass, AgentMsgWire.MAX_JSON_DEPTH));
+        AgentMsgWire.WireResponse rSq = AgentMsgWire.parseResponse(
+                AgentMsgWire.handleFromSession(singleQuoteBypass, 10200, bus, audit::add), req);
+        assertTrue(rSq.refused());
+        assertEquals(AgentMsgWire.VERDICT_REFUSED_WIRE, rSq.verdict());
+        assertTrue(rSq.reason().contains("depth"));
+        assertTrue(AgentMsgWire.parseResponse(singleQuoteBypass, req).refused());
+
+        String blockCommentBypass = "/* \" */ " + "[".repeat(64) + "]".repeat(64);
+        String lineCommentBypass = "// \"\n" + "[".repeat(64) + "]".repeat(64);
+        String hashCommentBypass = "# \"\n" + "[".repeat(64) + "]".repeat(64);
+        assertTrue(AgentMsgWire.exceedsMaxJsonDepth(blockCommentBypass, AgentMsgWire.MAX_JSON_DEPTH));
+        assertTrue(AgentMsgWire.exceedsMaxJsonDepth(lineCommentBypass, AgentMsgWire.MAX_JSON_DEPTH));
+        assertTrue(AgentMsgWire.exceedsMaxJsonDepth(hashCommentBypass, AgentMsgWire.MAX_JSON_DEPTH));
+    }
+
+    @Test
+    public void intraUidReplyIsNotForwardedAndNonVetoCrossUidReplyAuditsStagedCrossUid() throws Exception {
+        List<Map<String, Object>> audit = new ArrayList<>();
+        AgentTeamBus bus = new AgentTeamBus(audit::add);
+        AtomicInteger annCalls = new AtomicInteger();
+        bus.registerRole(ANNOUNCER, m -> {
+            annCalls.incrementAndGet();
+            return null;
+        });
+
+        // Intra-UID reply (OPERATOR -> ANNOUNCER) is handled locally, never forwarded across Binder
+        bus.registerRole(OPERATOR, m -> {
+            try {
+                return new AgentMsg(OPERATOR, ANNOUNCER, m.goalId, m.turnId, RESULT,
+                        new JSONObject("{\"status\":\"local_only\"}"), "role:operator");
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        AgentMsg goal1 = new AgentMsg(CONDUCTOR, OPERATOR, "g-1", "t-intra", GOAL,
+                new JSONObject("{\"actId\":\"a1\"}"), "role:conductor");
+        AgentMsgWire.WireResponse r1 = AgentMsgWire.parseResponse(
+                AgentMsgWire.handleFromSession(goal1.toJson(), bus, audit::add), goal1);
+        assertEquals(AgentTeamBus.Outcome.DELIVERED, r1.outcome());
+        assertNull("intra-UID reply must not be forwarded across Binder", r1.reply());
+        assertEquals(1, annCalls.get());
+
+        // Non-veto cross-UID reply (OPERATOR -> CONDUCTOR) is audited as staged_cross_uid and forwarded
+        bus.registerRole(OPERATOR, m -> {
+            try {
+                return new AgentMsg(OPERATOR, CONDUCTOR, m.goalId, m.turnId, RESULT,
+                        new JSONObject("{\"status\":\"ok\"}"), "role:operator");
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        AgentMsg goal2 = new AgentMsg(CONDUCTOR, OPERATOR, "g-1", "t-staged", GOAL,
+                new JSONObject("{\"actId\":\"a2\"}"), "role:conductor");
+        AgentMsgWire.WireResponse r2 = AgentMsgWire.parseResponse(
+                AgentMsgWire.handleFromSession(goal2.toJson(), bus, audit::add), goal2);
+        assertEquals(AgentTeamBus.Outcome.DELIVERED, r2.outcome());
+        assertNotNull(r2.reply());
+        assertEquals(1, audit.stream()
+                .filter(e -> AgentTeamBus.VERDICT_STAGED_CROSS_UID.equals(e.get("verdict"))).count());
     }
 
     @Test

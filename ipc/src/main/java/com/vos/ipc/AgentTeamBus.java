@@ -60,6 +60,7 @@ public final class AgentTeamBus {
     }
 
     public static final String VERDICT_DELIVERED = "delivered";
+    public static final String VERDICT_STAGED_CROSS_UID = "staged_cross_uid";
     public static final String VERDICT_REFUSED = "refused";
     public static final String VERDICT_NO_HANDLER = "no_handler";
     public static final String VERDICT_HANDLER_FAILED = "handler_failed";
@@ -341,9 +342,10 @@ public final class AgentTeamBus {
         if (h == null) {
             if (depth > 0 && msg.crossesUid()) {
                 // Reply addressed to a role in the opposite UID: validated by dispatch() rules
-                // above and audited here for return over Binder without a spurious no_handler line.
-                audit.accept(msg.auditLine(verdict));
-                return new DispatchResult(Outcome.DELIVERED, verdict, null, msg, 0, null, null);
+                // above and audited here as staged for Binder return without a spurious no_handler line.
+                String stagedVerdict = msg.isVeto() ? VERDICT_VETO : VERDICT_STAGED_CROSS_UID;
+                audit.accept(msg.auditLine(stagedVerdict));
+                return new DispatchResult(Outcome.DELIVERED, stagedVerdict, null, msg, 0, null, null);
             }
             audit.accept(msg.auditLine(VERDICT_NO_HANDLER));
             return new DispatchResult(Outcome.NO_HANDLER, VERDICT_NO_HANDLER, "no handler for " + msg.to.wire(), null,

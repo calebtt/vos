@@ -150,8 +150,11 @@ public final class AgentMsgWire {
                 o.put("reason", res.reason);
             }
             boolean replyAllowed = res.outcome != AgentTeamBus.Outcome.REFUSED
+                    && res.delivered != null
                     && res.reply != null
                     && res.reply.check() == null
+                    && res.reply.to == res.delivered.from
+                    && res.reply.from.actuator != res.delivered.from.actuator
                     && (res.replyResult == null
                             || res.replyResult.outcome == AgentTeamBus.Outcome.DELIVERED);
             if (replyAllowed) {
@@ -308,23 +311,51 @@ public final class AgentMsgWire {
         return v instanceof String s ? s : null;
     }
 
-    /** Non-recursive linear JSON nesting depth check (respects string literals and escapes). */
+    /**
+     * Non-recursive linear JSON nesting depth check that matches Android {@code org.json.JSONTokener}
+     * string and comment syntax ({@code "..."}, {@code '...'}, {@code /*...*&#47;}, {@code //...},
+     * {@code #...}) so a peer cannot desynchronize string tracking and bypass the depth cap.
+     */
     static boolean exceedsMaxJsonDepth(String json, int maxDepth) {
         int depth = 0;
-        boolean inString = false;
+        char quote = 0;
         boolean escaped = false;
-        for (int i = 0, n = json.length(); i < n; i++) {
+        int n = json.length();
+        for (int i = 0; i < n; i++) {
             char c = json.charAt(i);
-            if (inString) {
+            if (quote != 0) {
                 if (escaped) {
                     escaped = false;
                 } else if (c == '\\') {
                     escaped = true;
-                } else if (c == '"') {
-                    inString = false;
+                } else if (c == quote) {
+                    quote = 0;
                 }
-            } else if (c == '"') {
-                inString = true;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '/' && i + 1 < n) {
+                char next = json.charAt(i + 1);
+                if (next == '/') {
+                    i += 2;
+                    while (i < n && json.charAt(i) != '\n' && json.charAt(i) != '\r') {
+                        i++;
+                    }
+                } else if (next == '*') {
+                    i += 2;
+                    while (i + 1 < n && !(json.charAt(i) == '*' && json.charAt(i + 1) == '/')) {
+                        i++;
+                    }
+                    if (i + 1 < n) {
+                        i++; // skip closing '/'
+                    } else {
+                        return true; // unterminated comment fails closed
+                    }
+                }
+            } else if (c == '#') {
+                i++;
+                while (i < n && json.charAt(i) != '\n' && json.charAt(i) != '\r') {
+                    i++;
+                }
             } else if (c == '{' || c == '[') {
                 if (++depth > maxDepth) {
                     return true;
