@@ -262,12 +262,12 @@ public final class ActuatorAdapterProbe {
         OfflinePlaneDispatcher live = app.offlinePlaneDispatcher();
         require(live != null, "ActuatorApp.offlinePlaneDispatcher() null");
 
-        // Exercise time read on the real ActuatorApp dispatcher (zero side effects, zero network).
-        OfflinePlaneDispatcher.DispatchResult timeRes = live.dispatchFinalText("what time is it", 0.95);
+        // Exercise read-only time on the live ActuatorApp dispatcher (writes one offline.dispatch audit line, 0 network).
+        OfflinePlaneDispatcher.DispatchResult timeRes = live.dispatchFinalText("time", 0.95);
         require(timeRes.status() == OfflinePlaneDispatcher.Status.VERIFIED,
                 "live offline time failed: " + timeRes);
 
-        // Exercise stop + variant switch on an isolated instance backed by real FastTools.
+        // Exercise stop + explicit STRICT and EXTENDED variants on an isolated instance backed by real FastTools.
         List<Map<String, Object>> offlineAudit = new ArrayList<>();
         AtomicInteger stopCount = new AtomicInteger(0);
         OfflinePlaneDispatcher isolated = new OfflinePlaneDispatcher(
@@ -276,6 +276,10 @@ public final class ActuatorAdapterProbe {
         OfflinePlaneDispatcher.DispatchResult stopRes = isolated.dispatchFinalText("stop", 0.9);
         require(stopRes.status() == OfflinePlaneDispatcher.Status.VERIFIED && stopCount.get() == 1,
                 "offline stop failed: " + stopRes);
+        isolated.setVariant(OfflinePlaneDispatcher.Variant.EXTENDED);
+        require(isolated.dispatchFinalText("what time is it", 0.95).status()
+                        == OfflinePlaneDispatcher.Status.VERIFIED,
+                "EXTENDED variant must accept 'what time is it'");
         isolated.setVariant(OfflinePlaneDispatcher.Variant.STRICT);
         require(isolated.dispatchFinalText("what time is it", 0.95).status()
                         == OfflinePlaneDispatcher.Status.UNMATCHED,
