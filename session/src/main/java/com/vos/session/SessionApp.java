@@ -63,6 +63,8 @@ public final class SessionApp extends Application {
     public void onCreate() {
         super.onCreate();
         audit = new JsonlAudit(this);
+        // Wave 8A follow-up: the team bus audits to the app's audit file, not logcat.
+        SessionTeamRuntime.shared(this).auditTo(audit::record);
         actuatorGuard = new BinderGuard("SessionService", Ipc.ACTUATOR_PACKAGE,
                 AndroidGuardPlatform.ownCertSha256(this), GrantTable.of(Ipc.ACTUATOR_PACKAGE, Grant.ACTUATOR_CORE),
                 new AndroidGuardPlatform(getPackageManager()), audit);
@@ -351,6 +353,11 @@ public final class SessionApp extends Application {
     /** Live owner-facing data-flow page backed by this session's actual {@link Egress} allowlist. */
     public DataFlowPageGenerator dataFlowPageGenerator() {
         return buildDataFlowPage(egress.allowlist());
+    }
+
+    /** The session UID's agent team runtime (§3.7), audited to this app's audit. */
+    public SessionTeamRuntime teamRuntime() {
+        return SessionTeamRuntime.shared(this);
     }
 
     /** M3-ASK-01 plan clarifier for ambiguous or high-risk requests. */
