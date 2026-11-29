@@ -153,6 +153,19 @@ public class TeachByDemoTest {
             TaughtRoute.ScreenSig s1 = new TaughtRoute.ScreenSig("com.shop.app", "s1", Set.of("search_box", "login_pw", "pay_btn"));
             DemoRecorder rec = new DemoRecorder();
             rec.startRecording();
+            // (d) IME keyboard key taps MUST be dropped completely (never recorded letter-by-letter),
+            // and tapping an editable text field must strip its current contents!
+            TaughtRoute.ScreenSig imeSig = new TaughtRoute.ScreenSig("com.google.android.inputmethod.latin", "ime", Set.of("key_p"));
+            assertNull(rec.recordEvent(new DemoRecorder.RawOwnerEvent(
+                    "tap", "com.google.android.inputmethod.latin", "key", "P", "id/key_p", null, false, imeSig, null)));
+            assertNull(rec.recordEvent(new DemoRecorder.RawOwnerEvent(
+                    "tap", "org.dslul.openboard.inputmethod.latin", "key", "W", "id/key_w", null, false, imeSig, null)));
+            TaughtRoute.TaughtStep editTap = rec.recordEvent(new DemoRecorder.RawOwnerEvent(
+                    "tap", "com.shop.app", "edit", "ExistingPrivateDraft77", "com.shop.app:id/search_box", null, false, s1, null));
+            assertNotNull(editTap);
+            assertTrue(editTap.typedFieldMasked());
+            assertFalse(editTap.safeLabel().contains("ExistingPrivateDraft77"));
+
             // (d) Typed search text + password field -> NEITHER value may appear in step or persisted file!
             TaughtRoute.TaughtStep searchStep = rec.recordEvent(new DemoRecorder.RawOwnerEvent(
                     "type", "com.shop.app", "edit", "Search", "com.shop.app:id/search_box", "PrivateQuery99", false, s1, null));
@@ -183,6 +196,8 @@ public class TeachByDemoTest {
             String diskJson = new String(Files.readAllBytes(tmp.toPath()), StandardCharsets.UTF_8);
             assertFalse("typed search text must never be stored on disk", diskJson.contains("PrivateQuery99"));
             assertFalse("password text must never be stored on disk", diskJson.contains("MySecretPass!"));
+            assertFalse("existing text field draft must never be stored on disk", diskJson.contains("ExistingPrivateDraft77"));
+            assertFalse("IME package must never be stored on disk", diskJson.contains("inputmethod"));
 
             // Replay without slot value -> NEEDS_SLOT_VALUE; with slot value -> hits password step -> NEEDS_USER!
             TaughtRouteStore.ReplayPlatform fakePlat = new TaughtRouteStore.ReplayPlatform() {

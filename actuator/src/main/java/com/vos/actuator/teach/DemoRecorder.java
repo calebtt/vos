@@ -30,6 +30,10 @@ import java.util.regex.Pattern;
 public final class DemoRecorder {
     private static final Pattern COMMIT_LEXICON = Pattern.compile(
             "(?i)\\b(send|pay|buy|place order|confirm|delete|remove|post|publish|transfer|uninstall|sign out|reset|submit order)\\b");
+    private static final Pattern IME_PACKAGE_PATTERN = Pattern.compile(
+            "(?i)(inputmethod|latinime|gboard|florisboard|openboard|heliboard|swiftkey|anysoftkeyboard|keyboard|\\.ime\\b)");
+    private static final Pattern EDITABLE_ROLE_PATTERN = Pattern.compile(
+            "(?i)(^edit$|edittext|textfield|text_field|search_box|input_field)");
 
     /** Raw owner event observed by the actuator during "watch me" or takeover. */
     public record RawOwnerEvent(
@@ -104,6 +108,12 @@ public final class DemoRecorder {
         String resId = ev.resourceId() == null ? "" : ev.resourceId().trim();
         String type = ev.eventType() == null ? "tap" : ev.eventType().trim().toLowerCase(Locale.ROOT);
 
+        // §3.9 IME rule + M3-TEACH-01 (d): drop ALL keyboard/IME window events completely so
+        // per-key accessibility taps can NEVER record typed text or passwords letter by letter.
+        if (isImeWindow(pkg, role)) {
+            return null;
+        }
+
         TaughtRoute.TaughtStep step;
         if (ev.passwordOrSecureField()) {
             // M3-TEACH-01 (d): never record password/secure input or label text; replay stops with NEEDS_USER.
@@ -126,6 +136,11 @@ public final class DemoRecorder {
             step = new TaughtRoute.TaughtStep(
                     TaughtRoute.ActionKind.TOGGLE,
                     pkg, role, sanitizeLabel(ev.label()), resId, "", false, false, ev.screenSig(), "");
+        } else if (isEditableRole(role)) {
+            // Tapping an editable text field may carry its current contents in label; mask it unconditionally.
+            step = new TaughtRoute.TaughtStep(
+                    TaughtRoute.ActionKind.TAP,
+                    pkg, role, "[text_field]", resId, "", true, false, ev.screenSig(), "");
         } else {
             String safeLabel = sanitizeLabel(ev.label());
             boolean irreversible = isCommitTarget(safeLabel, resId);
@@ -186,6 +201,15 @@ public final class DemoRecorder {
             segs.add(new TaughtRoute.AppSegment(currentPkg, bucket));
         }
         return segs;
+    }
+
+    private static boolean isImeWindow(String pkg, String role) {
+        return (pkg != null && IME_PACKAGE_PATTERN.matcher(pkg).find())
+                || (role != null && "input_method".equalsIgnoreCase(role));
+    }
+
+    private static boolean isEditableRole(String role) {
+        return role != null && EDITABLE_ROLE_PATTERN.matcher(role.trim()).find();
     }
 
     private static boolean isCommitTarget(String label, String resourceId) {
