@@ -4,10 +4,12 @@ import android.app.Application;
 import android.app.KeyguardManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy;
 import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
 import com.vos.actuator.comms.NotificationReader;
+import com.vos.actuator.comms.NotificationReplier;
 import com.vos.actuator.locked.LockedCommandGate;
 import com.vos.actuator.locked.WakeRoutePolicy;
 import com.vos.actuator.memory.KeystoreSealer;
@@ -15,7 +17,11 @@ import com.vos.actuator.memory.OwnerMemory;
 import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.mode.ModeController;
 import com.vos.actuator.screen.ScreenControl;
+import com.vos.actuator.sessionguard.UnlockPresenceLease;
 import com.vos.actuator.teach.SkillLibrary;
+import com.vos.actuator.timer.AlarmScheduler;
+import com.vos.actuator.timer.TimerEntry;
+import com.vos.actuator.timer.TimerScheduler;
 import com.vos.actuator.tools.Scratchpad;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.ui.AppMemory;
@@ -27,6 +33,9 @@ import com.vos.actuator.update.OtaChannelPolicy;
 import com.vos.actuator.vault.ActuatorKeystoreKeys;
 import com.vos.actuator.vault.AesGcmVaultSealer;
 import com.vos.actuator.vault.OwnerVault;
+import com.vos.actuator.worklog.TakeoverController;
+import com.vos.actuator.worklog.ThermalGuard;
+import com.vos.actuator.worklog.WorkLog;
 import com.vos.ipc.AndroidGuardPlatform;
 import com.vos.ipc.BinderGuard;
 import com.vos.ipc.Grant;
@@ -160,6 +169,12 @@ public final class ActuatorApp extends Application {
     private ScreenControl screenControl;
     private OwnerMemory ownerMemory;
     private NotificationReader notificationReader;
+    private NotificationReplier notificationReplier;
+    private TimerScheduler timerScheduler;
+    private WorkLog workLog;
+    private TakeoverController takeoverController;
+    private ThermalGuard thermalGuard;
+    private UnlockPresenceLease unlockPresenceLease;
     private LockedCommandGate lockedCommandGate;
     private WakeRoutePolicy wakeRoutePolicy;
     private Scratchpad scratchpad;
@@ -213,6 +228,82 @@ public final class ActuatorApp extends Application {
         return screenPlatform;
     }
 
+    private void recordWorkLogAudit(String event, java.util.Map<String, Object> fields) {
+        java.util.Map<String, Object> line = new java.util.LinkedHashMap<>();
+        line.put("event", event);
+        if (fields != null) {
+            line.putAll(fields);
+        }
+        audit.record(line);
+    }
+
+    /** Durable M3 work log (decision 34, #99). */
+    public synchronized WorkLog workLog() {
+        if (workLog == null) {
+            workLog = WorkLog.builder()
+                    .file(new File(getFilesDir(), "worklog/records.json"))
+                    .audit(this::recordWorkLogAudit)
+                    .build();
+        }
+        return workLog;
+    }
+
+    /** Owner takeover & stray-touch pause controller (decision 34, M3-TAKEOVER-01 #99). */
+    public synchronized TakeoverController takeoverController() {
+        if (takeoverController == null) {
+            Handler main = new Handler(Looper.getMainLooper());
+            takeoverController = TakeoverController.builder()
+                    .log(workLog())
+                    .audit(this::recordWorkLogAudit)
+                    .scheduler((delayMs, r) -> {
+                        main.postDelayed(r, delayMs);
+                        return () -> main.removeCallbacks(r);
+                    })
+                    .injection(new TakeoverController.Injection() {
+                        @Override
+                        public void halt() {
+                            audioPlane.stopAppAssist("owner_takeover");
+                        }
+
+                        @Override
+                        public void resume() {
+                            // Resumption happens on the next verified executeUiAction call.
+                        }
+                    })
+                    .build();
+        }
+        return takeoverController;
+    }
+
+    /** Thermal guard for UI step loops (M3-THERM-01 #100). */
+    public synchronized ThermalGuard thermalGuard() {
+        if (thermalGuard == null) {
+            thermalGuard = new ThermalGuard(workLog(), this::recordWorkLogAudit);
+        }
+        return thermalGuard;
+    }
+
+    /** Presence-held unlock lease (M4-UNL-01 #197). */
+    public synchronized UnlockPresenceLease unlockPresenceLease() {
+        if (unlockPresenceLease == null) {
+            unlockPresenceLease = new UnlockPresenceLease(
+                    new UnlockPresenceLease.WakeLockHost() {
+                        @Override
+                        public void acquireHold(String reason) {
+                            screenControl().keepAwake("unlock-lease", UnlockPresenceLease.MAX_LEASE_MS, reason);
+                        }
+
+                        @Override
+                        public void releaseHold(String reason) {
+                            screenControl().releaseKeepAwake("unlock-lease", reason);
+                        }
+                    },
+                    SystemClock::uptimeMillis,
+                    line -> audit.record(line));
+        }
+        return unlockPresenceLease;
+    }
+
     /** Actuator-side bridge backing {@code IVosActuator.observeScreen} and {@code executeUiAction}. */
     synchronized UiAgentBridge uiAgentBridge() {
         if (uiAgentBridge == null) {
@@ -243,9 +334,27 @@ public final class ActuatorApp extends Application {
                             indicator.actingEnded(turnId);
                         }
                     },
-                    SystemClock::uptimeMillis);
+                    SystemClock::uptimeMillis,
+                    workLog(),
+                    takeoverController(),
+                    thermalGuard(),
+                    () -> readThermalReading(getSystemService(PowerManager.class)));
         }
         return uiAgentBridge;
+    }
+
+    static UiAgentBridge.ThermalReading readThermalReading(PowerManager pm) {
+        if (pm == null) {
+            return new UiAgentBridge.ThermalReading(Float.NaN, ThermalGuard.Status.NONE);
+        }
+        try {
+            float rawHeadroom = pm.getThermalHeadroom(30);
+            float headroom = (Float.isFinite(rawHeadroom) && rawHeadroom >= 0f) ? rawHeadroom : Float.NaN;
+            return new UiAgentBridge.ThermalReading(
+                    headroom, ThermalGuard.Status.fromPlatform(pm.getCurrentThermalStatus()));
+        } catch (RuntimeException e) {
+            return new UiAgentBridge.ThermalReading(Float.NaN, ThermalGuard.Status.NONE);
+        }
     }
 
     /** Undo journal for reversible volume, DND, and brightness changes (M2-UNDO-01 #155). */
@@ -296,6 +405,40 @@ public final class ActuatorApp extends Application {
                     line -> audit.record(line));
         }
         return notificationReader;
+    }
+
+    /** Rung-4 notification replier backed by {@link NotificationsService} (M2-REPLY-01 #157). */
+    public synchronized NotificationReplier notificationReplier() {
+        if (notificationReplier == null) {
+            notificationReplier = new NotificationReplier(
+                    NotificationsService.platform(),
+                    audit::writable,
+                    line -> audit.record(line));
+        }
+        return notificationReplier;
+    }
+
+    /** Offline timer, alarm & stopwatch scheduler in device-protected storage (M2-TIMER-01 #58). */
+    public synchronized TimerScheduler timerScheduler() {
+        if (timerScheduler == null) {
+            File deDir = createDeviceProtectedStorageContext().getFilesDir();
+            timerScheduler = new TimerScheduler(
+                    new File(deDir, "timers/schedule.json"),
+                    TimerScheduler.Clock.SYSTEM,
+                    new AlarmScheduler() {
+                        @Override
+                        public void arm(TimerEntry entry, boolean alarmClock) {
+                            // Persistence is durable; AlarmManager broadcast wiring lands with M4 receiver.
+                        }
+
+                        @Override
+                        public void disarm(String id) {
+                        }
+                    },
+                    audit::writable,
+                    line -> audit.record(line));
+        }
+        return timerScheduler;
     }
 
     /** Strict locked-screen command allowlist (M4-LOCK-01, decision 43). */
@@ -390,10 +533,10 @@ public final class ActuatorApp extends Application {
                     screenControl(),
                     undoJournal(),
                     settingsPlatform,
-                    null,
+                    timerScheduler(),
                     ownerMemory(),
                     notificationReader(),
-                    null,
+                    notificationReplier(),
                     null,
                     audit::writable,
                     lockedCommandGate())
