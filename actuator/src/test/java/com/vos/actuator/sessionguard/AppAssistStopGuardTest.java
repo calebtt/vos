@@ -329,12 +329,16 @@ public class AppAssistStopGuardTest {
                 return g.beginAppAssist(turn, "com.example.app");
             }));
         }
-        List<Long> ids = Collections.synchronizedList(new ArrayList<>());
-        int executable = 0;
+        List<AppAssistStopGuard.AssistToken> tokens = new ArrayList<>();
+        List<Long> ids = new ArrayList<>();
         for (Future<AppAssistStopGuard.AssistToken> f : futures) {
             AppAssistStopGuard.AssistToken t = f.get(5, TimeUnit.SECONDS);
             assertFalse(ids.contains(t.sessionId()));
             ids.add(t.sessionId());
+            tokens.add(t);
+        }
+        int executable = 0;
+        for (AppAssistStopGuard.AssistToken t : tokens) {
             if (g.canExecuteStep(t)) {
                 executable++;
             }
