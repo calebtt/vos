@@ -112,23 +112,36 @@ public final class TurnService extends Service {
         FastTools.Result r;
         if (t == null || !t.turnId.equals(turnId) || app.audioPlane().state() != AudioPlane.State.CONVERSE) {
             r = FastTools.Result.of(FastTools.Status.FAILED, "detail", "no open turn " + turnId);
+        } else if (!app.modeController().allowToolDispatch(name, turnId)) {
+            r = FastTools.Result.of(FastTools.Status.FAILED, "detail", "mode_paused");
         } else {
-            boolean acts = FastTools.changesState(name); // acting only while the device's state may change
+            boolean m2 = M2ToolBridge.knows(name);
+            boolean acts = m2 ? M2ToolBridge.changesState(name) : FastTools.changesState(name);
             if (acts) {
                 app.indicator().actingStarted(turnId); // the actuator acts: the indicator's acting state
             }
             try {
-                r = app.fastTools().run(name, argsJson, new FastTools.MediaIntent() {
-                    @Override
-                    public Runnable ownerPausing() {
-                        return app.audioPlane().ownerPausing(turnId);
-                    }
+                if (m2) {
+                    android.app.KeyguardManager km = app.getSystemService(android.app.KeyguardManager.class);
+                    boolean locked = km == null || km.isKeyguardLocked();
+                    M2ToolBridge.CallContext ctx = new M2ToolBridge.CallContext(
+                            turnId, android.os.Binder.getCallingUid(), locked, !locked, false, true,
+                            com.vos.actuator.memory.OwnerMemory.Origin.OWNER_TURN,
+                            com.vos.actuator.mode.ModeSource.SESSION_TOOL);
+                    r = app.m2ToolBridge().run(ctx, name, argsJson);
+                } else {
+                    r = app.fastTools().run(name, argsJson, new FastTools.MediaIntent() {
+                        @Override
+                        public Runnable ownerPausing() {
+                            return app.audioPlane().ownerPausing(turnId);
+                        }
 
-                    @Override
-                    public Runnable ownerPlaying() {
-                        return app.audioPlane().ownerPlaying(turnId);
-                    }
-                });
+                        @Override
+                        public Runnable ownerPlaying() {
+                            return app.audioPlane().ownerPlaying(turnId);
+                        }
+                    });
+                }
             } finally {
                 if (acts) {
                     app.indicator().actingEnded(turnId);
@@ -146,6 +159,16 @@ public final class TurnService extends Service {
         line.put("ms", android.os.SystemClock.elapsedRealtime() - t0);
         app.audit().record(line);
         return r.json.toString();
+    }
+
+    /** From ModeController when entering Quiet or Paused: release the mic immediately (decision 20). */
+    static void stopForModeChange(String reason) {
+        MAIN.post(() -> {
+            TurnService s = live;
+            if (s != null && s.turn != null) {
+                s.finish(reason == null ? "mode_changed" : reason);
+            }
+        });
     }
 
     /** From ActuatorService (a Binder thread): the session ends the turn. */
@@ -213,7 +236,21 @@ public final class TurnService extends Service {
 
     private void summon(String source, long tEvent, VoiceTurn.Mic mic, boolean rawMic, boolean speakerToFile) {
         tStartCommand = android.os.SystemClock.uptimeMillis();
-        TypedChat chat = ((ActuatorApp) getApplication()).typedChat();
+        ActuatorApp app = (ActuatorApp) getApplication();
+        if (!app.modeController().allowMicAndWakeWord()) {
+            Log.i(VoiceTurn.TAG, "summon refused: mode=" + app.modeController().mode().wireValue());
+            Map<String, Object> line = new LinkedHashMap<>();
+            line.put("event", "voice.summon_refused_mode");
+            line.put("mode", app.modeController().mode().wireValue());
+            line.put("source", source);
+            app.audit().record(line);
+            app.typedChat().releaseVoice();
+            if (turn == null) {
+                stopSelf();
+            }
+            return;
+        }
+        TypedChat chat = app.typedChat();
         // startSummon already holds the slot when it started this service. Claiming again is
         // HELD. BLOCKED means a typed turn is open: do not take the microphone foreground type.
         OwnerTurnSlot.Claim claim = chat.claimVoice();
