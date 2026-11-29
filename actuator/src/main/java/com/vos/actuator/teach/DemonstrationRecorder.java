@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /**
  * Records an owner's live UI demonstration as a bounded sequence of semantic {@link DemoStep}s and
@@ -28,6 +29,12 @@ import java.util.function.Consumer;
  *   <li><b>Exact scope.</b> The trace records the exact set of packages observed; replay may never
  *       act outside it.</li>
  *   <li><b>Owner confirmation.</b> {@link #compile} refuses unless the owner explicitly confirmed.</li>
+ *   <li><b>No keyboard windows.</b> Steps observed in an input-method (keyboard) window are dropped
+ *       entirely and audited ({@code teach.ime_step_dropped}), so per-key taps can never record typed
+ *       text or a password letter by letter (§3.9 IME rule).</li>
+ *   <li><b>Commit taps.</b> A TAP on a commit control (send, pay, buy, confirm, delete, transfer, ...)
+ *       makes {@link #suggestEffectClass} propose IRREVERSIBLE; {@link #compile} audits
+ *       {@code teach.effect_below_suggested} when the owner declares a weaker effect class.</li>
  * </ul>
  */
 public final class DemonstrationRecorder {
@@ -36,6 +43,11 @@ public final class DemonstrationRecorder {
     public static final int MAX_TEXT_CHARS = 1024;
     public static final String SECRET_SLOT = "secret_input";
     public static final String REDACTED_LABEL = "[redacted]";
+
+    private static final Pattern IME_PACKAGE = Pattern.compile(
+            "(?i)(inputmethod|latinime|gboard|florisboard|openboard|heliboard|swiftkey|anysoftkeyboard|keyboard|\\.ime\\b)");
+    private static final Pattern COMMIT_LEXICON = Pattern.compile(
+            "(?i)\\b(send|pay|buy|place order|confirm|delete|remove|post|publish|transfer|uninstall|sign out|reset|submit order)\\b");
 
     private final Consumer<Map<String, Object>> audit;
     private final List<DemoStep> steps = new ArrayList<>();
@@ -103,6 +115,14 @@ public final class DemonstrationRecorder {
             throw new IllegalArgumentException("packageName required");
         }
         Objects.requireNonNull(actionKind, "actionKind");
+        if (isImePackage(packageName)) {
+            // Never record keyboard windows: no text, no target, no package scope.
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("stepIndex", steps.size());
+            ev.put("actionKind", actionKind.name());
+            emit("teach.ime_step_dropped", ev);
+            return null;
+        }
         if (steps.size() >= MAX_DEMO_STEPS) {
             refuseOverflow("max_steps");
             return null;
@@ -222,6 +242,15 @@ public final class DemonstrationRecorder {
         LearnedSkill skill = new LearnedSkill(
                 skillId, triggerPhrase, trace.steps(), trace.allowedPackages(), effectClass,
                 expectedEndMarker, trace.slotDefaults());
+        if (suggestEffectClass(trace) == LearnedSkill.EffectClass.IRREVERSIBLE
+                && skill.effectClass() != LearnedSkill.EffectClass.IRREVERSIBLE) {
+            Map<String, Object> warn = new LinkedHashMap<>();
+            warn.put("event", "teach.effect_below_suggested");
+            warn.put("skillId", skill.skillId());
+            warn.put("declared", skill.effectClass().name());
+            warn.put("suggested", LearnedSkill.EffectClass.IRREVERSIBLE.name());
+            sink.accept(warn);
+        }
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("event", "teach.skill_compiled");
         ev.put("skillId", skill.skillId());
@@ -229,6 +258,36 @@ public final class DemonstrationRecorder {
         ev.put("effectClass", skill.effectClass().name());
         sink.accept(ev);
         return skill;
+    }
+
+    /**
+     * True when {@code packageName} looks like an input-method (keyboard) window, whose steps are
+     * never recorded.
+     */
+    public static boolean isImePackage(String packageName) {
+        return packageName != null && IME_PACKAGE.matcher(packageName).find();
+    }
+
+    /** True when a tap target (label or resource id) names an irreversible commit control. */
+    public static boolean isCommitTarget(String semanticTarget) {
+        return semanticTarget != null
+                && COMMIT_LEXICON.matcher(semanticTarget.replace('_', ' ').replace('-', ' ')).find();
+    }
+
+    /**
+     * Effect class to propose to the owner at confirmation time: IRREVERSIBLE when any TAP hits a
+     * commit control, otherwise REVERSIBLE (a demo that only taps and types can still change state).
+     * The owner may raise it but should not lower it without an explicit decision.
+     */
+    public static LearnedSkill.EffectClass suggestEffectClass(DemoTrace trace) {
+        if (trace != null) {
+            for (DemoStep s : trace.steps()) {
+                if (s.actionKind() == DemoStep.ActionKind.TAP && isCommitTarget(s.semanticTarget())) {
+                    return LearnedSkill.EffectClass.IRREVERSIBLE;
+                }
+            }
+        }
+        return LearnedSkill.EffectClass.REVERSIBLE;
     }
 
     private String nextSecretSlot() {

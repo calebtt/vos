@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -632,5 +633,125 @@ public class LearnedSkillReplayTest {
         }, null, audits::add).replay(skill, "full", Map.of());
         assertEquals(Status.STEP_FAILED, r2.status());
         assertEquals(1, r2.stepsExecuted());
+    }
+
+    // ---------------------------------------------------------------- consolidated from TeachByDemo
+
+    @Test
+    public void imeKeyboardStepsAreDroppedAndNeverScoped() {
+        DemonstrationRecorder rec = new DemonstrationRecorder(audits::add);
+        rec.start();
+        assertNull(rec.record("com.google.android.inputmethod.latin", ActionKind.TAP, "P", null, false, "ime"));
+        assertNull(rec.record("org.dslul.openboard.inputmethod.latin", ActionKind.TAP, "W", null, false, "ime"));
+        assertNull(rec.record("com.touchtype.swiftkey", ActionKind.TYPE, "key", "hunter2", false, "ime"));
+        DemoStep real = rec.record(MSG, ActionKind.TAP, "inbox_tab", null, false, "inbox");
+        assertNotNull(real);
+        assertEquals("IME drops never consume a step index", 0, real.stepIndex());
+        DemoTrace trace = rec.finish();
+        assertEquals(1, trace.steps().size());
+        assertEquals(Set.of(MSG), trace.allowedPackages());
+        assertFalse(trace.overflowed());
+        assertTrue(events(audits).contains("teach.ime_step_dropped"));
+        assertFalse("audit never carries keyboard text", auditsContain(audits, "hunter2"));
+        assertTrue(DemonstrationRecorder.isImePackage("com.example.ime"));
+        assertFalse(DemonstrationRecorder.isImePackage(MSG));
+        assertFalse(DemonstrationRecorder.isImePackage(null));
+    }
+
+    @Test
+    public void commitTapSuggestsIrreversibleAndAuditsWeakerDeclaration() {
+        assertTrue(DemonstrationRecorder.isCommitTarget("send_button"));
+        assertTrue(DemonstrationRecorder.isCommitTarget("Pay Now"));
+        assertTrue(DemonstrationRecorder.isCommitTarget("btn-delete"));
+        assertTrue(DemonstrationRecorder.isCommitTarget("Place order"));
+        assertFalse(DemonstrationRecorder.isCommitTarget("inbox_tab"));
+        assertFalse(DemonstrationRecorder.isCommitTarget("payment_history"));
+        assertFalse(DemonstrationRecorder.isCommitTarget(null));
+
+        DemonstrationRecorder rec = new DemonstrationRecorder(audits::add);
+        DemoTrace send = recordSendMessageDemo(rec);
+        assertEquals(EffectClass.IRREVERSIBLE, DemonstrationRecorder.suggestEffectClass(send));
+
+        // Typing "send" into a field is not a commit tap.
+        DemonstrationRecorder rec2 = new DemonstrationRecorder(audits::add);
+        rec2.start();
+        rec2.record(MSG, ActionKind.TAP, "inbox_tab", null, false, "inbox");
+        rec2.record(MSG, ActionKind.TYPE, "search", "send", false, "search");
+        assertEquals(EffectClass.REVERSIBLE, DemonstrationRecorder.suggestEffectClass(rec2.finish()));
+        assertEquals(EffectClass.REVERSIBLE, DemonstrationRecorder.suggestEffectClass(null));
+
+        audits.clear();
+        rec.compile("send_message", "text someone", true, EffectClass.REVERSIBLE, "thread_view");
+        assertTrue(events(audits).contains("teach.effect_below_suggested"));
+        audits.clear();
+        rec.compile("send_message", "text someone", true, EffectClass.IRREVERSIBLE, "thread_view");
+        assertFalse(events(audits).contains("teach.effect_below_suggested"));
+        audits.clear();
+        rec2.compile("search_send", "search send", true, EffectClass.READ, "search");
+        assertFalse("no commit tap, no warning", events(audits).contains("teach.effect_below_suggested"));
+    }
+
+    @Test
+    public void takeoverOfferIsVerifiedOnlyAndOncePerTask() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        TakeoverOfferTracker t = new TakeoverOfferTracker(clock::get, 0, 0);
+        assertFalse("unverified takeover never offers", t.shouldOfferOnce("task-1", false));
+        assertFalse(t.shouldOfferOnce(null, true));
+        assertFalse(t.shouldOfferOnce("  ", true));
+        assertTrue(t.shouldOfferOnce("task-1", true));
+        assertFalse("offered at most once per task", t.shouldOfferOnce("task-1", true));
+        assertFalse("task id is trimmed", t.shouldOfferOnce(" task-1 ", true));
+        assertTrue(t.shouldOfferOnce("task-2", true));
+    }
+
+    @Test
+    public void takeoverOfferIsRateLimitedAcrossTasks() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        TakeoverOfferTracker t = new TakeoverOfferTracker(clock::get, 60_000L, 0);
+        assertTrue(t.shouldOfferOnce("a", true));
+        clock.addAndGet(59_999L);
+        assertFalse("within min interval", t.shouldOfferOnce("b", true));
+        clock.addAndGet(1L);
+        assertTrue("b was not consumed by the rate-limited attempt", t.shouldOfferOnce("b", true));
+    }
+
+    @Test
+    public void takeoverOfferDeclineCooldownAndSuppression() {
+        AtomicLong clock = new AtomicLong(0L);
+        TakeoverOfferTracker t = new TakeoverOfferTracker(clock::get, 0, 1_000L);
+        for (int i = 0; i < TakeoverOfferTracker.MAX_CONSECUTIVE_DECLINES; i++) {
+            assertFalse(t.isSuppressed());
+            assertTrue(t.shouldOfferOnce("task-" + i, true));
+            t.recordDeclined();
+            clock.addAndGet(999L);
+            assertFalse("decline cooldown", t.shouldOfferOnce("probe-" + i, true));
+            clock.addAndGet(1L);
+        }
+        assertTrue(t.isSuppressed());
+        clock.addAndGet(1_000_000L);
+        assertFalse("suppressed after repeated declines", t.shouldOfferOnce("later", true));
+
+        t.reset();
+        assertFalse(t.isSuppressed());
+        assertTrue(t.shouldOfferOnce("later", true));
+        t.recordDeclined();
+        assertFalse(t.shouldOfferOnce("next", true));
+        t.recordAccepted();
+        assertTrue("accepting clears the cooldown", t.shouldOfferOnce("next", true));
+    }
+
+    @Test
+    public void takeoverOfferMemoryIsBounded() {
+        TakeoverOfferTracker t = new TakeoverOfferTracker(() -> 0L, 0, 0);
+        for (int i = 0; i <= TakeoverOfferTracker.MAX_REMEMBERED_TASKS; i++) {
+            assertTrue(t.shouldOfferOnce("task-" + i, true));
+        }
+        assertFalse(t.shouldOfferOnce("task-" + TakeoverOfferTracker.MAX_REMEMBERED_TASKS, true));
+        assertTrue("oldest id evicted", t.shouldOfferOnce("task-0", true));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void takeoverOfferRejectsNegativeIntervals() {
+        new TakeoverOfferTracker(() -> 0L, -1, 0);
     }
 }
