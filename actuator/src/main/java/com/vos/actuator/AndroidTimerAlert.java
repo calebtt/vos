@@ -13,6 +13,9 @@ import com.vos.actuator.timer.TimerScheduler;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -180,7 +183,23 @@ final class AndroidTimerAlert implements TimerFireAudit.AlertSink {
             if (Looper.myLooper() == mainLooper) {
                 return startToneOnMain(main);
             }
-            return main.post(() -> startToneOnMain(main));
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicBoolean played = new AtomicBoolean(false);
+            if (!main.post(() -> {
+                try {
+                    played.set(startToneOnMain(main));
+                } finally {
+                    done.countDown();
+                }
+            })) {
+                return false;
+            }
+            try {
+                return done.await(500L, TimeUnit.MILLISECONDS) && played.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
         } catch (RuntimeException e) { // no audio HAL (headless / emulator), or SecurityException
             return false;
         }
