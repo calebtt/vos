@@ -8,6 +8,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy;
+import com.vos.actuator.a11y.ScreenReaderSmokeEvaluator;
 import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
 import com.vos.actuator.comms.NotificationReader;
 import com.vos.actuator.comms.NotificationReplier;
@@ -33,6 +34,7 @@ import com.vos.actuator.update.OtaChannelPolicy;
 import com.vos.actuator.vault.ActuatorKeystoreKeys;
 import com.vos.actuator.vault.AesGcmVaultSealer;
 import com.vos.actuator.vault.OwnerVault;
+import com.vos.actuator.vision.TreeBlindnessAnalyzer;
 import com.vos.actuator.worklog.TakeoverController;
 import com.vos.actuator.worklog.ThermalGuard;
 import com.vos.actuator.worklog.WorkLog;
@@ -311,6 +313,7 @@ public final class ActuatorApp extends Application {
     private M2ToolBridge m2ToolBridge;
     private OfflinePlaneDispatcher offlinePlaneDispatcher;
     private SessionAgentLink sessionAgentLink;
+    private TreeBlindnessAnalyzer treeBlindnessAnalyzer;
     private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
     /** Typed chat (decision 21): the actuator-owned typed turns and the chat thread. */
@@ -626,6 +629,19 @@ public final class ActuatorApp extends Application {
             screenReaderPolicy = new ScreenReaderCoexistencePolicy(line -> audit.record(line));
         }
         return screenReaderPolicy;
+    }
+
+    /** Screen-reader coexistence smoke evaluator factory (M3-A11Y-01 #84, P13 + S-43). */
+    public ScreenReaderSmokeEvaluator newScreenReaderSmokeEvaluator(boolean s43InstallPathFound) {
+        return new ScreenReaderSmokeEvaluator(s43InstallPathFound, line -> audit.record(line));
+    }
+
+    /** Accessibility tree blind-rate analyzer (S-UI-TREE #224). */
+    public synchronized TreeBlindnessAnalyzer treeBlindnessAnalyzer() {
+        if (treeBlindnessAnalyzer == null) {
+            treeBlindnessAnalyzer = new TreeBlindnessAnalyzer(line -> audit.record(line));
+        }
+        return treeBlindnessAnalyzer;
     }
 
     /** RAM-only 30s playback capture ring buffer & loopback egress guard (M4-AUD-04/05). */
