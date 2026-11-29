@@ -77,11 +77,36 @@ final class UiObservationSanitizer {
         return out;
     }
 
+    /**
+     * Foreground package of an observation: {@code foreground_package}, falling back to the
+     * {@code foreground_pkg} key that {@code UiActionCodec.encodeObservation} emits. Blank values
+     * and bracketed actuator sentinels ({@code [blocked]}, {@code [scope_empty]}) are treated as
+     * absent before falling back.
+     */
+    static String foregroundPackage(JSONObject obs) {
+        if (obs == null) {
+            return "";
+        }
+        String primary = normalizePackage(obs.optString("foreground_package", ""));
+        if (!primary.isEmpty()) {
+            return primary;
+        }
+        return normalizePackage(obs.optString("foreground_pkg", ""));
+    }
+
+    private static String normalizePackage(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty() || (s.startsWith("[") && s.endsWith("]"))) {
+            return "";
+        }
+        return s;
+    }
+
     Sanitized sanitize(JSONObject rawObs, Set<String> scopePackages) throws JSONException {
         JSONObject obs = new JSONObject(rawObs.toString());
         Set<String> allowed = new LinkedHashSet<>(scopePackages == null ? Set.of() : scopePackages);
         if (allowed.isEmpty()) {
-            String fg = obs.optString("foreground_package", "").trim();
+            String fg = foregroundPackage(obs);
             if (!fg.isEmpty()) {
                 allowed.add(fg);
             }
@@ -253,7 +278,7 @@ final class UiObservationSanitizer {
                 }
             }
         }
-        String source = obs.optString("foreground_package", "");
+        String source = foregroundPackage(obs);
         List<String> lines = new ArrayList<>();
         for (String line : text.split("\\r?\\n")) {
             lines.add(line);

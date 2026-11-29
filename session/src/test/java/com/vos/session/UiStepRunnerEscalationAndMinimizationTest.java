@@ -195,6 +195,99 @@ public class UiStepRunnerEscalationAndMinimizationTest {
         assertTrue(events(audit, "ui.minimize").isEmpty());
     }
 
+    // ---------------------------------------------------------------- foreground_pkg alignment
+
+    /** {@code UiActionCodec.encodeObservation} emits {@code foreground_pkg}; empty scope must still fall back to it. */
+    @Test
+    public void foregroundPkgKeyDrivesEmptyScopeFallbackEndToEnd() {
+        String chatSecret = "Private DM from Sam";
+        FakeActuator act = new FakeActuator();
+        act.observations.add("{\"status\":\"OK\",\"screen_sig\":\"s1\","
+                + "\"foreground_pkg\":\"com.example.shop\","
+                + "\"observation_text\":\"[e1] Add to cart\\n[e9] " + chatSecret + "\","
+                + "\"windows\":["
+                + "{\"window_id\":1,\"package\":\"com.example.shop\",\"kind\":\"SPLIT_SCREEN\",\"layer\":1,"
+                + "\"bounds\":[0,0,1080,1200],\"text\":[\"[e1] Add to cart\"]},"
+                + "{\"window_id\":2,\"package\":\"com.chat.app\",\"kind\":\"SPLIT_SCREEN\",\"layer\":1,"
+                + "\"bounds\":[0,1200,1080,2400],\"text\":[\"" + chatSecret + "\"]}"
+                + "]}");
+        act.execResponses.add("{\"status\":\"VERIFIED\",\"detail\":\"done\"}");
+
+        RecordingModel model = new RecordingModel(DONE);
+        List<Map<String, Object>> audit = new ArrayList<>();
+        UiStepRunner.Result r = runner(act, model, null, 3, audit)
+                .run("t-fgpkg", "Add item", "{}", new TurnGate());
+
+        assertEquals(UiStepRunner.Status.VERIFIED, r.status);
+        String prompt = model.prompts.get(0);
+        assertTrue("foreground window text kept", prompt.contains("[e1] Add to cart"));
+        assertFalse("out-of-scope window text leaked", prompt.contains(chatSecret));
+        assertFalse(auditMentions(audit, chatSecret));
+        List<Map<String, Object>> min = events(audit, "ui.minimize");
+        assertEquals(1, min.size());
+        assertEquals(1, min.get(0).get("kept_windows"));
+        assertEquals(1, min.get(0).get("stripped_windows"));
+    }
+
+    @Test
+    public void foregroundPkgAndForegroundPackageSanitizeIdentically() throws Exception {
+        String base = "\"status\":\"OK\",\"observation_text\":\"[e1] Add to cart\\n[e9] DM\\n"
+                + "Your verification code is 482913\","
+                + "\"windows\":[{\"window_id\":1,\"package\":\"com.example.shop\",\"text\":[\"[e1] Add to cart\"]},"
+                + "{\"window_id\":2,\"package\":\"com.chat.app\",\"text\":[\"[e9] DM\"]}]";
+        UiObservationSanitizer s = new UiObservationSanitizer();
+        UiObservationSanitizer.Sanitized a = s.sanitize(
+                new org.json.JSONObject("{" + base + ",\"foreground_pkg\":\"com.example.shop\"}"),
+                UiObservationSanitizer.allowedPackages("{}"));
+        UiObservationSanitizer.Sanitized b = s.sanitize(
+                new org.json.JSONObject("{" + base + ",\"foreground_package\":\"com.example.shop\"}"),
+                UiObservationSanitizer.allowedPackages("{}"));
+
+        String ta = a.obs().getString("observation_text");
+        assertEquals(b.obs().getString("observation_text"), ta);
+        assertEquals(b.keptWindows(), a.keptWindows());
+        assertEquals(b.strippedWindows(), a.strippedWindows());
+        assertEquals(b.redactedCount(), a.redactedCount());
+        assertEquals(1, a.keptWindows());
+        assertEquals(1, a.strippedWindows());
+        assertTrue(ta.contains("[e1] Add to cart"));
+        assertFalse(ta.contains("DM"));
+        assertFalse(ta.contains("482913"));
+        // High-risk source attribution comes from the foreground package under either key.
+        assertTrue(ta, ta.contains("a code from com.example.shop"));
+    }
+
+    @Test
+    public void foregroundPackageHelperPrefersLongKeyAndIgnoresSentinels() throws Exception {
+        assertEquals("a", UiObservationSanitizer.foregroundPackage(
+                new org.json.JSONObject("{\"foreground_package\":\"a\",\"foreground_pkg\":\"b\"}")));
+        assertEquals("b", UiObservationSanitizer.foregroundPackage(
+                new org.json.JSONObject("{\"foreground_package\":\" \",\"foreground_pkg\":\" b \"}")));
+        assertEquals("", UiObservationSanitizer.foregroundPackage(
+                new org.json.JSONObject("{\"foreground_pkg\":\"[blocked]\"}")));
+        assertEquals("", UiObservationSanitizer.foregroundPackage(
+                new org.json.JSONObject("{\"foreground_pkg\":\"[scope_empty]\"}")));
+        assertEquals("", UiObservationSanitizer.foregroundPackage(new org.json.JSONObject("{}")));
+        assertEquals("", UiObservationSanitizer.foregroundPackage(null));
+    }
+
+    @Test
+    public void foregroundPkgFeedsBarrierPackageCue() {
+        // "Fingerprint sensor" alone is only a biometric barrier when the foreground is a system biometric package.
+        for (String key : List.of("foreground_pkg", "foreground_package")) {
+            FakeActuator act = new FakeActuator();
+            act.observations.add("{\"status\":\"OK\",\"screen_sig\":\"s1\",\"" + key
+                    + "\":\"com.android.systemui\",\"observation_text\":\"Fingerprint sensor\"}");
+            act.execResponses.add("{\"status\":\"VERIFIED\",\"detail\":\"done\"}");
+            RecordingModel model = new RecordingModel(DONE);
+            UiStepRunner.Result r = runner(act, model, null, 3, new ArrayList<>())
+                    .run("t-bar", "Unlock", "{}", new TurnGate());
+            assertEquals(key, UiStepRunner.Status.NEEDS_USER, r.status);
+            assertTrue(key, model.prompts.isEmpty());
+            assertTrue(key, act.executedActions.isEmpty());
+        }
+    }
+
     // ---------------------------------------------------------------- escalation
 
     @Test
@@ -326,5 +419,15 @@ public class UiStepRunnerEscalationAndMinimizationTest {
         assertEquals(1, r.escalations);
         assertTrue(act.executedActions.get(2).contains("\"id\":\"e2\""));
         assertTrue(events(audit, "ui.escalation_exhausted").isEmpty());
+    }
+
+    @Test
+    public void sentinelInPrimaryForegroundKeyFallsBackToForegroundPkg() {
+        org.json.JSONObject mixed = new org.json.JSONObject(Map.of(
+                "foreground_package", "[blocked]",
+                "foreground_pkg", "com.android.systemui"));
+        assertEquals("com.android.systemui", UiObservationSanitizer.foregroundPackage(mixed));
+        org.json.JSONObject onlySentinel = new org.json.JSONObject(Map.of("foreground_pkg", "[scope_empty]"));
+        assertEquals("", UiObservationSanitizer.foregroundPackage(onlySentinel));
     }
 }
