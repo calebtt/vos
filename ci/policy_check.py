@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -436,6 +437,93 @@ def check_model_policy(text, actuator_classes):
     return fails
 
 
+# ---------------------------------------------------------------------------------------------
+# Privileged-permission allowlist audit (M4-PRIV-01, #183)
+# ---------------------------------------------------------------------------------------------
+
+def parse_privapp_xml(xml_text):
+    """Returns [(package, [permission_name, ...])] from an Android privapp-permissions XML file."""
+    doc = ET.fromstring(xml_text)
+    entries = []
+    for block in doc.findall("privapp-permissions"):
+        pkg = (block.attrib.get("package") or "").strip()
+        perms = [
+            (p.attrib.get("name") or "").strip()
+            for p in block.findall("permission")
+            if (p.attrib.get("name") or "").strip()
+        ]
+        entries.append((pkg, perms))
+    return entries
+
+
+def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
+    """M4-PRIV-01 (#183): Every privileged permission maps to a documented, test-covered capability.
+
+    - priv_list: list of permission names from ci/privileged-permissions.txt.
+    - capability_map_text: JSON text of ci/privapp-capability-map.json.
+    - overlay_xmls: {rel_path: xml_text} for image/overlays/**/privapp-permissions-*.xml.
+    """
+    root = Path(root)
+    fails = []
+    try:
+        cap_root = json.loads(capability_map_text)
+        cap_map = cap_root["permissions"]
+        if not isinstance(cap_map, dict):
+            raise TypeError("permissions must be an object")
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"privapp allowlist: unreadable capability map ({e})"]
+
+    priv_set = set(priv_list)
+    actual_grants = {}  # perm -> sorted list of rel_paths granting it
+    for rel_path, xml_text in sorted(overlay_xmls.items()):
+        try:
+            blocks = parse_privapp_xml(xml_text)
+        except ET.ParseError as e:
+            fails.append(f"privapp allowlist: malformed XML in {rel_path}: {e}")
+            continue
+        for pkg, perms in blocks:
+            if pkg == PACKAGES["session"]:
+                fails.append(f"privapp allowlist: {rel_path} grants privileged permissions to {pkg}")
+            for perm in perms:
+                actual_grants.setdefault(perm, []).append(rel_path)
+                if perm not in priv_set:
+                    fails.append(
+                        f"privapp allowlist: {rel_path} grants {perm}, which is missing from "
+                        "ci/privileged-permissions.txt"
+                    )
+
+    for perm in sorted(priv_set):
+        meta = cap_map.get(perm)
+        if not isinstance(meta, dict):
+            fails.append(f"privapp allowlist: {perm} has no entry in ci/privapp-capability-map.json")
+            continue
+        capability = (meta.get("capability") or "").strip()
+        tier = (meta.get("tier") or "").strip()
+        if not capability:
+            fails.append(f"privapp allowlist: {perm} is missing a capability name")
+        if tier not in ("P", "F", "S"):
+            fails.append(f"privapp allowlist: {perm} has invalid tier {tier!r}")
+        test_refs = meta.get("test_refs")
+        if not isinstance(test_refs, list) or not test_refs:
+            fails.append(f"privapp allowlist: {perm} ({capability}) has no test_refs")
+        else:
+            for ref in test_refs:
+                if not isinstance(ref, str) or not (root / ref).is_file():
+                    fails.append(f"privapp allowlist: {perm} references missing test file {ref!r}")
+        declared_grants = sorted(meta.get("granted_in") or [])
+        found_grants = sorted(actual_grants.get(perm, []))
+        if declared_grants != found_grants:
+            fails.append(
+                f"privapp allowlist: {perm} granted_in mismatch: map has {declared_grants}, "
+                f"overlays have {found_grants}"
+            )
+
+    for extra in sorted(set(cap_map) - priv_set):
+        fails.append(f"privapp allowlist: stale capability map entry {extra} not in ci/privileged-permissions.txt")
+
+    return fails
+
+
 def retired_patterns(names):
     pats = []
     for n in names:
@@ -683,6 +771,19 @@ def main(argv=None):
     fails += check_model_policy(model_policy.read_text(encoding="utf-8"),
                                 set(read_list(ci / "actuator-model-classes.txt")))
     print(f"checked {model_policy.relative_to(root)}: actuator task classes bind on-device actuator models only")
+
+    priv_list = read_list(ci / "privileged-permissions.txt")
+    cap_map_path = ci / "privapp-capability-map.json"
+    overlay_xmls = {}
+    overlays_dir = root / "image" / "overlays"
+    if overlays_dir.is_dir():
+        for p in sorted(overlays_dir.rglob("privapp-permissions-*.xml")):
+            overlay_xmls[str(p.relative_to(root))] = p.read_text(encoding="utf-8")
+    fails += check_privapp_allowlist(
+        root, priv_list, cap_map_path.read_text(encoding="utf-8"), overlay_xmls
+    )
+    print(f"checked {cap_map_path.relative_to(root)}: {len(priv_list)} privileged permissions mapped to tests "
+          f"across {len(overlay_xmls)} overlay allowlist(s)")
 
     files = repo_files(root)
     texts = retired_scan_texts(root, files)

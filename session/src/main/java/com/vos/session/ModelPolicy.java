@@ -104,23 +104,76 @@ public final class ModelPolicy {
     }
 
     /**
+     * Outcome of selecting a backend for a task class (M1-MODEL-01, decision 11): records the
+     * selected entry, any higher-priority candidates skipped because their key/model was
+     * unavailable, whether fallback occurred, and a concise spoken notice for the owner whenever
+     * fallback or total unavailability happened.
+     */
+    public static final class PickOutcome {
+        public final String taskClass;
+        public final Entry selected;
+        public final String primaryId;
+        public final boolean fallbackUsed;
+        public final List<String> skippedIds;
+        public final String spokenNotice;
+
+        PickOutcome(String taskClass, Entry selected, String primaryId, boolean fallbackUsed,
+                List<String> skippedIds, String spokenNotice) {
+            this.taskClass = taskClass;
+            this.selected = selected;
+            this.primaryId = primaryId;
+            this.fallbackUsed = fallbackUsed;
+            this.skippedIds = Collections.unmodifiableList(new ArrayList<>(skippedIds));
+            this.spokenNotice = spokenNotice;
+        }
+    }
+
+    /**
      * The first available entry for {@code taskClass}, or null. {@code override} (debug builds only,
      * may be null) is tried first; debug-only entries are skipped unless {@code debugBuild}, and an
      * entry the class may not use ({@link #allowed}) is never returned, the override included.
      */
     public Entry pick(String taskClass, String override, boolean debugBuild, Predicate<Entry> available) {
+        return pickWithFallback(taskClass, override, debugBuild, available).selected;
+    }
+
+    /**
+     * Like {@link #pick}, plus fallback metadata and a spoken notice whenever a higher-priority
+     * policy candidate was unavailable and VOS fell back to a later entry (or found none).
+     */
+    public PickOutcome pickWithFallback(
+            String taskClass, String override, boolean debugBuild, Predicate<Entry> available) {
         List<String> order = new ArrayList<>();
         if (debugBuild && override != null && registry.containsKey(override)) {
             order.add(override);
         }
-        order.addAll(candidates(taskClass));
-        for (String id : order) {
-            Entry e = registry.get(id);
-            if (allowed(taskClass, e) && (!e.debugOnly || debugBuild) && available.test(e)) {
-                return e;
+        for (String id : candidates(taskClass)) {
+            if (!order.contains(id)) {
+                order.add(id);
             }
         }
-        return null;
+        String primaryId = null;
+        List<String> skipped = new ArrayList<>();
+        for (String id : order) {
+            Entry e = registry.get(id);
+            if (e == null || !allowed(taskClass, e) || (e.debugOnly && !debugBuild)) {
+                continue;
+            }
+            if (primaryId == null) {
+                primaryId = e.id;
+            }
+            if (available.test(e)) {
+                boolean fallback = !skipped.isEmpty();
+                String notice = fallback
+                        ? "Primary " + taskClass + " model (" + primaryId + ") is unavailable; using "
+                                + e.id + " instead."
+                        : null;
+                return new PickOutcome(taskClass, e, primaryId, fallback, skipped, notice);
+            }
+            skipped.add(e.id);
+        }
+        String notice = "No model is available for " + taskClass + "; check your API key or model policy.";
+        return new PickOutcome(taskClass, null, primaryId, false, skipped, notice);
     }
 
     private static <T> Iterable<T> iterable(java.util.Iterator<T> it) {

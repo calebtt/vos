@@ -34,6 +34,36 @@
       }
     },
     {
+      "id": "xai:grok-voice-3.0-lite",
+      "kind": "realtime_voice",
+      "where": "cloud:xai",
+      "vendor": "xai",
+      "model": "grok-voice-3.0-lite",
+      "voice": "ara",
+      "url": "wss://api.x.ai/v1/realtime",
+      "egress_hosts": [
+        "api.x.ai"
+      ],
+      "cost_tier": 1,
+      "context_window": 32768,
+      "max_output_tokens": 1024,
+      "turn_detection": {
+        "provisional": true,
+        "standard": {
+          "silence_duration_ms": 600,
+          "prefix_padding_ms": 300
+        },
+        "long": {
+          "silence_duration_ms": 1200,
+          "prefix_padding_ms": 300
+        },
+        "extra_long": {
+          "silence_duration_ms": 2000,
+          "prefix_padding_ms": 400
+        }
+      }
+    },
+    {
       "id": "xai:grok-4.20-0309-non-reasoning",
       "kind": "text_chat",
       "where": "cloud:xai",
@@ -46,6 +76,20 @@
       "context_window": 131072,
       "max_output_tokens": 2048,
       "cost_tier": 1
+    },
+    {
+      "id": "actuator:offline_grammar_extended",
+      "kind": "offline_grammar",
+      "where": "on_device_actuator",
+      "variant": "extended",
+      "cost_tier": 0
+    },
+    {
+      "id": "actuator:offline_grammar_strict",
+      "kind": "offline_grammar",
+      "where": "on_device_actuator",
+      "variant": "strict",
+      "cost_tier": 0
     },
     {
       "id": "debug:echo",
@@ -64,7 +108,12 @@
   ],
   "policy": {
     "chat_voice": [
-      "xai:grok-voice-3.0"
+      "xai:grok-voice-3.0",
+      "xai:grok-voice-3.0-lite"
+    ],
+    "offline_grammar": [
+      "actuator:offline_grammar_extended",
+      "actuator:offline_grammar_strict"
     ],
     "compact": [
       "xai:grok-4.20-0309-non-reasoning"
