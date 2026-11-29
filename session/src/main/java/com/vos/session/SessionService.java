@@ -44,6 +44,8 @@ public final class SessionService extends Service {
         @Override
         public void onTurnClosed(String turnId, String reason) {
             guard.require(Binder.getCallingUid(), Grant.ACTUATOR_CORE);
+            // M1-TEAM-02: every session role drops the turn; returns without waiting on any. Never throws.
+            SessionTeamRuntime.shared((SessionApp) getApplication()).cancelTurn(turnId, reason);
             ((SessionApp) getApplication()).turnClosed(turnId); // voice or typed (the owner's stop)
         }
 

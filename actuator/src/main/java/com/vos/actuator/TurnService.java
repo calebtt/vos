@@ -315,6 +315,8 @@ public final class TurnService extends Service {
         MAIN.removeCallbacks(cap);
         ActuatorApp app = (ActuatorApp) getApplication();
         if (t != null) {
+            // M1-TEAM-02: every active actuator role stops now, before the turn's I/O closes. Never throws.
+            ActuatorTeamRuntime.shared(app).cancelTurn(t.turnId, reason);
             app.indicator().turnEnded(t.turnId); // stop clears both states (Shell Contract row 13)
             // After the turn's last indicator posts (queued in decision order): nothing still queued
             // for this turn's title may land on the next turn's notification.
