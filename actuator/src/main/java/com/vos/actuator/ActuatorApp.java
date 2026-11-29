@@ -245,6 +245,29 @@ public final class ActuatorApp extends Application {
         return audit;
     }
 
+    private ActuatorTeamWiring teamWiring; // guarded by this
+
+    /**
+     * The actuator UID's agent team runtime (§3.7) with the live Operator and Announcer roles
+     * installed once: the Operator executes through {@link #uiAgentBridge()}, the Announcer holds
+     * irreversible acts for the owner's trusted-path confirmation.
+     */
+    public synchronized ActuatorTeamRuntime teamRuntime() {
+        ActuatorTeamRuntime rt = ActuatorTeamRuntime.shared(this);
+        if (teamWiring == null) {
+            teamWiring = ActuatorTeamWiring.install(rt,
+                    (turnId, actionJson, scopeJson) -> uiAgentBridge().execute(turnId, actionJson, scopeJson),
+                    line -> audit.record(line));
+        }
+        return rt;
+    }
+
+    /** The live Operator/Announcer wiring ({@link #teamRuntime()} installs it). */
+    synchronized ActuatorTeamWiring teamWiring() {
+        teamRuntime();
+        return teamWiring;
+    }
+
     /** The one owner of the audio session (§3.3). */
     AudioPlane audioPlane() {
         return audioPlane;
