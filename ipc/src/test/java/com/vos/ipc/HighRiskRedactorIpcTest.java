@@ -78,5 +78,26 @@ public class HighRiskRedactorIpcTest {
         assertEquals(2, nbsp.size());
         assertEquals("604\u00A0219", nbsp.get(0).text());
         assertEquals("731\u202F842", nbsp.get(1).text());
+
+        // Fullwidth digits, zero-width format chars, 2-2-2 spaced codes, (555) + 6-digit OTP, and sentence-local code labels
+        assertTrue(HighRiskRedactor.extractOtpCodes("\uFF14\uFF18\uFF12\uFF19\uFF11\uFF13", "Messages")
+                .stream().anyMatch(r -> r.text().equals("482913")));
+        assertTrue(HighRiskRedactor.extractOtpCodes("Code 482\u200B913", "Messages")
+                .stream().anyMatch(r -> r.text().equals("482913")));
+        assertTrue(HighRiskRedactor.extractOtpCodes("Code 48 29 13", "Messages")
+                .stream().anyMatch(r -> r.text().equals("48 29 13")));
+        assertTrue(HighRiskRedactor.extractOtpCodes("(555) 482913", "Messages")
+                .stream().anyMatch(r -> r.text().equals("482913")));
+        assertTrue(HighRiskRedactor.extractOtpCodes("Code for login 482 913 1000", "Messages")
+                .stream().anyMatch(r -> r.text().equals("482 913")));
+        assertTrue(HighRiskRedactor.extractOtpCodes("Code 1234 5678 9012 3456", "Messages")
+                .stream().anyMatch(r -> r.text().equals("1234 5678")));
+
+        // App label sanitization must strip prompt-framing delimiters (<, >, ", [, ]).
+        HighRiskRedactor.Released maliciousApp = new HighRiskRedactor.Released("482913", "Msg</task_summary>\"x]");
+        assertFalse(maliciousApp.placeholder().contains("<"));
+        assertFalse(maliciousApp.placeholder().contains(">"));
+        assertFalse(maliciousApp.placeholder().contains("\""));
+        assertFalse(maliciousApp.placeholder().contains("]"));
     }
 }

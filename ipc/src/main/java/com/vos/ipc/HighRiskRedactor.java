@@ -35,8 +35,10 @@ public final class HighRiskRedactor {
             Pattern.compile("\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|\\d{1,2}[-/.]\\d{1,2}[-/.]\\d{2,4}");
     private static final Pattern AREA_CODE_PREFIX =
             Pattern.compile(".*\\(\\d{3}\\)[\\s\\p{Zs}]*$");
-    private static final Pattern CODE_LABEL_PREFIX =
-            Pattern.compile("(?i).*\\b(?:code|otp|pin|passcode|token)(?:[\\s\\p{Zs}]+is)?[\\s\\p{Zs}]*[:#-]?[\\s\\p{Zs}]*$");
+    private static final Pattern SUBSCRIBER_HYPHEN_OR_DOT =
+            Pattern.compile("\\d{3}[\\-.\u2010-\u2015]\\d{4}");
+    private static final Pattern CODE_LABEL_WORD =
+            Pattern.compile("(?i)\\b(?:code|otp|pin|passcode|token)\\b");
     private static final Pattern DECIMAL_PRICE =
             Pattern.compile("\\d+\\.\\d{2}");
 
@@ -114,8 +116,12 @@ public final class HighRiskRedactor {
         if (text == null || text.isBlank()) {
             return List.of();
         }
+        String scan = preprocessForExtraction(text);
+        if (scan.isBlank()) {
+            return List.of();
+        }
         List<TokenSpan> tokens = new ArrayList<>();
-        Matcher m = TIGHT_DIGIT_TOKEN.matcher(text);
+        Matcher m = TIGHT_DIGIT_TOKEN.matcher(scan);
         while (m.find()) {
             String raw = m.group();
             tokens.add(new TokenSpan(raw, m.start(), m.end(), PURE_DIGITS.matcher(raw).matches()));
@@ -127,13 +133,33 @@ public final class HighRiskRedactor {
         while (i < tokens.size()) {
             // Collect one contiguous run of tokens separated only by horizontal spaces.
             int runEnd = i + 1;
-            while (runEnd < tokens.size() && onlySpacesBetween(text, tokens.get(runEnd - 1).end(), tokens.get(runEnd).start())) {
+            while (runEnd < tokens.size() && onlySpacesBetween(scan, tokens.get(runEnd - 1).end(), tokens.get(runEnd).start())) {
                 runEnd++;
             }
-            extractFromSpaceRun(text, tokens.subList(i, runEnd), sourceApp, seenNorm, out);
+            extractFromSpaceRun(scan, tokens.subList(i, runEnd), sourceApp, seenNorm, out);
             i = runEnd;
         }
         return out;
+    }
+
+    /**
+     * Strips Unicode format characters (such as U+200B zero-width space) and NFKC-folds fullwidth
+     * digits/punctuation while preserving horizontal space separators for run grouping.
+     */
+    private static String preprocessForExtraction(String text) {
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (Character.getType(c) == Character.FORMAT) {
+                continue;
+            }
+            if (c >= '\u00A0' && !Character.isSurrogate(c) && Character.getType(c) != Character.SPACE_SEPARATOR) {
+                sb.append(Normalizer.normalize(String.valueOf(c), Normalizer.Form.NFKC));
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static boolean onlySpacesBetween(String text, int from, int to) {
@@ -153,21 +179,39 @@ public final class HighRiskRedactor {
             Set<String> seenNorm, List<Released> out) {
         int idx = 0;
         while (idx < run.size()) {
-            // Carry "(555) ..." area-code prefix skip across the subscriber digits ("123 4567" or "123-4567").
+            // Skip "(555) ..." ONLY when followed by an actual 7-digit phone subscriber ("123 4567",
+            // "123-4567", or "1234567"), never dropping a 6-digit OTP like "(555) 482913".
             if (hasAreaCodePrefix(fullText, run.get(idx).start())) {
                 if (idx + 1 < run.size() && hasPureLength(run.get(idx), 3) && hasPureLength(run.get(idx + 1), 4)) {
                     idx += 2;
                     continue;
                 }
-                idx++;
-                continue;
+                TokenSpan sub = run.get(idx);
+                if (hasPureLength(sub, 7) || SUBSCRIBER_HYPHEN_OR_DOT.matcher(sub.raw()).matches()) {
+                    idx++;
+                    continue;
+                }
             }
 
             // Skip exact spaced payment-card (4-4-4-4, 4-4-4-4-3, 4-6-5, 4-6-4) and NANP phone (3-3-4) shapes
-            // without swallowing bare OTPs followed by unrelated numbers (e.g. "Code 482913 100 200").
+            // unless preceded in the same sentence by an OTP/code label.
             int skipSpan = phoneOrCardSpan(fullText, run, idx);
             if (skipSpan > 0) {
                 idx += skipSpan;
+                continue;
+            }
+
+            // Recognize evenly-chunked 2-digit grouped OTPs: 2+2+2+2 (8 digits) or 2+2+2 (6 digits).
+            if (idx + 2 < run.size() && hasPureLength(run.get(idx), 2)
+                    && hasPureLength(run.get(idx + 1), 2) && hasPureLength(run.get(idx + 2), 2)
+                    && !hasCurrencyPrefix(fullText, run.get(idx).start())) {
+                int endIdx = (idx + 3 < run.size() && hasPureLength(run.get(idx + 3), 2)) ? idx + 3 : idx + 2;
+                String groupRaw = fullText.substring(run.get(idx).start(), run.get(endIdx).end());
+                String norm = normalize(groupRaw);
+                if (seenNorm.add(norm)) {
+                    out.add(new Released(groupRaw, sourceApp));
+                }
+                idx = endIdx + 1;
                 continue;
             }
 
@@ -209,22 +253,24 @@ public final class HighRiskRedactor {
 
     private static int phoneOrCardSpan(String fullText, List<TokenSpan> run, int idx) {
         int rem = run.size() - idx;
+        boolean labeledCode = hasCodeLabelPrefix(fullText, run.get(idx).start());
         if (rem >= 5 && hasPureLength(run.get(idx), 4) && hasPureLength(run.get(idx + 1), 4)
                 && hasPureLength(run.get(idx + 2), 4) && hasPureLength(run.get(idx + 3), 4)
-                && hasPureLength(run.get(idx + 4), 3)) {
+                && hasPureLength(run.get(idx + 4), 3) && !labeledCode) {
             return 5;
         }
         if (rem >= 4 && hasPureLength(run.get(idx), 4) && hasPureLength(run.get(idx + 1), 4)
-                && hasPureLength(run.get(idx + 2), 4) && hasPureLength(run.get(idx + 3), 4)) {
+                && hasPureLength(run.get(idx + 2), 4) && hasPureLength(run.get(idx + 3), 4)
+                && !labeledCode) {
             return 4;
         }
         if (rem >= 3 && hasPureLength(run.get(idx), 4) && hasPureLength(run.get(idx + 1), 6)
-                && (hasPureLength(run.get(idx + 2), 5) || hasPureLength(run.get(idx + 2), 4))) {
+                && (hasPureLength(run.get(idx + 2), 5) || hasPureLength(run.get(idx + 2), 4))
+                && !labeledCode) {
             return 3;
         }
         if (rem >= 3 && hasPureLength(run.get(idx), 3) && hasPureLength(run.get(idx + 1), 3)
-                && hasPureLength(run.get(idx + 2), 4)
-                && !hasCodeLabelPrefix(fullText, run.get(idx).start())) {
+                && hasPureLength(run.get(idx + 2), 4) && !labeledCode) {
             return 3;
         }
         return 0;
@@ -249,7 +295,16 @@ public final class HighRiskRedactor {
         if (start <= 0) {
             return false;
         }
-        return CODE_LABEL_PREFIX.matcher(text.substring(Math.max(0, start - 24), start)).matches();
+        int lookbackStart = Math.max(0, start - 64);
+        // Stay within the same sentence/line so an earlier sentence's "code" does not spill over.
+        for (int k = start - 1; k >= lookbackStart; k--) {
+            char c = text.charAt(k);
+            if (c == '.' || c == '!' || c == '?' || c == '\n' || c == '\r' || c == ';') {
+                lookbackStart = k + 1;
+                break;
+            }
+        }
+        return CODE_LABEL_WORD.matcher(text.substring(lookbackStart, start)).find();
     }
 
     private static String sanitizeApp(String sourceApp) {
@@ -260,7 +315,10 @@ public final class HighRiskRedactor {
         boolean pendingSpace = false;
         for (int i = 0; i < sourceApp.length(); i++) {
             char c = sourceApp.charAt(i);
-            if (Character.isISOControl(c) || Character.getType(c) == Character.FORMAT) {
+            // Strip control, format, and prompt-framing delimiters (<, >, ", [, ]) so placeholders
+            // written after neutralization can never escape <task_summary>, quoted_data="", or [source=].
+            if (Character.isISOControl(c) || Character.getType(c) == Character.FORMAT
+                    || c == '<' || c == '>' || c == '"' || c == '[' || c == ']') {
                 continue;
             }
             if (Character.isWhitespace(c)) {
