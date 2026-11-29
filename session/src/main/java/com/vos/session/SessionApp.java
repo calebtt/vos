@@ -8,7 +8,12 @@ import com.vos.ipc.Grant;
 import com.vos.ipc.GrantTable;
 import com.vos.ipc.Ipc;
 import com.vos.ipc.JsonlAudit;
+import com.vos.session.eval.BenchmarkDriftTracker;
+import com.vos.session.eval.ColdUiAndHybridEvaluator;
 import com.vos.session.eval.EvalGateEvaluator;
+import com.vos.session.eval.TurnTimingEvaluator;
+import com.vos.session.planning.AppInteropLadder;
+import com.vos.session.planning.MapLookAroundPlanner;
 import com.vos.session.planning.PlanClarifier;
 import com.vos.session.privacy.CloudMinimizer;
 import com.vos.session.privacy.VendorRetentionCatalog;
@@ -58,6 +63,10 @@ public final class SessionApp extends Application {
     private ActuatorLink actuatorLink;
     private SharedConversation conversation;
     private TypedTurns typedTurns;
+    private BenchmarkDriftTracker benchmarkDriftTracker;
+    private TurnTimingEvaluator turnTimingEvaluator;
+    private ColdUiAndHybridEvaluator coldUiAndHybridEvaluator;
+    private AppInteropLadder appInteropLadder;
 
     @Override
     public void onCreate() {
@@ -379,6 +388,64 @@ public final class SessionApp extends Application {
     /** M3-GATE-01 evaluation gate evaluator for release telemetry checks. */
     public EvalGateEvaluator evalGateEvaluator() {
         return new EvalGateEvaluator();
+    }
+
+    /** M3-BENCH-01 / M3-UI-02 unpinned benchmark drift tracker & route-replay evaluator. */
+    public synchronized BenchmarkDriftTracker benchmarkDriftTracker() {
+        if (benchmarkDriftTracker == null) {
+            benchmarkDriftTracker = newBenchmarkDriftTracker(audit::record);
+        }
+        return benchmarkDriftTracker;
+    }
+
+    /** M1-VOICE-01 decision-31 lane-L5 turn-timing & patience evaluator. */
+    public synchronized TurnTimingEvaluator turnTimingEvaluator() {
+        if (turnTimingEvaluator == null) {
+            turnTimingEvaluator = newTurnTimingEvaluator(audit::record);
+        }
+        return turnTimingEvaluator;
+    }
+
+    /** M3-UI-01 / M3-UI-05a cold Top-N UI & 1.0 hybrid local-budget evaluator. */
+    public synchronized ColdUiAndHybridEvaluator coldUiAndHybridEvaluator() {
+        if (coldUiAndHybridEvaluator == null) {
+            coldUiAndHybridEvaluator = newColdUiAndHybridEvaluator(audit::record);
+        }
+        return coldUiAndHybridEvaluator;
+    }
+
+    /** M3-SPOT-01/02 decision-16 app-agent interop ladder (typed -> duplex -> vision). */
+    public synchronized AppInteropLadder appInteropLadder() {
+        if (appInteropLadder == null) {
+            appInteropLadder = newAppInteropLadder(audit::record);
+        }
+        return appInteropLadder;
+    }
+
+    /** M3-MAP-01/02 autonomous live-map look-around planner for one spatial task. */
+    public MapLookAroundPlanner newMapLookAroundPlanner(String taskId) {
+        return createMapLookAroundPlanner(taskId, audit::record);
+    }
+
+    static BenchmarkDriftTracker newBenchmarkDriftTracker(java.util.function.Consumer<Map<String, Object>> sink) {
+        return new BenchmarkDriftTracker(sink);
+    }
+
+    static TurnTimingEvaluator newTurnTimingEvaluator(java.util.function.Consumer<Map<String, Object>> sink) {
+        return new TurnTimingEvaluator(sink);
+    }
+
+    static ColdUiAndHybridEvaluator newColdUiAndHybridEvaluator(java.util.function.Consumer<Map<String, Object>> sink) {
+        return new ColdUiAndHybridEvaluator(sink);
+    }
+
+    static AppInteropLadder newAppInteropLadder(java.util.function.Consumer<Map<String, Object>> sink) {
+        return new AppInteropLadder(sink);
+    }
+
+    static MapLookAroundPlanner createMapLookAroundPlanner(
+            String taskId, java.util.function.Consumer<Map<String, Object>> sink) {
+        return new MapLookAroundPlanner(taskId, sink);
     }
 
     /** Debug builds: seal keys pushed with run-as into the vault (KeyImport). Never logs a value. */
