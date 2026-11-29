@@ -296,9 +296,18 @@ public class AgentMsgWireTest {
         String blockCommentBypass = "/* \" */ " + "[".repeat(64) + "]".repeat(64);
         String lineCommentBypass = "// \"\n" + "[".repeat(64) + "]".repeat(64);
         String hashCommentBypass = "# \"\n" + "[".repeat(64) + "]".repeat(64);
+        String bareKeySingleQuoteBypass = "{a': " + "[".repeat(2_000) + "]".repeat(2_000) + ", b': 1}";
+        String bareKeyDoubleQuoteBypass = "{true\": " + "[".repeat(2_000) + "]".repeat(2_000) + ", false\": 1}";
         assertTrue(AgentMsgWire.exceedsMaxJsonDepth(blockCommentBypass, AgentMsgWire.MAX_JSON_DEPTH));
         assertTrue(AgentMsgWire.exceedsMaxJsonDepth(lineCommentBypass, AgentMsgWire.MAX_JSON_DEPTH));
         assertTrue(AgentMsgWire.exceedsMaxJsonDepth(hashCommentBypass, AgentMsgWire.MAX_JSON_DEPTH));
+        assertTrue("unquoted key containing single quote must be rejected",
+                AgentMsgWire.exceedsMaxJsonDepth(bareKeySingleQuoteBypass, AgentMsgWire.MAX_JSON_DEPTH));
+        assertTrue("unquoted token containing double quote must be rejected",
+                AgentMsgWire.exceedsMaxJsonDepth(bareKeyDoubleQuoteBypass, AgentMsgWire.MAX_JSON_DEPTH));
+        assertTrue(AgentMsgWire.parseResponse(
+                AgentMsgWire.handleFromSession(bareKeySingleQuoteBypass, 10200, bus, audit::add), req).refused());
+        assertTrue(AgentMsgWire.parseResponse(bareKeySingleQuoteBypass, req).refused());
     }
 
     @Test

@@ -312,61 +312,77 @@ public final class AgentMsgWire {
     }
 
     /**
-     * Non-recursive linear JSON nesting depth check that matches Android {@code org.json.JSONTokener}
-     * string and comment syntax ({@code "..."}, {@code '...'}, {@code /*...*&#47;}, {@code //...},
-     * {@code #...}) so a peer cannot desynchronize string tracking and bypass the depth cap.
+     * Strict non-recursive RFC 8259 lexical & nesting-depth pre-check.
+     *
+     * <p>Android's {@code org.json.JSONTokener} accepts non-RFC-8259 extensions (single-quoted
+     * strings, comments, unquoted keys containing quotes, {@code =}/{@code ;} separators) that can
+     * desynchronize naive depth scanners. Rejecting any non-RFC-8259 token outside double-quoted
+     * strings and only opening {@code "..."} at valid JSON token boundaries eliminates parser
+     * differentials completely while bounding nesting to {@code maxDepth}.
+     *
+     * @return {@code true} if the input exceeds {@code maxDepth} or violates strict RFC 8259
+     *     lexical structure (fail-closed).
      */
     static boolean exceedsMaxJsonDepth(String json, int maxDepth) {
         int depth = 0;
-        char quote = 0;
+        boolean inString = false;
         boolean escaped = false;
+        // Last non-whitespace structural/token marker outside strings: 0 means start-of-input.
+        char lastNonWs = 0;
         int n = json.length();
         for (int i = 0; i < n; i++) {
             char c = json.charAt(i);
-            if (quote != 0) {
+            if (inString) {
                 if (escaped) {
                     escaped = false;
                 } else if (c == '\\') {
                     escaped = true;
-                } else if (c == quote) {
-                    quote = 0;
+                } else if (c == '"') {
+                    inString = false;
+                    lastNonWs = '"';
+                } else if (c < 0x20) {
+                    return true; // RFC 8259 forbids unescaped control characters inside strings
                 }
-            } else if (c == '"' || c == '\'') {
-                quote = c;
-            } else if (c == '/' && i + 1 < n) {
-                char next = json.charAt(i + 1);
-                if (next == '/') {
-                    i += 2;
-                    while (i < n && json.charAt(i) != '\n' && json.charAt(i) != '\r') {
-                        i++;
-                    }
-                } else if (next == '*') {
-                    i += 2;
-                    while (i + 1 < n && !(json.charAt(i) == '*' && json.charAt(i + 1) == '/')) {
-                        i++;
-                    }
-                    if (i + 1 < n) {
-                        i++; // skip closing '/'
-                    } else {
-                        return true; // unterminated comment fails closed
-                    }
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                continue;
+            }
+            if (c == '"') {
+                // In RFC 8259 JSON, a string may only begin at start-of-input or after { [ , :
+                if (lastNonWs != 0 && lastNonWs != '{' && lastNonWs != '['
+                        && lastNonWs != ',' && lastNonWs != ':') {
+                    return true;
                 }
-            } else if (c == '#') {
-                i++;
-                while (i < n && json.charAt(i) != '\n' && json.charAt(i) != '\r') {
-                    i++;
-                }
-            } else if (c == '{' || c == '[') {
+                inString = true;
+                continue;
+            }
+            if (c == '{' || c == '[') {
                 if (++depth > maxDepth) {
                     return true;
                 }
+                lastNonWs = c;
             } else if (c == '}' || c == ']') {
-                if (depth > 0) {
-                    depth--;
+                if (depth == 0) {
+                    return true;
                 }
+                depth--;
+                lastNonWs = c;
+            } else if (c == ':' || c == ',') {
+                lastNonWs = c;
+            } else if ((c >= '0' && c <= '9')
+                    || c == '-' || c == '+' || c == '.'
+                    || c == 'e' || c == 'E'
+                    || c == 't' || c == 'r' || c == 'u'
+                    || c == 'f' || c == 'a' || c == 'l' || c == 's' || c == 'n') {
+                // Only digits, number punctuation, and letters of true/false/null are valid outside strings.
+                lastNonWs = c;
+            } else {
+                // Reject single quotes, comments (/, #), unquoted keys, =, ;, etc.
+                return true;
             }
         }
-        return false;
+        return inString || depth != 0;
     }
 
     static String sanitizeReason(String raw) {
