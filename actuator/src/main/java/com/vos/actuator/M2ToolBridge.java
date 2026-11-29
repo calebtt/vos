@@ -1,0 +1,602 @@
+package com.vos.actuator;
+
+import com.vos.actuator.comms.NotificationReader;
+import com.vos.actuator.comms.NotificationReplier;
+import com.vos.actuator.memory.OwnerMemory;
+import com.vos.actuator.mode.AgentMode;
+import com.vos.actuator.mode.ModeController;
+import com.vos.actuator.mode.ModeSource;
+import com.vos.actuator.screen.ScreenControl;
+import com.vos.actuator.timer.Stopwatch;
+import com.vos.actuator.timer.TimerEntry;
+import com.vos.actuator.timer.TimerScheduler;
+import com.vos.actuator.trust.TrustedPath;
+import com.vos.actuator.undo.ReversibleSetting;
+import com.vos.actuator.undo.SettingsPlatform;
+import com.vos.actuator.undo.UndoJournal;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Unified actuator-side tool dispatcher bridging all M2 subsystems ({@link ModeController},
+ * {@link ScreenControl}, {@link UndoJournal}, {@link TimerScheduler}/{@link Stopwatch},
+ * {@link OwnerMemory}, and {@link NotificationReader}/{@link NotificationReplier} via
+ * {@link TrustedPath}) into the {@link FastTools.Result} wire format.
+ *
+ * <p>Security invariants enforced at every dispatch:
+ * <ul>
+ *   <li><b>Mode gate (§5.6, decision 20):</b> in {@link AgentMode#PAUSED}, every tool call is
+ *       refused and audited as {@code PAUSED} with zero side effects. Session-origin
+ *       {@code mode_set} is always refused (agent may only suggest Quiet, never change mode).</li>
+ *   <li><b>Strict argument allowlisting:</b> every tool validates keys and ranges; unknown keys,
+ *       malformed JSON, or missing required fields fail closed without acting.</li>
+ *   <li><b>Undo recording (#155):</b> successful brightness / auto-brightness mutations via
+ *       {@link ScreenControl} automatically record their pre-change state into {@link UndoJournal}
+ *       so "undo that" restores both manual level and auto-brightness mode.</li>
+ *   <li><b>TrustedPath &amp; quoted reads (#152, #157):</b> {@code notifications_read} returns
+ *       explicitly framed {@code <notification_data>} (or locked count only);
+ *       {@code notifications_reply} routes strictly through {@link TrustedPath}.</li>
+ * </ul>
+ */
+public final class M2ToolBridge {
+    /** Read-only M2 tools (do not show acting indicator for state mutations). */
+    public static final Set<String> READ_TOOLS = Set.of(
+            "timer_list",
+            "memory_lookup",
+            "notifications_read");
+
+    /** State-changing M2 tools. */
+    public static final Set<String> STATE_TOOLS = Set.of(
+            "screen_wake",
+            "screen_sleep",
+            "screen_keep_awake",
+            "screen_release_keep_awake",
+            "screen_brightness",
+            "screen_auto_brightness",
+            "screen_timeout",
+            "undo_last",
+            "undo_count",
+            "timer_set",
+            "timer_alarm",
+            "timer_cancel",
+            "stopwatch",
+            "memory_save",
+            "memory_forget",
+            "memory_forget_last",
+            "notifications_reply",
+            "mode_set");
+
+    /** Context describing the actuator-verified caller invoking the tool (never parsed from session args). */
+    public record CallContext(
+            String turnId,
+            int callingUid,
+            boolean deviceLocked,
+            boolean lockedPrivateReadPresent,
+            boolean offTheRecord,
+            boolean voiceTurn,
+            OwnerMemory.Origin memoryOrigin,
+            ModeSource modeSource) {
+        public static CallContext unlocked(String turnId, int callingUid, boolean voiceTurn) {
+            return new CallContext(
+                    turnId, callingUid, false, true, false, voiceTurn,
+                    OwnerMemory.Origin.OWNER_TURN, ModeSource.SESSION_TOOL);
+        }
+
+        public static CallContext withModeSource(
+                String turnId, int callingUid, boolean deviceLocked, boolean voiceTurn, ModeSource modeSource) {
+            return new CallContext(
+                    turnId, callingUid, deviceLocked, !deviceLocked, false, voiceTurn,
+                    OwnerMemory.Origin.OWNER_TURN, modeSource);
+        }
+    }
+
+    private final ModeController modeController;
+    private final ScreenControl screenControl;
+    private final UndoJournal undoJournal;
+    private final SettingsPlatform settingsPlatform;
+    private final TimerScheduler timerScheduler;
+    private final OwnerMemory ownerMemory;
+    private final NotificationReader notificationReader;
+    private final NotificationReplier notificationReplier;
+    private final TrustedPath trustedPath;
+    private final BooleanSupplier auditWritable;
+
+    public M2ToolBridge(
+            ModeController modeController,
+            ScreenControl screenControl,
+            UndoJournal undoJournal,
+            SettingsPlatform settingsPlatform,
+            TimerScheduler timerScheduler,
+            OwnerMemory ownerMemory,
+            NotificationReader notificationReader,
+            NotificationReplier notificationReplier,
+            TrustedPath trustedPath,
+            BooleanSupplier auditWritable) {
+        this.modeController = modeController;
+        this.screenControl = screenControl;
+        this.undoJournal = undoJournal;
+        this.settingsPlatform = settingsPlatform;
+        this.timerScheduler = timerScheduler;
+        this.ownerMemory = ownerMemory;
+        this.notificationReader = notificationReader;
+        this.notificationReplier = notificationReplier;
+        this.trustedPath = trustedPath;
+        this.auditWritable = auditWritable == null ? () -> true : auditWritable;
+    }
+
+    public static boolean knows(String name) {
+        return name != null && (READ_TOOLS.contains(name) || STATE_TOOLS.contains(name));
+    }
+
+    public static boolean changesState(String name) {
+        return name != null && STATE_TOOLS.contains(name);
+    }
+
+    /** Dispatches an M2 tool call for {@code ctx}. Never throws for bad arguments or unavailable modules. */
+    public FastTools.Result run(CallContext ctx, String name, String argsJson) {
+        if (ctx == null || ctx.turnId() == null || ctx.turnId().isBlank()) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "missing turn id");
+        }
+        if (!knows(name)) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "unknown M2 tool");
+        }
+        if (modeController != null && !modeController.allowToolDispatch(name, ctx.turnId())) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "mode_paused");
+        }
+        if (changesState(name) && !auditWritable.getAsBoolean()) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", FastTools.AUDIT_REFUSED);
+        }
+
+        JSONObject args;
+        try {
+            args = (argsJson == null || argsJson.isBlank()) ? new JSONObject() : new JSONObject(argsJson);
+        } catch (JSONException e) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "arguments are not a JSON object");
+        }
+
+        try {
+            return switch (name) {
+                case "screen_wake" -> handleScreenWake(ctx, args);
+                case "screen_sleep" -> handleScreenSleep(ctx, args);
+                case "screen_keep_awake" -> handleKeepAwake(ctx, args);
+                case "screen_release_keep_awake" -> handleReleaseKeepAwake(ctx, args);
+                case "screen_brightness" -> handleBrightness(ctx, args);
+                case "screen_auto_brightness" -> handleAutoBrightness(ctx, args);
+                case "screen_timeout" -> handleScreenTimeout(ctx, args);
+                case "undo_last" -> handleUndoLast(ctx, args);
+                case "undo_count" -> handleUndoCount(ctx, args);
+                case "timer_set" -> handleTimerSet(args);
+                case "timer_alarm" -> handleTimerAlarm(args);
+                case "timer_cancel" -> handleTimerCancel(args);
+                case "timer_list" -> handleTimerList(args);
+                case "stopwatch" -> handleStopwatch(args);
+                case "memory_save" -> handleMemorySave(ctx, args);
+                case "memory_lookup" -> handleMemoryLookup(ctx, args);
+                case "memory_forget" -> handleMemoryForget(args);
+                case "memory_forget_last" -> handleMemoryForgetLast(args);
+                case "notifications_read" -> handleNotificationsRead(ctx, args);
+                case "notifications_reply" -> handleNotificationsReply(ctx, args);
+                case "mode_set" -> handleModeSet(ctx, args);
+                default -> FastTools.Result.of(FastTools.Status.FAILED, "detail", "unknown M2 tool");
+            };
+        } catch (BadArgs e) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", e.getMessage());
+        }
+    }
+
+    // ---- ScreenControl ----
+
+    private FastTools.Result handleScreenWake(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args);
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        ScreenControl.Outcome out = screenControl.wake(ctx.turnId());
+        return FastTools.Result.of(out.status(), "detail", out.detail());
+    }
+
+    private FastTools.Result handleScreenSleep(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args);
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        ScreenControl.Outcome out = screenControl.sleep(ctx.turnId());
+        return FastTools.Result.of(out.status(), "detail", out.detail());
+    }
+
+    private FastTools.Result handleKeepAwake(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "duration_ms", "reason");
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        long dur = args.has("duration_ms") ? requireLong(args, "duration_ms") : ScreenControl.DEFAULT_KEEP_AWAKE_MS;
+        String reason = args.optString("reason", "owner request");
+        ScreenControl.Outcome out = screenControl.keepAwake(ctx.turnId(), dur, reason);
+        return FastTools.Result.of(out.status(), "detail", out.detail(),
+                "revert_token", out.revertToken() == null ? "" : out.revertToken());
+    }
+
+    private FastTools.Result handleReleaseKeepAwake(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "reason");
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        ScreenControl.Outcome out = screenControl.releaseKeepAwake(ctx.turnId(), args.optString("reason", "owner request"));
+        return FastTools.Result.of(out.status(), "detail", out.detail());
+    }
+
+    private FastTools.Result handleBrightness(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "percent", "temporary_duration_ms");
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        int percent = requireInt(args, "percent");
+        long tempMs = args.has("temporary_duration_ms") ? requireLong(args, "temporary_duration_ms") : 0L;
+        ScreenControl.Outcome out = screenControl.setBrightnessPercent(ctx.turnId(), percent, tempMs);
+        if (out.status() == FastTools.Status.VERIFIED && undoJournal != null && out.previousState() != null
+                && out.previousState().brightnessLevel() != null && out.previousState().autoBrightness() != null) {
+            int appliedLevel = Math.max(0, Math.min(255, (int) Math.round(percent * 255.0 / 100.0)));
+            undoJournal.record(ctx.turnId(), ReversibleSetting.brightness(
+                    out.previousState().autoBrightness(),
+                    out.previousState().brightnessLevel(),
+                    false,
+                    appliedLevel));
+        }
+        return FastTools.Result.of(out.status(), "detail", out.detail(), "percent", percent);
+    }
+
+    private FastTools.Result handleAutoBrightness(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "enabled");
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        boolean enabled = requireBool(args, "enabled");
+        ScreenControl.Outcome out = screenControl.setAutoBrightness(ctx.turnId(), enabled);
+        if (out.status() == FastTools.Status.VERIFIED && undoJournal != null && out.previousState() != null
+                && out.previousState().brightnessLevel() != null && out.previousState().autoBrightness() != null) {
+            int level = out.previousState().brightnessLevel();
+            undoJournal.record(ctx.turnId(), ReversibleSetting.brightness(
+                    out.previousState().autoBrightness(), level, enabled, level));
+        }
+        return FastTools.Result.of(out.status(), "detail", out.detail(), "enabled", enabled);
+    }
+
+    private FastTools.Result handleScreenTimeout(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "timeout_ms");
+        if (screenControl == null) {
+            return unavailable("screen");
+        }
+        long timeoutMs = requireLong(args, "timeout_ms");
+        ScreenControl.Outcome out = screenControl.setScreenTimeoutMs(ctx.turnId(), timeoutMs);
+        return FastTools.Result.of(out.status(), "detail", out.detail(), "timeout_ms", timeoutMs);
+    }
+
+    // ---- UndoJournal ----
+
+    private FastTools.Result handleUndoLast(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args);
+        if (undoJournal == null || settingsPlatform == null) {
+            return unavailable("undo");
+        }
+        UndoJournal.Outcome out = undoJournal.undoLast(ctx.turnId(), settingsPlatform);
+        return FastTools.Result.of(out.status, "detail", out.detail);
+    }
+
+    private FastTools.Result handleUndoCount(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "count");
+        if (undoJournal == null || settingsPlatform == null) {
+            return unavailable("undo");
+        }
+        int count = requireInt(args, "count");
+        List<UndoJournal.Outcome> outcomes = undoJournal.undoCount(ctx.turnId(), count, settingsPlatform);
+        if (outcomes.isEmpty()) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", UndoJournal.NOTHING_TO_UNDO);
+        }
+        FastTools.Status worst = FastTools.Status.VERIFIED;
+        JSONArray details = new JSONArray();
+        for (UndoJournal.Outcome o : outcomes) {
+            details.put(o.status + ": " + o.detail);
+            if (o.status == FastTools.Status.FAILED) {
+                worst = FastTools.Status.FAILED;
+            } else if (o.status == FastTools.Status.UNVERIFIED && worst == FastTools.Status.VERIFIED) {
+                worst = FastTools.Status.UNVERIFIED;
+            }
+        }
+        return FastTools.Result.of(worst, "undone", outcomes.size(), "details", details);
+    }
+
+    // ---- TimerScheduler & Stopwatch ----
+
+    private FastTools.Result handleTimerSet(JSONObject args) throws BadArgs {
+        allowOnly(args, "duration_ms", "label");
+        if (timerScheduler == null) {
+            return unavailable("timer");
+        }
+        long durationMs = requireLong(args, "duration_ms");
+        String label = args.optString("label", "");
+        TimerScheduler.Result r = timerScheduler.setTimer(durationMs, label);
+        if (!r.ok) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", r.reason);
+        }
+        TimerEntry e = timerScheduler.get(r.id);
+        return FastTools.Result.of(FastTools.Status.VERIFIED,
+                "id", r.id,
+                "fire_at_ms", e == null ? 0L : e.triggerAtWallMs,
+                "label", e == null ? label : e.label);
+    }
+
+    private FastTools.Result handleTimerAlarm(JSONObject args) throws BadArgs {
+        allowOnly(args, "at_wall_ms", "label");
+        if (timerScheduler == null) {
+            return unavailable("timer");
+        }
+        long atWallMs = requireLong(args, "at_wall_ms");
+        String label = args.optString("label", "");
+        TimerScheduler.Result r = timerScheduler.setAlarm(atWallMs, label);
+        if (!r.ok) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", r.reason);
+        }
+        TimerEntry e = timerScheduler.get(r.id);
+        return FastTools.Result.of(FastTools.Status.VERIFIED,
+                "id", r.id,
+                "fire_at_ms", e == null ? atWallMs : e.triggerAtWallMs,
+                "label", e == null ? label : e.label);
+    }
+
+    private FastTools.Result handleTimerCancel(JSONObject args) throws BadArgs {
+        allowOnly(args, "id");
+        if (timerScheduler == null) {
+            return unavailable("timer");
+        }
+        String id = requireNonBlank(args, "id");
+        TimerScheduler.Result r = timerScheduler.cancel(id);
+        if (!r.ok) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", r.reason);
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "id", id, "detail", "cancelled");
+    }
+
+    private FastTools.Result handleTimerList(JSONObject args) throws BadArgs {
+        allowOnly(args);
+        if (timerScheduler == null) {
+            return unavailable("timer");
+        }
+        JSONArray arr = new JSONArray();
+        for (TimerEntry e : timerScheduler.listOwner()) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("id", e.id);
+                o.put("kind", e.kind.name());
+                o.put("label", e.label);
+                o.put("fire_at_ms", e.triggerAtWallMs);
+                arr.put(o);
+            } catch (JSONException ex) {
+                throw new IllegalStateException(ex);
+            }
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "count", arr.length(), "timers", arr);
+    }
+
+    private FastTools.Result handleStopwatch(JSONObject args) throws BadArgs {
+        allowOnly(args, "action");
+        if (timerScheduler == null) {
+            return unavailable("timer");
+        }
+        Stopwatch sw = timerScheduler.stopwatch();
+        String act = requireNonBlank(args, "action").toLowerCase(Locale.ROOT);
+        return switch (act) {
+            case "start" -> sw.start()
+                    ? FastTools.Result.of(FastTools.Status.VERIFIED, "state", sw.state().name(), "elapsed_ms", sw.elapsedMs())
+                    : FastTools.Result.of(FastTools.Status.FAILED, "detail", "stopwatch cannot start");
+            case "pause" -> sw.pause()
+                    ? FastTools.Result.of(FastTools.Status.VERIFIED, "state", sw.state().name(), "elapsed_ms", sw.elapsedMs())
+                    : FastTools.Result.of(FastTools.Status.FAILED, "detail", "stopwatch not running");
+            case "resume" -> sw.resume()
+                    ? FastTools.Result.of(FastTools.Status.VERIFIED, "state", sw.state().name(), "elapsed_ms", sw.elapsedMs())
+                    : FastTools.Result.of(FastTools.Status.FAILED, "detail", "stopwatch not paused");
+            case "lap" -> {
+                long lapMs = sw.lap();
+                yield lapMs >= 0
+                        ? FastTools.Result.of(FastTools.Status.VERIFIED, "lap_ms", lapMs, "laps", sw.laps().size())
+                        : FastTools.Result.of(FastTools.Status.FAILED, "detail", "stopwatch not running or lap cap reached");
+            }
+            case "reset" -> {
+                sw.reset();
+                yield FastTools.Result.of(FastTools.Status.VERIFIED, "state", sw.state().name(), "elapsed_ms", 0L);
+            }
+            case "read" -> FastTools.Result.of(FastTools.Status.VERIFIED,
+                    "state", sw.state().name(), "elapsed_ms", sw.elapsedMs(), "laps", sw.laps().size());
+            default -> throw new BadArgs("action must be start, pause, resume, lap, reset, or read");
+        };
+    }
+
+    // ---- OwnerMemory ----
+
+    private FastTools.Result handleMemorySave(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "fact");
+        if (ownerMemory == null) {
+            return unavailable("memory");
+        }
+        String fact = requireNonBlank(args, "fact");
+        OwnerMemory.Origin origin = ctx.memoryOrigin() == null ? OwnerMemory.Origin.SESSION : ctx.memoryOrigin();
+        OwnerMemory.WriteResult res = ownerMemory.ownerWrite(
+                fact, ctx.turnId(), origin, ctx.offTheRecord(), false,
+                origin == OwnerMemory.Origin.OWNER_TURN, false);
+        if (!res.stored) {
+            return FastTools.Result.of(FastTools.Status.FAILED,
+                    "detail", res.refusal == null ? "refused" : res.refusal.name());
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED,
+                "id", res.item.id(),
+                "read_back", res.readBack == null ? "" : res.readBack);
+    }
+
+    private FastTools.Result handleMemoryLookup(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "query");
+        if (ownerMemory == null) {
+            return unavailable("memory");
+        }
+        String query = args.optString("query", "");
+        List<String> facts = ownerMemory.ownerLookup(query, ctx.turnId());
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "count", facts.size(), "facts", new JSONArray(facts));
+    }
+
+    private FastTools.Result handleMemoryForget(JSONObject args) throws BadArgs {
+        allowOnly(args, "id");
+        if (ownerMemory == null) {
+            return unavailable("memory");
+        }
+        String id = requireNonBlank(args, "id");
+        boolean removed = ownerMemory.forget(id, "owner_tool");
+        return removed
+                ? FastTools.Result.of(FastTools.Status.VERIFIED, "id", id, "detail", "forgotten")
+                : FastTools.Result.of(FastTools.Status.FAILED, "detail", "not found");
+    }
+
+    private FastTools.Result handleMemoryForgetLast(JSONObject args) throws BadArgs {
+        allowOnly(args);
+        if (ownerMemory == null) {
+            return unavailable("memory");
+        }
+        var removed = ownerMemory.forgetLast("owner_tool");
+        return removed != null
+                ? FastTools.Result.of(FastTools.Status.VERIFIED, "id", removed.id(), "detail", "forgotten")
+                : FastTools.Result.of(FastTools.Status.FAILED, "detail", "memory empty");
+    }
+
+    // ---- Notifications (M2-INJ-01 & M2-REPLY-01) ----
+
+    private FastTools.Result handleNotificationsRead(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "filter");
+        if (notificationReader == null) {
+            return unavailable("notifications");
+        }
+        String filter = args.has("filter") && !args.isNull("filter") ? args.optString("filter", "") : null;
+        NotificationReader.ReadResult r = notificationReader.readNotifications(
+                ctx.turnId(), ctx.deviceLocked(), ctx.lockedPrivateReadPresent(), filter);
+        return FastTools.Result.of(r.status(),
+                "active_count", r.activeCount(),
+                "withheld_locked", r.contentWithheldLocked(),
+                "framed_data", r.framedData(),
+                "spoken_text", r.spokenText(),
+                "detail", r.detail());
+    }
+
+    private FastTools.Result handleNotificationsReply(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "sender", "body");
+        if (notificationReplier == null || trustedPath == null) {
+            return unavailable("notifications_reply");
+        }
+        String sender = requireNonBlank(args, "sender");
+        String body = requireNonBlank(args, "body");
+        NotificationReplier.ReplyResult r = notificationReplier.replyToSender(
+                ctx.turnId(), ctx.callingUid(), sender, body, trustedPath);
+        FastTools.Status status = switch (r.status()) {
+            case VERIFIED -> FastTools.Status.VERIFIED;
+            case UNVERIFIED -> FastTools.Status.UNVERIFIED;
+            default -> FastTools.Status.FAILED;
+        };
+        return FastTools.Result.of(status,
+                "trusted_path_status", r.status().name(),
+                "detail", r.detail());
+    }
+
+    // ---- Agent Mode (decision 20) ----
+
+    private FastTools.Result handleModeSet(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "mode");
+        if (modeController == null) {
+            return unavailable("mode");
+        }
+        AgentMode target = AgentMode.fromWire(requireNonBlank(args, "mode"));
+        if (target == null) {
+            throw new BadArgs("mode must be full, quiet, or paused");
+        }
+        // Origin comes strictly from actuator-owned CallContext (default SESSION_TOOL -> refused).
+        ModeSource source = ctx.modeSource() == null ? ModeSource.SESSION_TOOL : ctx.modeSource();
+        ModeController.TransitionResult tr = modeController.requestModeChange(target, source, ctx.deviceLocked());
+        if (!tr.allowed()) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", tr.reason(), "mode", tr.from().wireValue());
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "mode", tr.to().wireValue(), "detail", tr.reason());
+    }
+
+    // ---- Helpers ----
+
+    private static FastTools.Result unavailable(String subsystem) {
+        return FastTools.Result.of(FastTools.Status.FAILED, "detail", subsystem + " subsystem unavailable");
+    }
+
+    private static void allowOnly(JSONObject args, String... allowed) throws BadArgs {
+        Set<String> ok = Set.of(allowed);
+        Iterator<String> it = args.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (!ok.contains(k)) {
+                throw new BadArgs("unknown argument: " + k);
+            }
+        }
+    }
+
+    private static String requireNonBlank(JSONObject args, String key) throws BadArgs {
+        if (!args.has(key) || args.isNull(key)) {
+            throw new BadArgs("missing required argument: " + key);
+        }
+        Object v = args.opt(key);
+        if (!(v instanceof String s) || s.isBlank()) {
+            throw new BadArgs(key + " must be a non-empty string");
+        }
+        return s;
+    }
+
+    private static int requireInt(JSONObject args, String key) throws BadArgs {
+        if (!args.has(key) || args.isNull(key)) {
+            throw new BadArgs("missing required argument: " + key);
+        }
+        Object v = args.opt(key);
+        if (v instanceof Integer i) {
+            return i;
+        }
+        if (v instanceof Long l && l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
+            return l.intValue();
+        }
+        throw new BadArgs(key + " must be an integer");
+    }
+
+    private static long requireLong(JSONObject args, String key) throws BadArgs {
+        if (!args.has(key) || args.isNull(key)) {
+            throw new BadArgs("missing required argument: " + key);
+        }
+        Object v = args.opt(key);
+        if (v instanceof Integer i) {
+            return i.longValue();
+        }
+        if (v instanceof Long l) {
+            return l;
+        }
+        throw new BadArgs(key + " must be an integer");
+    }
+
+    private static boolean requireBool(JSONObject args, String key) throws BadArgs {
+        if (!args.has(key) || args.isNull(key)) {
+            throw new BadArgs("missing required argument: " + key);
+        }
+        Object v = args.opt(key);
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        throw new BadArgs(key + " must be a boolean");
+    }
+
+    private static final class BadArgs extends Exception {
+        BadArgs(String message) {
+            super(message);
+        }
+    }
+}
