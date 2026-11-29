@@ -8,13 +8,17 @@ import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.mode.ModeController;
 import com.vos.actuator.mode.ModeSource;
 import com.vos.actuator.screen.ScreenControl;
+import com.vos.actuator.sensors.CameraLookController;
+import com.vos.actuator.sensors.TypedDataQueryEngine;
 import com.vos.actuator.timer.Stopwatch;
 import com.vos.actuator.timer.TimerEntry;
 import com.vos.actuator.timer.TimerScheduler;
+import com.vos.actuator.tools.Scratchpad;
 import com.vos.actuator.trust.TrustedPath;
 import com.vos.actuator.undo.ReversibleSetting;
 import com.vos.actuator.undo.SettingsPlatform;
 import com.vos.actuator.undo.UndoJournal;
+import com.vos.vtb.VtbRegistry;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -46,13 +50,17 @@ import org.json.JSONObject;
  * </ul>
  */
 public final class M2ToolBridge {
-    /** Read-only M2 tools (do not show acting indicator for state mutations). */
+    /** Read-only M2..M5 tools (do not show acting indicator for state mutations). */
     public static final Set<String> READ_TOOLS = Set.of(
             "timer_list",
             "memory_lookup",
-            "notifications_read");
+            "notifications_read",
+            "scratchpad_read",
+            "device_query",
+            "camera_look",
+            "vtb_list");
 
-    /** State-changing M2 tools. */
+    /** State-changing M2..M5 tools. */
     public static final Set<String> STATE_TOOLS = Set.of(
             "screen_wake",
             "screen_sleep",
@@ -71,7 +79,19 @@ public final class M2ToolBridge {
             "memory_forget",
             "memory_forget_last",
             "notifications_reply",
-            "mode_set");
+            "mode_set",
+            "scratchpad_write",
+            "scratchpad_clear",
+            "vtb_invoke");
+
+    /** Optional M3/M5 actuator modules wired into the same mode/lock/audit bridge. */
+    public record ExtendedModules(
+            Scratchpad scratchpad,
+            TypedDataQueryEngine queryEngine,
+            CameraLookController cameraLook,
+            VtbRuntimeBridge vtbBridge) {
+        public static final ExtendedModules EMPTY = new ExtendedModules(null, null, null, null);
+    }
 
     /** Context describing the actuator-verified caller invoking the tool (never parsed from session args). */
     public record CallContext(
@@ -108,6 +128,7 @@ public final class M2ToolBridge {
     private final TrustedPath trustedPath;
     private final BooleanSupplier auditWritable;
     private final LockedCommandGate lockedCommandGate;
+    private volatile ExtendedModules extended = ExtendedModules.EMPTY;
 
     public M2ToolBridge(
             ModeController modeController,
@@ -159,6 +180,12 @@ public final class M2ToolBridge {
         this.lockedCommandGate = lockedCommandGate == null
                 ? new LockedCommandGate(fields -> { })
                 : lockedCommandGate;
+    }
+
+    /** Attaches optional M3/M5 modules (scratchpad, typed queries, camera look, VTB) to this bridge. */
+    public M2ToolBridge withExtendedModules(ExtendedModules modules) {
+        this.extended = modules == null ? ExtendedModules.EMPTY : modules;
+        return this;
     }
 
     public static boolean knows(String name) {
@@ -231,6 +258,13 @@ public final class M2ToolBridge {
                 case "notifications_read" -> handleNotificationsRead(ctx, args, enforcedReadScope);
                 case "notifications_reply" -> handleNotificationsReply(ctx, args);
                 case "mode_set" -> handleModeSet(ctx, args);
+                case "scratchpad_write" -> handleScratchpadWrite(args);
+                case "scratchpad_read" -> handleScratchpadRead(args);
+                case "scratchpad_clear" -> handleScratchpadClear(args);
+                case "device_query" -> handleDeviceQuery(args);
+                case "camera_look" -> handleCameraLook(ctx, args);
+                case "vtb_list" -> handleVtbList(args);
+                case "vtb_invoke" -> handleVtbInvoke(ctx, args);
                 default -> FastTools.Result.of(FastTools.Status.FAILED, "detail", "unknown M2 tool");
             };
         } catch (BadArgs e) {
@@ -600,6 +634,153 @@ public final class M2ToolBridge {
             return FastTools.Result.of(FastTools.Status.FAILED, "detail", tr.reason(), "mode", tr.from().wireValue());
         }
         return FastTools.Result.of(FastTools.Status.VERIFIED, "mode", tr.to().wireValue(), "detail", tr.reason());
+    }
+
+    // ---- M3 Scratchpad (M3-TOOL-01 #172) ----
+
+    private FastTools.Result handleScratchpadWrite(JSONObject args) throws BadArgs {
+        allowOnly(args, "goal_id", "kind", "text");
+        Scratchpad sp = extended.scratchpad();
+        if (sp == null) {
+            return unavailable("scratchpad");
+        }
+        String goalId = requireNonBlank(args, "goal_id");
+        String kind = args.optString("kind", "note");
+        String text = requireNonBlank(args, "text");
+        Scratchpad.WriteResult r = sp.write(goalId, kind, text);
+        if (!r.ok()) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", r.detail(), "status", r.status().name());
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED,
+                "note_id", r.note().noteId(),
+                "redactions", r.redactions(),
+                "evicted", r.evicted());
+    }
+
+    private FastTools.Result handleScratchpadRead(JSONObject args) throws BadArgs {
+        allowOnly(args, "goal_id");
+        Scratchpad sp = extended.scratchpad();
+        if (sp == null) {
+            return unavailable("scratchpad");
+        }
+        String goalId = requireNonBlank(args, "goal_id");
+        List<Scratchpad.Note> notes = sp.read(goalId);
+        JSONArray arr = new JSONArray();
+        for (Scratchpad.Note n : notes) {
+            try {
+                arr.put(new JSONObject()
+                        .put("id", n.noteId())
+                        .put("kind", n.kind())
+                        .put("text", n.text())
+                        .put("created_ms", n.createdMs()));
+            } catch (JSONException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "count", notes.size(), "notes", arr);
+    }
+
+    private FastTools.Result handleScratchpadClear(JSONObject args) throws BadArgs {
+        allowOnly(args, "goal_id");
+        Scratchpad sp = extended.scratchpad();
+        if (sp == null) {
+            return unavailable("scratchpad");
+        }
+        int removed = sp.clear(requireNonBlank(args, "goal_id"));
+        if (removed < 0) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "scratchpad clear refused");
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "removed", removed);
+    }
+
+    // ---- M5 Typed Device & Data Queries (M5-QUERY-01 #110) ----
+
+    private FastTools.Result handleDeviceQuery(JSONObject args) throws BadArgs {
+        allowOnly(args, "kind", "from_ms", "to_ms", "since_ms");
+        TypedDataQueryEngine engine = extended.queryEngine();
+        if (engine == null) {
+            return unavailable("device_query");
+        }
+        String kind = requireNonBlank(args, "kind").trim().toLowerCase(Locale.ROOT);
+        TypedDataQueryEngine.QueryResult r = switch (kind) {
+            case "bluetooth_state" -> engine.queryBluetoothState();
+            case "storage_free" -> engine.queryStorageFree();
+            case "photos_count" -> engine.queryPhotosCount(requireLong(args, "from_ms"), requireLong(args, "to_ms"));
+            case "installed_apps" -> engine.queryInstalledAppsSince(requireLong(args, "since_ms"));
+            case "sms_count" -> engine.querySmsCountUnsupported();
+            default -> throw new BadArgs("unknown query kind: " + kind);
+        };
+        FastTools.Status st = r.status() == TypedDataQueryEngine.Status.VERIFIED
+                ? FastTools.Status.VERIFIED
+                : FastTools.Status.FAILED;
+        return FastTools.Result.of(st,
+                "query_status", r.status().name(),
+                "answer", r.plainAnswer(),
+                "data", r.data(),
+                "rung7_steps", r.rung7Steps(),
+                "cloud_images", r.cloudImages());
+    }
+
+    // ---- M5 Ephemeral Camera Look (M5-CAM-01 #108) ----
+
+    private FastTools.Result handleCameraLook(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "mode", "target_object");
+        CameraLookController cam = extended.cameraLook();
+        if (cam == null) {
+            return unavailable("camera_look");
+        }
+        String modeStr = requireNonBlank(args, "mode").trim().toUpperCase(Locale.ROOT);
+        CameraLookController.Mode mode;
+        try {
+            mode = CameraLookController.Mode.valueOf(modeStr);
+        } catch (IllegalArgumentException e) {
+            throw new BadArgs("mode must be read, describe, find, or guide_framing");
+        }
+        String target = args.has("target_object") && !args.isNull("target_object")
+                ? args.optString("target_object", "") : null;
+        CameraLookController.LookResult r = cam.look(ctx.turnId(), mode, target);
+        FastTools.Status st = r.status() == CameraLookController.Status.VERIFIED
+                ? FastTools.Status.VERIFIED
+                : FastTools.Status.FAILED;
+        return FastTools.Result.of(st,
+                "camera_status", r.status().name(),
+                "answer", r.answer(),
+                "frame_kept", r.frameKept(),
+                "record_note", r.recordNote());
+    }
+
+    // ---- M5 VOS Tool Bus (VTB v0, #6) ----
+
+    private FastTools.Result handleVtbList(JSONObject args) throws BadArgs {
+        allowOnly(args);
+        VtbRuntimeBridge vtb = extended.vtbBridge();
+        if (vtb == null) {
+            return unavailable("vtb");
+        }
+        List<VtbRegistry.RegisteredTool> tools = vtb.listTools();
+        JSONArray arr = new JSONArray();
+        for (VtbRegistry.RegisteredTool t : tools) {
+            try {
+                arr.put(new JSONObject()
+                        .put("tool_id", t.toolId())
+                        .put("provider", t.providerPackage())
+                        .put("effective_class", t.effectiveClass().wireName()));
+            } catch (JSONException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        return FastTools.Result.of(FastTools.Status.VERIFIED, "count", tools.size(), "tools", arr);
+    }
+
+    private FastTools.Result handleVtbInvoke(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "tool_id", "args");
+        VtbRuntimeBridge vtb = extended.vtbBridge();
+        if (vtb == null) {
+            return unavailable("vtb");
+        }
+        String toolId = requireNonBlank(args, "tool_id");
+        String toolArgs = args.has("args") && !args.isNull("args") ? args.opt("args").toString() : "{}";
+        return vtb.invokeTool(ctx.turnId(), toolId, toolArgs);
     }
 
     // ---- Helpers ----

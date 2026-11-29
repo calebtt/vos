@@ -5,6 +5,8 @@ import android.app.KeyguardManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy;
+import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
 import com.vos.actuator.comms.NotificationReader;
 import com.vos.actuator.locked.LockedCommandGate;
 import com.vos.actuator.locked.WakeRoutePolicy;
@@ -13,12 +15,15 @@ import com.vos.actuator.memory.OwnerMemory;
 import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.mode.ModeController;
 import com.vos.actuator.screen.ScreenControl;
+import com.vos.actuator.teach.SkillLibrary;
+import com.vos.actuator.tools.Scratchpad;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.ui.AppMemory;
 import com.vos.actuator.ui.ScreenSettler;
 import com.vos.actuator.ui.UiAgentBridge;
 import com.vos.actuator.ui.UiSafetyGate;
 import com.vos.actuator.undo.UndoJournal;
+import com.vos.actuator.update.OtaChannelPolicy;
 import com.vos.actuator.vault.ActuatorKeystoreKeys;
 import com.vos.actuator.vault.AesGcmVaultSealer;
 import com.vos.actuator.vault.OwnerVault;
@@ -157,6 +162,12 @@ public final class ActuatorApp extends Application {
     private NotificationReader notificationReader;
     private LockedCommandGate lockedCommandGate;
     private WakeRoutePolicy wakeRoutePolicy;
+    private Scratchpad scratchpad;
+    private VtbRuntimeBridge vtbRuntimeBridge;
+    private SkillLibrary skillLibrary;
+    private ScreenReaderCoexistencePolicy screenReaderPolicy;
+    private PlaybackCaptureRingBuffer playbackCaptureRingBuffer;
+    private OtaChannelPolicy otaChannelPolicy;
     private M2ToolBridge m2ToolBridge;
     private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
@@ -303,7 +314,72 @@ public final class ActuatorApp extends Application {
         return wakeRoutePolicy;
     }
 
-    /** Unified M2 tool bridge dispatched by {@link TurnService} and {@link TypedChat}. */
+    /** Actuator-local multi-step scratchpad in CE storage (M3-TOOL-01 #172). */
+    public synchronized Scratchpad scratchpad() {
+        if (scratchpad == null) {
+            scratchpad = new Scratchpad(
+                    getFilesDir(),
+                    System::currentTimeMillis,
+                    audit::writable,
+                    line -> audit.record(line),
+                    java.util.List::of,
+                    Scratchpad.Limits.DEFAULT);
+        }
+        return scratchpad;
+    }
+
+    /** VOS Tool Bus (VTB v0) runtime bridge (M5-VTB-01..08, M5-TEAM-01). */
+    public synchronized VtbRuntimeBridge vtbRuntimeBridge() {
+        if (vtbRuntimeBridge == null) {
+            vtbRuntimeBridge = new VtbRuntimeBridge(
+                    modeController,
+                    audit::writable,
+                    line -> audit.record(line),
+                    System::currentTimeMillis,
+                    null,
+                    null,
+                    null,
+                    null);
+        }
+        return vtbRuntimeBridge;
+    }
+
+    /** Persisted teach-by-demonstration skill library (M3-TEACH-01, decision 44). */
+    public synchronized SkillLibrary skillLibrary() {
+        if (skillLibrary == null) {
+            skillLibrary = new SkillLibrary(
+                    new File(getFilesDir(), "teach/skills.json"),
+                    line -> audit.record(line));
+        }
+        return skillLibrary;
+    }
+
+    /** Screen-reader coexistence policy (M6-A11Y-01 #220). */
+    public synchronized ScreenReaderCoexistencePolicy screenReaderPolicy() {
+        if (screenReaderPolicy == null) {
+            screenReaderPolicy = new ScreenReaderCoexistencePolicy(line -> audit.record(line));
+        }
+        return screenReaderPolicy;
+    }
+
+    /** RAM-only 30s playback capture ring buffer & loopback egress guard (M4-AUD-04/05). */
+    public synchronized PlaybackCaptureRingBuffer playbackCaptureRingBuffer() {
+        if (playbackCaptureRingBuffer == null) {
+            playbackCaptureRingBuffer = new PlaybackCaptureRingBuffer(line -> audit.record(line));
+        }
+        return playbackCaptureRingBuffer;
+    }
+
+    /** VOS OTA update channel & 3-build no-wipe rollback policy (M4-IMG-03/04, decision 41). */
+    public synchronized OtaChannelPolicy otaChannelPolicy() {
+        if (otaChannelPolicy == null) {
+            otaChannelPolicy = new OtaChannelPolicy(
+                    "vos-release-v1", line -> audit.record(line), System::currentTimeMillis);
+        }
+        return otaChannelPolicy;
+    }
+
+    /** Unified M2..M5 tool bridge dispatched by {@link TurnService} and {@link TypedChat}. */
     synchronized M2ToolBridge m2ToolBridge() {
         if (m2ToolBridge == null) {
             if (settingsPlatform == null) {
@@ -320,7 +396,9 @@ public final class ActuatorApp extends Application {
                     null,
                     null,
                     audit::writable,
-                    lockedCommandGate());
+                    lockedCommandGate())
+                    .withExtendedModules(new M2ToolBridge.ExtendedModules(
+                            scratchpad(), null, null, vtbRuntimeBridge()));
         }
         return m2ToolBridge;
     }
