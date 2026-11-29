@@ -44,6 +44,11 @@ public final class HandsService extends AccessibilityService {
     private long touchDownEventTimeMs = -1L;
     private boolean touchEscalatedForGesture;
 
+    /** Minimum interval between paced takeScreenshot calls (S-10 #20 rate-limit guard). */
+    static final long DEFAULT_SCREENSHOT_COOLDOWN_MS = 1_000L;
+    static final int ERROR_PACED_COOLDOWN = -3;
+    private long lastScreenshotUptimeMs = Long.MIN_VALUE;
+
     /** Metadata-only result of one S-10 AccessibilityService.takeScreenshot probe (never retains pixels). */
     public record ScreenshotProbeResult(
             boolean ok,
@@ -216,6 +221,15 @@ public final class HandsService extends AccessibilityService {
         if (action == MotionEvent.ACTION_DOWN) {
             touchDownEventTimeMs = event.getEventTime();
             touchEscalatedForGesture = false;
+            try {
+                InputDevice dev = event.getDevice();
+                String desc = dev == null ? "" : dev.getDescriptor();
+                boolean virtual = dev != null && dev.isVirtual();
+                ((ActuatorApp) getApplication()).ownerPresence()
+                        .onTouchEvent(event.getDeviceId(), desc, virtual, "a11y_observed");
+            } catch (RuntimeException e) {
+                Log.w(TAG, "S-09 OwnerPresence touch forwarding failed: " + e.getClass().getSimpleName());
+            }
             return;
         }
         if (touchEscalatedForGesture) {
@@ -247,6 +261,39 @@ public final class HandsService extends AccessibilityService {
     }
 
     /**
+     * Pure-JVM testable S-10 rate-limit pacer: returns remaining cooldown milliseconds ({@code 0}
+     * when a new {@code takeScreenshot} call is permitted).
+     */
+    static long screenshotCooldownRemainingMs(long nowUptimeMs, long lastShotUptimeMs, long cooldownMs) {
+        if (cooldownMs <= 0L || lastShotUptimeMs == Long.MIN_VALUE) {
+            return 0L;
+        }
+        long elapsed = nowUptimeMs - lastShotUptimeMs;
+        if (elapsed < 0L) {
+            return 0L;
+        }
+        return elapsed >= cooldownMs ? 0L : (cooldownMs - elapsed);
+    }
+
+    /**
+     * Paced S-10 wrapper around {@link #probeTakeScreenshot(Consumer)}: enforces
+     * {@link #DEFAULT_SCREENSHOT_COOLDOWN_MS} so callers do not trip Android 15's
+     * {@code ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (3)} on back-to-back steps.
+     */
+    void probeTakeScreenshotPaced(Consumer<ScreenshotProbeResult> callback) {
+        long now = SystemClock.elapsedRealtime();
+        synchronized (this) {
+            long wait = screenshotCooldownRemainingMs(now, lastScreenshotUptimeMs, DEFAULT_SCREENSHOT_COOLDOWN_MS);
+            if (wait > 0L) {
+                callback.accept(new ScreenshotProbeResult(false, ERROR_PACED_COOLDOWN, wait, 0, 0, false));
+                return;
+            }
+            lastScreenshotUptimeMs = now;
+        }
+        probeTakeScreenshot(callback);
+    }
+
+    /**
      * S-10 (#20): invokes {@link AccessibilityService#takeScreenshot} and reports metadata only
      * (latency, dimensions, error code); immediately closes the {@link HardwareBuffer} and never
      * stores or transmits pixels.
@@ -257,6 +304,9 @@ public final class HandsService extends AccessibilityService {
             return;
         }
         final long startMs = SystemClock.elapsedRealtime();
+        synchronized (this) {
+            lastScreenshotUptimeMs = startMs;
+        }
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
                 @Override

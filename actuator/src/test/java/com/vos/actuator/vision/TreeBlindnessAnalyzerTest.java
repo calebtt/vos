@@ -130,6 +130,41 @@ public class TreeBlindnessAnalyzerTest {
     }
 
     @Test
+    public void passiveBackgroundScrimBehindInteractiveSiblingsIsReadableWhileScrollableMapRemainsBlind() {
+        TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(e -> { });
+
+        // Launcher-style passive full-screen wallpaper/scrim sibling behind interactive app icons -> READABLE
+        ScreenSnapshot launcher = snap("com.android.launcher3", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.launcher3")
+                        .role("view").build(),
+                UiNode.builder("scrim", new UiRect(0, 0, 1080, 2400)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("view").build(),
+                UiNode.builder("icon1", new UiRect(60, 400, 260, 620)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Clock").clickable(true).build(),
+                UiNode.builder("icon2", new UiRect(300, 400, 500, 620)).parentId("root")
+                        .windowPkg("com.android.launcher3").role("button").text("Files").clickable(true).build()));
+        Classification cLauncher = analyzer.analyze(launcher, false);
+        assertFalse("passive background scrim behind >=2 interactive sibling icons must be READABLE",
+                cLauncher.blind());
+        assertEquals(Cause.READABLE, cLauncher.cause());
+
+        // Scrollable MapView canvas even with 2 floating overlay chips on top -> STILL BLIND!
+        ScreenSnapshot mapWithChips = snap("com.google.android.apps.maps", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.google.android.apps.maps")
+                        .role("view").build(),
+                UiNode.builder("map_view", new UiRect(0, 200, 1080, 2200)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("view").scrollable(true).build(),
+                UiNode.builder("chip1", new UiRect(40, 240, 240, 320)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("button").text("Gas").clickable(true).build(),
+                UiNode.builder("chip2", new UiRect(280, 240, 480, 320)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("button").text("Coffee").clickable(true).build()));
+        Classification cMap = analyzer.analyze(mapWithChips, false);
+        assertTrue("scrollable MapView canvas must remain MERGED_OPAQUE_CONTAINER even under floating chips",
+                cMap.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, cMap.cause());
+    }
+
+    @Test
     public void lowBlindRateDoesNotRecommendDetectorAndInvalidThresholdsFailFast() {
         TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(e -> { });
         ScreenSnapshot readable = snap("com.android.settings", 1L, List.of(

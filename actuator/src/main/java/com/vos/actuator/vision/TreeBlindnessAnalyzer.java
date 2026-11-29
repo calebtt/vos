@@ -217,11 +217,15 @@ public final class TreeBlindnessAnalyzer {
             }
         }
 
-        // Build parentId -> children adjacency to measure interactive descendants per subtree.
+        // Build parentId -> children adjacency and id -> parentId map for subtree checks.
         Map<String, List<UiNode>> childrenByParent = new HashMap<>();
+        Map<String, String> parentById = new HashMap<>();
         for (UiNode n : inWindow) {
             if (n.parentId != null && !n.parentId.isEmpty()) {
                 childrenByParent.computeIfAbsent(n.parentId, k -> new ArrayList<>()).add(n);
+                if (n.id != null && !n.id.isEmpty()) {
+                    parentById.put(n.id, n.parentId);
+                }
             }
         }
         Map<String, Integer> interactiveSubtreeCache = new HashMap<>();
@@ -239,13 +243,16 @@ public final class TreeBlindnessAnalyzer {
                 continue;
             }
             // Any node covering >= opaqueAreaRatio of the viewport with <= maxOpaqueInteractive
-            // (default 0) visible interactive descendants inside its own subtree is opaque:
-            // catches scrollable MapViews AND clickable leaf WebViews/Canvases beside toolbar
-            // controls, while normal Android decor -> content -> Button wrappers have >= 1
-            // interactive descendant and stay READABLE.
+            // (default 0) visible interactive descendants inside its own subtree is opaque, UNLESS
+            // it is a passive (!scrollable && !interactive) background/scrim sibling sitting behind
+            // >= 2 overlapping interactive controls (e.g. launcher wallpaper/drag-layer behind icons).
             int subInteractive = countInteractiveDescendants(n, childrenByParent, interactiveSubtreeCache,
                     new HashSet<>());
             if (subInteractive <= maxOpaqueInteractive) {
+                if (!n.scrollable && !n.isInteractive()
+                        && countOverlappingInteractiveSiblings(n, clipped, inWindow, parentById) >= 2) {
+                    continue;
+                }
                 foundOpaqueContainer = true;
                 if (ratio > maxOpaqueRatio) {
                     maxOpaqueRatio = ratio;
@@ -323,6 +330,47 @@ public final class TreeBlindnessAnalyzer {
         visiting.remove(node.id);
         cache.put(node.id, total);
         return total;
+    }
+
+    private static int countOverlappingInteractiveSiblings(
+            UiNode container,
+            UiRect containerClipped,
+            List<UiNode> inWindow,
+            Map<String, String> parentById) {
+        int count = 0;
+        for (UiNode other : inWindow) {
+            if (other == container || !other.isInteractive()) {
+                continue;
+            }
+            if (container.id != null && !container.id.isEmpty()
+                    && isDescendantOf(other.id, container.id, parentById)) {
+                continue;
+            }
+            UiRect overlap = containerClipped.intersect(other.bounds);
+            if (overlap != null && !overlap.isEmpty()) {
+                count++;
+                if (count >= 2) {
+                    return count;
+                }
+            }
+        }
+        return count;
+    }
+
+    private static boolean isDescendantOf(String nodeId, String ancestorId, Map<String, String> parentById) {
+        if (nodeId == null || nodeId.isEmpty() || ancestorId == null || ancestorId.isEmpty()) {
+            return false;
+        }
+        String cur = parentById.get(nodeId);
+        int hops = 0;
+        while (cur != null && hops < 64) {
+            if (ancestorId.equals(cur)) {
+                return true;
+            }
+            cur = parentById.get(cur);
+            hops++;
+        }
+        return false;
     }
 
     private static String normalizePkg(String pkg) {

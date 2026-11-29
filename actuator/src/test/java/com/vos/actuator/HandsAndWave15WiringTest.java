@@ -67,5 +67,11 @@ public class HandsAndWave15WiringTest {
         assertFalse(rateLimited.ok());
         assertEquals(5, rateLimited.errorCode());
         assertFalse(rateLimited.nonEmptyBuffer());
+
+        // S-10 cooldown pacer boundary checks
+        assertEquals(0L, HandsService.screenshotCooldownRemainingMs(1_000L, Long.MIN_VALUE, 1_000L));
+        assertEquals(750L, HandsService.screenshotCooldownRemainingMs(1_250L, 1_000L, 1_000L));
+        assertEquals(0L, HandsService.screenshotCooldownRemainingMs(2_000L, 1_000L, 1_000L));
+        assertEquals(0L, HandsService.screenshotCooldownRemainingMs(2_500L, 1_000L, 1_000L));
     }
 }
