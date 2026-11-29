@@ -1,7 +1,11 @@
 package com.vos.actuator.ui;
 
+import com.vos.actuator.flow.FlowTaintEngine;
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
+import com.vos.actuator.worklog.TakeoverController;
+import com.vos.actuator.worklog.ThermalGuard;
+import com.vos.actuator.worklog.WorkLog;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
@@ -13,12 +17,14 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -42,17 +48,62 @@ import org.json.JSONObject;
  *   <li>Follows oracle-over-confession: returns {@code VERIFIED} only when a post-action check
  *       proves the target state, {@code UNVERIFIED} on unverified dispatch, and {@code SATISFIED} on
  *       model answers.
+ *   <li>Tracks a per-turn {@link FlowTaintEngine} (bounded with the pinned scopes) so a high-risk
+ *       code observed in one app is vetoed before it is typed into another app outside
+ *       {@code task_scope.flows}. Optional {@link WorkLog}, {@link TakeoverController}, and
+ *       {@link ThermalGuard} hooks veto or record without changing the 12-argument constructor.
  * </ul>
  */
 public final class UiAgentBridge {
     private static final int MAX_TRACKED_TURNS = 16;
     private static final int MAX_FILLED_TARGETS = 32;
 
+    /** Authenticators whose OTP text is {@link FlowTaintEngine.SourceKind#AUTHENTICATOR}. */
+    private static final Set<String> AUTHENTICATOR_PACKAGES = Set.of(
+            "com.beemdevelopment.aegis",
+            "com.google.android.apps.authenticator2",
+            "com.azure.authenticator",
+            "com.authy.authy");
+
+    /** Finance packages whose OTP text is {@link FlowTaintEngine.SourceKind#FINANCE}. */
+    private static final Set<String> FINANCE_PACKAGES = Set.of(
+            "com.google.android.apps.walletnfcrel",
+            "com.paypal.android.p2pmobile",
+            "com.venmo",
+            "com.squareup.cash",
+            "com.chase.sig.android",
+            "com.infonow.bofa",
+            "com.wf.wellsfargomobile",
+            "com.fidelity.android",
+            "com.schwab.mobile",
+            "com.coinbase.android");
+
+    /** Messaging packages whose OTP text is {@link FlowTaintEngine.SourceKind#COMMS}. */
+    private static final Set<String> COMMS_PACKAGES = Set.of(
+            "com.google.android.apps.messaging",
+            "com.samsung.android.messaging",
+            "org.thoughtcrime.securesms",
+            "com.whatsapp",
+            "org.telegram.messenger",
+            "com.google.android.gm",
+            "com.vos.fixture.chat");
+
     /** Acting-indicator hook for state-changing UI calls. */
     public interface ActingHook {
         void started(String turnId);
 
         void ended(String turnId);
+    }
+
+    /**
+     * One platform thermal sample handed to {@link ThermalGuard#onStep}. {@code headroom} is
+     * {@link Float#NaN} when the platform cannot report it. A null supplier or a null sample skips
+     * the thermal check.
+     */
+    public record ThermalReading(float headroom, ThermalGuard.Status status) {
+        public ThermalReading {
+            status = status == null ? ThermalGuard.Status.NONE : status;
+        }
     }
 
     private record ObservedEpoch(long treeGen, String screenSig, ScreenSnapshot snap) { }
@@ -124,8 +175,14 @@ public final class UiAgentBridge {
     private final Consumer<Map<String, Object>> audit;
     private final ActingHook actingHook;
     private final LongSupplier clockUptimeMs;
+    private final WorkLog workLog;
+    private final TakeoverController takeover;
+    private final ThermalGuard thermal;
+    private final Supplier<ThermalReading> thermalReading;
     private final Map<String, TaskScope> pinnedScopes = new LinkedHashMap<>();
     private final Map<String, ObservedEpoch> lastObserved = new LinkedHashMap<>();
+    /** Per-turn taint engine, pinned to that turn's {@link TaskScope} and evicted with it. */
+    private final Map<String, FlowTaintEngine> flowEngines = new LinkedHashMap<>();
     private final List<FilledTarget> filledTargets = new ArrayList<>();
 
     public UiAgentBridge(UiLoopController.Platform platform, ScreenSettler settler,
@@ -133,6 +190,23 @@ public final class UiAgentBridge {
             Predicate<String> turnAuthorized, BooleanSupplier pausedMode,
             BooleanSupplier ownerPresent, BooleanSupplier auditWritable,
             Consumer<Map<String, Object>> audit, ActingHook actingHook, LongSupplier clockUptimeMs) {
+        this(platform, settler, safetyGate, vault, appMemory, turnAuthorized, pausedMode,
+                ownerPresent, auditWritable, audit, actingHook, clockUptimeMs,
+                null, null, null, null);
+    }
+
+    /**
+     * Same bridge as the 12-argument constructor, plus optional M3 guards. A null {@code workLog},
+     * {@code takeover}, {@code thermal}, or {@code thermalReading} is a no-op for that guard.
+     * Taint tracking is always on: each turn gets a {@link FlowTaintEngine} on {@link #observe}.
+     */
+    public UiAgentBridge(UiLoopController.Platform platform, ScreenSettler settler,
+            UiSafetyGate safetyGate, OwnerVault vault, AppMemory appMemory,
+            Predicate<String> turnAuthorized, BooleanSupplier pausedMode,
+            BooleanSupplier ownerPresent, BooleanSupplier auditWritable,
+            Consumer<Map<String, Object>> audit, ActingHook actingHook, LongSupplier clockUptimeMs,
+            WorkLog workLog, TakeoverController takeover, ThermalGuard thermal,
+            Supplier<ThermalReading> thermalReading) {
         this.platform = platform;
         this.settler = settler;
         this.safetyGate = safetyGate;
@@ -145,6 +219,10 @@ public final class UiAgentBridge {
         this.audit = audit;
         this.actingHook = actingHook;
         this.clockUptimeMs = clockUptimeMs;
+        this.workLog = workLog;
+        this.takeover = takeover;
+        this.thermal = thermal;
+        this.thermalReading = thermalReading;
     }
 
     /** Captures a redacted observation + vault directory for an authorized open owner turn. */
@@ -179,6 +257,8 @@ public final class UiAgentBridge {
             Set<String> allowed = new LinkedHashSet<>(scope.apps);
             allowed.removeAll(UiSafetyGate.BLOCKED_PACKAGES);
             boolean suppress = blockedSurface || allowed.isEmpty();
+            observeIntoFlow(turnId, scope, snap, blockedSurface);
+            recordObservationEntry(snap, blockedSurface);
 
             AppMemory.LookupResult hints = (appMemory == null || suppress)
                     ? null : appMemory.lookup(snap.foregroundPackage, snap.signature);
@@ -228,6 +308,14 @@ public final class UiAgentBridge {
                         "cannot widen pinned task_scope for turn");
                 return auditAndReturn(turnId, action.actId(), "VETOED", v.reason(), v.detail(), v);
             }
+            String thermalVeto = enforceThermal(turnId, action);
+            if (thermalVeto != null) {
+                return thermalVeto;
+            }
+            String takeoverVeto = enforceTakeover(turnId, action);
+            if (takeoverVeto != null) {
+                return takeoverVeto;
+            }
             ScreenSnapshot snap = platform.capture();
             if (snap == null) {
                 return auditAndReturn(turnId, action.actId(), "FAILED", "accessibility_off",
@@ -243,6 +331,10 @@ public final class UiAgentBridge {
                     ownerPresent.getAsBoolean(), pausedMode.getAsBoolean(), auditWritable.getAsBoolean());
             if (veto != null) {
                 return auditAndReturn(turnId, action.actId(), "VETOED", veto.reason(), veto.detail(), veto);
+            }
+            String taintVeto = enforceOutbound(turnId, action, snap);
+            if (taintVeto != null) {
+                return taintVeto;
             }
 
             boolean acts = action.changesState();
@@ -741,16 +833,30 @@ public final class UiAgentBridge {
         }
     }
 
-    private static <V> void putBounded(Map<String, V> map, String key, V value) {
+    private <V> void putBounded(Map<String, V> map, String key, V value) {
         map.remove(key);
         if (map.size() >= MAX_TRACKED_TURNS) {
             Iterator<String> it = map.keySet().iterator();
             if (it.hasNext()) {
-                it.next();
+                String evicted = it.next();
                 it.remove();
+                dropTurn(evicted, map);
             }
         }
         map.put(key, value);
+    }
+
+    /** Drops an evicted turn from the tracking maps other than {@code kept}, which already removed it. */
+    private void dropTurn(String turnId, Map<String, ?> kept) {
+        if (kept != pinnedScopes) {
+            pinnedScopes.remove(turnId);
+        }
+        if (kept != lastObserved) {
+            lastObserved.remove(turnId);
+        }
+        if (kept != flowEngines) {
+            flowEngines.remove(turnId);
+        }
     }
 
     /** Hashes {@code chars} directly via UTF-8 byte buffer (never allocates a plaintext String) and wipes buffers. */
@@ -796,6 +902,297 @@ public final class UiAgentBridge {
         }
     }
 
+    /**
+     * Pins a {@link FlowTaintEngine} to this turn's scope and indexes non-blocked node text.
+     * Secure windows are {@code SECURE_WINDOW}; finance, comms, and authenticator packages use
+     * those kinds; everything else is {@code APP_SCREEN} (browsers are {@code WEB_PAGE}).
+     */
+    private void observeIntoFlow(String turnId, TaskScope scope, ScreenSnapshot snap, boolean blockedSurface) {
+        FlowTaintEngine engine = flowEngines.get(turnId);
+        if (engine == null) {
+            Consumer<Map<String, Object>> sink = audit == null ? line -> { } : audit;
+            engine = new FlowTaintEngine(scope, null, null, sink);
+            putBounded(flowEngines, turnId, engine);
+        }
+        if (blockedSurface || snap == null || snap.nodes == null) {
+            return;
+        }
+        for (UiNode n : snap.nodes) {
+            if (n == null) {
+                continue;
+            }
+            String pkg = n.windowPkg == null || n.windowPkg.isBlank() ? snap.foregroundPackage : n.windowPkg;
+            if (pkg == null || pkg.isBlank() || UiSafetyGate.BLOCKED_PACKAGES.contains(pkg)) {
+                continue;
+            }
+            String text = observedNodeText(n);
+            if (text.isBlank()) {
+                continue;
+            }
+            boolean secure = nodeSecure(snap, n);
+            FlowTaintEngine.SourceKind kind = sourceKind(pkg, secure);
+            engine.recordObservation(pkg, kind, text, secure);
+            if (workLog != null && (secure || kind == FlowTaintEngine.SourceKind.AUTHENTICATOR
+                    || kind == FlowTaintEngine.SourceKind.FINANCE
+                    || kind == FlowTaintEngine.SourceKind.COMMS
+                    || kind == FlowTaintEngine.SourceKind.SECURE_WINDOW)) {
+                workLog.releaseFrom(text, pkg);
+            }
+        }
+    }
+
+    private static String observedNodeText(UiNode n) {
+        String text = n.text == null ? "" : n.text.trim();
+        String desc = n.contentDesc == null ? "" : n.contentDesc.trim();
+        if (text.isEmpty()) {
+            return desc;
+        }
+        if (desc.isEmpty() || desc.equals(text)) {
+            return text;
+        }
+        return text + "\n" + desc;
+    }
+
+    private static boolean nodeSecure(ScreenSnapshot snap, UiNode n) {
+        if (n.secureWindow || n.password || n.secretAutofillHint || n.otpHint) {
+            return true;
+        }
+        if (snap.windows == null) {
+            return false;
+        }
+        for (ScreenSnapshot.WindowInfo w : snap.windows) {
+            if (w != null && w.secure && w.windowId == n.windowId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static FlowTaintEngine.SourceKind sourceKind(String pkg, boolean secure) {
+        if (secure) {
+            return FlowTaintEngine.SourceKind.SECURE_WINDOW;
+        }
+        String p = pkg == null ? "" : pkg.toLowerCase(Locale.ROOT);
+        if (AUTHENTICATOR_PACKAGES.contains(pkg) || p.contains("authenticator") || p.contains("authy")
+                || p.contains("aegis")) {
+            return FlowTaintEngine.SourceKind.AUTHENTICATOR;
+        }
+        if (COMMS_PACKAGES.contains(pkg) || p.contains("messaging") || p.contains("sms")
+                || p.contains("signal") || p.contains("telegram") || p.contains("whatsapp")
+                || p.contains(".chat") || p.endsWith(".gm")) {
+            return FlowTaintEngine.SourceKind.COMMS;
+        }
+        if (FINANCE_PACKAGES.contains(pkg) || p.contains("bank") || p.contains("wallet")
+                || p.contains("paypal") || p.contains("venmo") || p.contains("coinbase")) {
+            return FlowTaintEngine.SourceKind.FINANCE;
+        }
+        if (UiSafetyGate.BROWSER_PACKAGES.contains(pkg)) {
+            return FlowTaintEngine.SourceKind.WEB_PAGE;
+        }
+        return FlowTaintEngine.SourceKind.APP_SCREEN;
+    }
+
+    private void recordObservationEntry(ScreenSnapshot snap, boolean blockedSurface) {
+        if (workLog == null || snap == null) {
+            return;
+        }
+        String taskId = workTaskId();
+        if (taskId == null) {
+            return;
+        }
+        String where = blockedSurface ? "[blocked]"
+                : (snap.foregroundPackage == null || snap.foregroundPackage.isBlank()
+                        ? "the screen" : snap.foregroundPackage);
+        workLog.statusNote(taskId, "Observed " + where);
+    }
+
+    /** Vetoes before any platform call when the phone is too hot to keep actuating. */
+    private String enforceThermal(String turnId, UiAction action) {
+        if (thermal == null || thermalReading == null) {
+            return null;
+        }
+        ThermalReading reading = thermalReading.get();
+        if (reading == null) {
+            return null;
+        }
+        String taskId = workTaskId();
+        if (taskId == null || taskId.isBlank()) {
+            taskId = turnId == null ? "" : turnId;
+        }
+        int step = 0;
+        if (workLog != null) {
+            WorkLog.TaskView view = workLog.task(taskId);
+            if (view != null) {
+                step = view.lastStep();
+            }
+        }
+        ThermalGuard.Decision decision = thermal.onStep(taskId, step, reading.headroom(), reading.status());
+        if (decision.action() != ThermalGuard.Action.STOP) {
+            return null;
+        }
+        String detail = decision.line() == null || decision.line().isBlank()
+                ? "thermal stop" : decision.line();
+        return auditAndReturn(turnId, action.actId(), "VETOED", "thermal_throttled", detail,
+                new UiSafetyGate.Veto("thermal_throttled", "thermal", action.actId(), detail));
+    }
+
+    /** Vetoes before any platform call when the owner has taken over or paused actuation. */
+    private String enforceTakeover(String turnId, UiAction action) {
+        if (takeover == null) {
+            return null;
+        }
+        TakeoverController.State state = takeover.state();
+        boolean blocked = state == TakeoverController.State.PAUSED
+                || state == TakeoverController.State.CANCELLED_BY_OWNER
+                || state == TakeoverController.State.AWAITING_SETTLE
+                || (state == TakeoverController.State.RUNNING && !takeover.canInject());
+        if (!blocked) {
+            return null;
+        }
+        String detail = "owner has taken over or paused actuation (" + state.name() + ")";
+        return auditAndReturn(turnId, action.actId(), "VETOED", "owner_takeover", detail,
+                new UiSafetyGate.Veto("owner_takeover", "takeover", action.actId(), detail));
+    }
+
+    /**
+     * Vetoes outbound text ({@code TYPE}, the action-space carrier for set-text, paste, search, and
+     * navigate) when the turn's {@link FlowTaintEngine} returns {@code taint_flow} or
+     * {@code scope_violation}. Browser and web sinks are evaluated as {@code network}.
+     */
+    private String enforceOutbound(String turnId, UiAction action, ScreenSnapshot snap) {
+        if (action == null) {
+            return null;
+        }
+        if (action.kind == UiAction.Kind.ACT_SEQ) {
+            for (UiAction sub : action.batch) {
+                String veto = enforceOutbound(turnId, sub, snap);
+                if (veto != null) {
+                    return veto;
+                }
+            }
+            return null;
+        }
+        FlowTaintEngine engine = flowEngines.get(turnId);
+        if (engine == null) {
+            return null;
+        }
+        FlowTaintEngine.OutboundAction outbound = outboundKind(action, snap);
+        if (outbound == null) {
+            return null;
+        }
+        String target = outboundTarget(snap);
+        boolean web = webSink(snap, target) || outbound == FlowTaintEngine.OutboundAction.NAVIGATE;
+        FlowTaintEngine.FlowDecision decision = engine.checkOutbound(outbound, target, web, action.text);
+        if (decision.verdict() != FlowTaintEngine.Verdict.VETO_TAINT_FLOW
+                && decision.verdict() != FlowTaintEngine.Verdict.VETO_SCOPE_VIOLATION) {
+            return null;
+        }
+        String reason = decision.vetoReason();
+        String detail = decision.detail() == null ? reason : decision.detail();
+        return auditAndReturn(turnId, action.actId(), "VETOED", reason, detail,
+                new UiSafetyGate.Veto(reason, "exfiltration", action.actId(), detail));
+    }
+
+    /**
+     * {@link UiAction.Kind#TYPE} carries set-text, paste, search, and navigate text. The field hint
+     * selects the outbound kind; conversational actions are not outbound.
+     */
+    private static FlowTaintEngine.OutboundAction outboundKind(UiAction action, ScreenSnapshot snap) {
+        if (action.kind != UiAction.Kind.TYPE || action.text == null || action.text.isBlank()) {
+            return null;
+        }
+        UiNode n = action.elementId == null || snap == null ? null : snap.nodeById(action.elementId);
+        String hint = "";
+        if (n != null) {
+            hint = ((n.resourceId == null ? "" : n.resourceId) + " " + n.role + " "
+                    + (n.contentDesc == null ? "" : n.contentDesc)).toLowerCase(Locale.ROOT);
+        }
+        if (hint.contains("url") || hint.contains("omnibox") || hint.contains("address_bar")) {
+            return FlowTaintEngine.OutboundAction.NAVIGATE;
+        }
+        if (hint.contains("search")) {
+            return FlowTaintEngine.OutboundAction.SEARCH;
+        }
+        if (hint.contains("paste") || hint.contains("clipboard")) {
+            return FlowTaintEngine.OutboundAction.PASTE;
+        }
+        return FlowTaintEngine.OutboundAction.TYPE;
+    }
+
+    private static String outboundTarget(ScreenSnapshot snap) {
+        if (snap != null && snap.foregroundPackage != null && !snap.foregroundPackage.isBlank()) {
+            return snap.foregroundPackage;
+        }
+        return "";
+    }
+
+    private static boolean webSink(ScreenSnapshot snap, String target) {
+        if (target != null && UiSafetyGate.BROWSER_PACKAGES.contains(target)) {
+            return true;
+        }
+        return snap != null && snap.activeDomain != null && !snap.activeDomain.isBlank();
+    }
+
+    private String workTaskId() {
+        if (takeover != null) {
+            String id = takeover.taskId();
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+        }
+        return workLog == null ? null : workLog.currentTaskId();
+    }
+
+    /** Records the action outcome. Never writes the typed payload. */
+    private void recordWorkOutcome(String actId, String status, String reason) {
+        if (workLog == null || actId == null || "OBSERVE".equals(actId)) {
+            return;
+        }
+        String taskId = workTaskId();
+        if (taskId == null) {
+            return;
+        }
+        if ("VETOED".equals(status) || "NEEDS_USER".equals(status)) {
+            String why = reason == null || reason.isBlank() ? status : reason;
+            workLog.statusNote(taskId, "Vetoed " + actId + ": " + why);
+            return;
+        }
+        WorkLog.Action mapped = mapWorkAction(actId);
+        if (mapped == null) {
+            workLog.statusNote(taskId, actId + " " + status);
+            return;
+        }
+        WorkLog.Verdict verdict = switch (status == null ? "" : status) {
+            case "VERIFIED" -> WorkLog.Verdict.VERIFIED;
+            case "SATISFIED" -> WorkLog.Verdict.SATISFIED;
+            case "FAILED" -> WorkLog.Verdict.FAILED;
+            default -> WorkLog.Verdict.UNVERIFIED;
+        };
+        String element = mapped == WorkLog.Action.TYPE ? "the field" : "the screen";
+        String recorded = workLog.agentStep(taskId,
+                WorkLog.Step.change(0, mapped, element, null, null, null, verdict));
+        if (recorded == null) {
+            String why = reason == null || reason.isBlank() ? "" : ": " + reason;
+            workLog.statusNote(taskId, actId + " " + status + why);
+        }
+    }
+
+    private static WorkLog.Action mapWorkAction(String actId) {
+        int colon = actId.indexOf(':');
+        String key = colon > 0 ? actId.substring(0, colon) : actId;
+        return switch (key) {
+            case "TAP", "LONG_PRESS", "TAP_SEQ", "TAP_POINT", "TAP_BOX" -> WorkLog.Action.TAP;
+            case "SET_TOGGLE" -> WorkLog.Action.TOGGLE;
+            case "TYPE" -> WorkLog.Action.TYPE;
+            case "SCROLL", "PAN" -> WorkLog.Action.SCROLL;
+            case "BACK" -> WorkLog.Action.BACK;
+            case "HOME" -> WorkLog.Action.HOME;
+            case "OPEN_APP" -> WorkLog.Action.OPEN;
+            case "FILL_VAULT" -> WorkLog.Action.SET;
+            default -> null;
+        };
+    }
+
     private String auditAndReturn(String turnId, String actId, String status, String reason,
             String detail, UiSafetyGate.Veto veto) {
         Map<String, Object> line = new LinkedHashMap<>();
@@ -808,6 +1205,7 @@ public final class UiAgentBridge {
         }
         line.put("detail", detail);
         audit.accept(line);
+        recordWorkOutcome(actId, status, reason);
         try {
             JSONObject o = new JSONObject();
             o.put("status", status);
