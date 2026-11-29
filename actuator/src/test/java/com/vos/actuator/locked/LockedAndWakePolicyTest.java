@@ -75,7 +75,7 @@ public final class LockedAndWakePolicyTest {
     public void personalReadsCommsMemoryAppsFilesAndLooseningRequireUnlock() {
         String[] refused = {
                 "email", "calendar", "contacts",
-                "notifications_reply", "comms.send",
+                "notifications_reply", "comms.send", "comms.call",
                 "memory_lookup", "memory_save",
                 "ui_task", "app_open",
                 "file.search", "file.share", "file.delete", "file.read",
@@ -149,7 +149,7 @@ public final class LockedAndWakePolicyTest {
     @Test
     public void unlockedCommandsAreAllowed() {
         for (String command : new String[] {
-                "app_open", "memory_lookup", "comms.send", "ui_task", "file.delete", "mode_loosen", "time_get"}) {
+                "app_open", "memory_lookup", "comms.send", "comms.call", "ui_task", "file.delete", "mode_loosen", "time_get"}) {
             Decision d = gate.evaluate(command, null, false, true);
             assertEquals(command, Verdict.ALLOWED, d.verdict());
             assertNull(d.spokenMessage());
