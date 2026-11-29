@@ -67,15 +67,18 @@ public final class SessionApp extends Application {
     private TurnTimingEvaluator turnTimingEvaluator;
     private ColdUiAndHybridEvaluator coldUiAndHybridEvaluator;
     private AppInteropLadder appInteropLadder;
+    private SessionConductorWiring conductorWiring;
 
     @Override
     public void onCreate() {
         super.onCreate();
         audit = new JsonlAudit(this);
-        // Wave 8A/11C: the team bus audits to the app's audit file and routes cross-UID sends via ActuatorLink.
+        // Wave 8A/11C/16A: the team bus audits to the app's audit file, routes cross-UID sends via
+        // ActuatorLink, and installs the live CONDUCTOR handler for incoming actuator vetoes/results.
         SessionTeamRuntime team = SessionTeamRuntime.shared(this);
         team.auditTo(audit::record);
         team.routeCrossUidTo(msg -> actuatorLink().sendAgentMsg(msg));
+        conductorWiring = SessionConductorWiring.install(team, audit::record);
         actuatorGuard = new BinderGuard("SessionService", Ipc.ACTUATOR_PACKAGE,
                 AndroidGuardPlatform.ownCertSha256(this), GrantTable.of(Ipc.ACTUATOR_PACKAGE, Grant.ACTUATOR_CORE),
                 new AndroidGuardPlatform(getPackageManager()), audit);
@@ -244,6 +247,7 @@ public final class SessionApp extends Application {
         if ("xai".equals(e.vendor) && "realtime_voice".equals(e.kind)) {
             XaiRealtimeBackend.Timing timing = new XaiRealtimeBackend.Timing();
             timing.turnDetection = turnDetection(e);
+            timing.timingEvaluator = turnTimingEvaluator();
             return new XaiRealtimeBackend(egress, keyVault, e, transcripts, SessionApp::instructions, fastTools,
                     actuatorLink()::callTool, actuatorLink(), timing, conversation);
         }
@@ -373,6 +377,11 @@ public final class SessionApp extends Application {
     /** The session UID's agent team runtime (§3.7), audited to this app's audit. */
     public SessionTeamRuntime teamRuntime() {
         return SessionTeamRuntime.shared(this);
+    }
+
+    /** Live CONDUCTOR endpoint registered on {@link #teamRuntime()}. */
+    public SessionConductorWiring conductorWiring() {
+        return conductorWiring;
     }
 
     /** M3-ASK-01 plan clarifier for ambiguous or high-risk requests. */
