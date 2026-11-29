@@ -39,7 +39,10 @@ public final class HandsService extends AccessibilityService {
 
     /** Status of S-09 observed-touch registration (API 34+ setObservedMotionEventSources). */
     private volatile String observedTouchStatus = "not_connected";
+    private volatile String lastActivePackage = "(unknown)";
     private final AtomicInteger observedTouchEvents = new AtomicInteger(0);
+    private long touchDownEventTimeMs = -1L;
+    private boolean touchEscalatedForGesture;
 
     /** Metadata-only result of one S-10 AccessibilityService.takeScreenshot probe (never retains pixels). */
     public record ScreenshotProbeResult(
@@ -170,39 +173,77 @@ public final class HandsService extends AccessibilityService {
     }
 
     /**
-     * Pure-JVM testable S-09 panel-only touch filter (§5.7): forwards only real touchscreen panel
-     * events ({@code deviceId > 0}, {@code SOURCE_TOUCHSCREEN}) on {@code ACTION_DOWN} or
-     * {@code ACTION_CANCEL}, never virtual/injected devices ({@code deviceId <= 0}).
+     * Pure-JVM testable S-09 panel-only touch filter (§5.7): accepts only real touchscreen panel
+     * events ({@code deviceId > 0}, {@code SOURCE_TOUCHSCREEN}), never virtual/injected devices
+     * ({@code deviceId <= 0}).
      */
-    static boolean shouldForwardPanelTouch(int source, int deviceId, int actionMasked) {
-        if (deviceId <= 0) {
-            return false;
+    static boolean isPanelTouchscreenEvent(int source, int deviceId) {
+        return deviceId > 0
+                && (source & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN;
+    }
+
+    /**
+     * Pure-JVM testable mapping from a real panel gesture's action + elapsed duration to a
+     * {@link TakeoverController.Touch} (decision 34): {@code ACTION_CANCEL} maps to palm (stray),
+     * {@code ACTION_UP} with {@code durationMs < STRAY_MAX_DURATION_MS} maps to a stray graze
+     * (1.5 s pause), and {@code ACTION_UP}/{@code ACTION_MOVE} with
+     * {@code durationMs >= STRAY_MAX_DURATION_MS} maps to a real owner takeover (cancels task).
+     * Returns {@code null} when no dispatch should occur yet (e.g. initial {@code ACTION_DOWN} or
+     * short {@code ACTION_MOVE}).
+     */
+    static TakeoverController.Touch classifyPanelTouch(int actionMasked, long durationMs, String pkg) {
+        String safePkg = pkg == null || pkg.isBlank() ? "(unknown)" : pkg;
+        long d = Math.max(0L, durationMs);
+        if (actionMasked == MotionEvent.ACTION_CANCEL) {
+            return TakeoverController.Touch.palm(safePkg);
         }
-        if ((source & InputDevice.SOURCE_TOUCHSCREEN) != InputDevice.SOURCE_TOUCHSCREEN) {
-            return false;
+        if (actionMasked == MotionEvent.ACTION_UP) {
+            boolean real = d >= TakeoverController.STRAY_MAX_DURATION_MS;
+            return TakeoverController.Touch.tap(safePkg, d, real, "panel_touch");
         }
-        return actionMasked == MotionEvent.ACTION_DOWN || actionMasked == MotionEvent.ACTION_CANCEL;
+        if (actionMasked == MotionEvent.ACTION_MOVE && d >= TakeoverController.STRAY_MAX_DURATION_MS) {
+            return TakeoverController.Touch.tap(safePkg, d, true, "panel_touch");
+        }
+        return null;
     }
 
     @Override
     public void onMotionEvent(MotionEvent event) {
-        if (event == null) {
+        if (event == null || !isPanelTouchscreenEvent(event.getSource(), event.getDeviceId())) {
             return;
         }
         int action = event.getActionMasked();
-        if (!shouldForwardPanelTouch(event.getSource(), event.getDeviceId(), action)) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            touchDownEventTimeMs = event.getEventTime();
+            touchEscalatedForGesture = false;
             return;
         }
-        observedTouchEvents.incrementAndGet();
-        ActuatorApp app = (ActuatorApp) getApplication();
-        String pkg = activePackage();
-        if (pkg == null) {
-            pkg = "(unknown)";
+        if (touchEscalatedForGesture) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                touchDownEventTimeMs = -1L;
+                touchEscalatedForGesture = false;
+            }
+            return;
         }
-        TakeoverController.Touch touch = action == MotionEvent.ACTION_CANCEL
-                ? TakeoverController.Touch.palm(pkg)
-                : TakeoverController.Touch.tap(pkg, 100L, true, "panel_touch");
-        app.takeoverController().onTouch(touch);
+        long durationMs = touchDownEventTimeMs >= 0L
+                ? Math.max(0L, event.getEventTime() - touchDownEventTimeMs)
+                : 0L;
+        TakeoverController.Touch touch = classifyPanelTouch(action, durationMs, lastActivePackage);
+        if (touch == null) {
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            touchEscalatedForGesture = true;
+        } else {
+            touchDownEventTimeMs = -1L;
+            touchEscalatedForGesture = false;
+        }
+        observedTouchEvents.incrementAndGet();
+        try {
+            ((ActuatorApp) getApplication()).takeoverController().onTouch(touch);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "S-09 onMotionEvent forwarding failed: " + e.getClass().getSimpleName());
+        }
     }
 
     /**
@@ -278,6 +319,9 @@ public final class HandsService extends AccessibilityService {
         long now = SystemClock.uptimeMillis();
         int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (!pkg.isEmpty() && !"com.android.systemui".equals(pkg)) {
+                lastActivePackage = pkg;
+            }
             settler.onWindowStateChanged(pkg, now);
         } else if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             // Ignore background SystemUI status-bar ticks (clock/signal/battery) so they do not
