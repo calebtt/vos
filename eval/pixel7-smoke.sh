@@ -41,6 +41,14 @@ echo "==> Running M1-AUTH-01 Binder signature probe (AuthProbe) on device"
 adb_cmd logcat -c
 adb_cmd shell am instrument -w com.vos.actuator.test/com.vos.eval.auth.AuthProbe
 
+echo "==> Running live Android framework adapter probe (ActuatorAdapterProbe)"
+ADAPTER_OUT="$(adb_cmd shell am instrument -w -r -e probe adapters com.vos.actuator.test/com.vos.eval.auth.AuthProbe | tr -d '\r')"
+echo "$ADAPTER_OUT"
+if ! grep -q "INSTRUMENTATION_RESULT: pass=true" <<<"$ADAPTER_OUT"; then
+    echo "ERROR: ActuatorAdapterProbe failed!" >&2
+    exit 1
+fi
+
 echo "==> Verifying zero fatal crashes in actuator/session startup"
 if adb_cmd logcat -d | grep -E "FATAL EXCEPTION.*(com\.vos\.actuator|com\.vos\.session)"; then
     echo "ERROR: Fatal exception detected in VOS process!" >&2
