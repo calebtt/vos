@@ -41,6 +41,33 @@ class ShellContractSTest(unittest.TestCase):
         self.assertEqual(12, data["total_rows"])
         self.assertEqual([6, 7], data["delayed_until_8a_rows"])
 
+    def test_validate_matrix_rejects_traversal_non_test_and_delayed_emulator_flag(self) -> None:
+        bad_rows = list(sc.TIER_S_MATRIX)
+        bad_rows[0] = sc.ShellContractRow(
+            row=1,
+            capability="Bad traversal",
+            priority="Must",
+            device_gate="any_device",
+            delayed_until=None,
+            automated_refs=("../etc/passwd", "docs/TARGET-PLAN.md"),
+            emulator_verified=True,
+            notes="",
+        )
+        bad_rows[5] = sc.ShellContractRow(
+            row=6,
+            capability="Bad delayed verified",
+            priority="Must",
+            device_gate="sim_phone",
+            delayed_until="until_8a",
+            automated_refs=("actuator/src/test/java/com/vos/actuator/comms/NotificationCommsTest.java",),
+            emulator_verified=True,
+            notes="",
+        )
+        errors = sc.validate_matrix(sc.REPO_ROOT, bad_rows)
+        self.assertTrue(any("without traversal" in e for e in errors), errors)
+        self.assertTrue(any("must be a test or eval script" in e for e in errors), errors)
+        self.assertTrue(any("emulator_verified=False" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

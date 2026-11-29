@@ -6,11 +6,14 @@ import com.vos.actuator.ui.UiRect;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -23,10 +26,13 @@ import org.json.JSONObject;
  * real-world failure modes on live apps (WebView/Flutter/Canvas/Maps/custom players):
  * <ul>
  *   <li>{@link Cause#EMPTY_TREE} — foreground window present but 0 visible interactive/labeled nodes.</li>
- *   <li>{@link Cause#STALE_TREE} — {@code treeGen} did not advance across distinct screen captures
- *       when {@code expectedMinTreeGen} was exceeded or repeated stale snapshots occurred.</li>
- *   <li>{@link Cause#MERGED_OPAQUE_CONTAINER} — a single container covers {@code >= 60%} of the
- *       display area while exposing {@code <= 1} visible interactive children.</li>
+ *   <li>{@link Cause#STALE_TREE} — {@code treeGen} failed to advance across a UI transition
+ *       ({@link #analyzeTransition}) or was explicitly flagged stale.</li>
+ *   <li>{@link Cause#MERGED_OPAQUE_CONTAINER} — a single container's on-screen viewport
+ *       intersection covers {@code >= 60%} of the display area while exposing {@code <= 1} visible
+ *       interactive descendant inside its own {@code parentId} subtree (catching opaque WebView/Map
+ *       canvases even beside toolbar controls, without misclassifying a normal 1-button dialog whose
+ *       root holds that button).</li>
  * </ul>
  *
  * <p>Aggregates per-package blind rates and evaluates the {@code S-UI-TREE} decision gate
@@ -39,9 +45,9 @@ public final class TreeBlindnessAnalyzer {
     public static final String EVENT_SCREEN = "ui.tree_blindness";
     public static final String SCHEMA = "vos.eval.tree_blindness.v1";
 
-    /** Minimum fraction of viewport area for a single container to count as an opaque merged surface. */
+    /** Minimum fraction of visible viewport area for a single container to count as opaque. */
     public static final double DEFAULT_OPAQUE_AREA_RATIO = 0.60;
-    /** Maximum interactive child count inside an opaque merged surface before it counts as readable. */
+    /** Maximum visible interactive descendants inside an opaque container subtree. */
     public static final int DEFAULT_MAX_OPAQUE_INTERACTIVE = 1;
     /** Aggregate blind rate at or above which an on-device blind-region detector is recommended. */
     public static final double DEFAULT_DETECTOR_THRESHOLD = 0.15;
@@ -63,11 +69,12 @@ public final class TreeBlindnessAnalyzer {
             Cause cause,
             int visibleNodes,
             int interactiveNodes,
-            double maxContainerAreaRatio) {
+            double maxOpaqueContainerAreaRatio) {
         public Classification {
             packageName = packageName == null || packageName.isBlank() ? "(unknown)" : packageName;
             Objects.requireNonNull(cause, "cause");
-            maxContainerAreaRatio = Double.isFinite(maxContainerAreaRatio) ? maxContainerAreaRatio : 0.0;
+            maxOpaqueContainerAreaRatio = Double.isFinite(maxOpaqueContainerAreaRatio)
+                    ? maxOpaqueContainerAreaRatio : 0.0;
         }
     }
 
@@ -127,6 +134,7 @@ public final class TreeBlindnessAnalyzer {
         int total;
         int blind;
         final Map<Cause, Integer> causes = new EnumMap<>(Cause.class);
+        Long lastTreeGen;
     }
 
     private final double opaqueAreaRatio;
@@ -160,28 +168,49 @@ public final class TreeBlindnessAnalyzer {
     }
 
     /**
-     * Classifies and records one observed screen. Pass {@code staleTree=true} when the accessibility
-     * tree generation failed to advance after a known UI transition or screen change.
+     * Classifies a capture taken right after an expected UI transition: automatically marks
+     * {@link Cause#STALE_TREE} when {@code snap.treeGen > 0} did not advance past the previous
+     * capture's {@code treeGen} for the same package.
+     */
+    public Classification analyzeTransition(ScreenSnapshot snap) {
+        Objects.requireNonNull(snap, "snap");
+        String pkg = normalizePkg(snap.foregroundPackage);
+        boolean stale;
+        synchronized (this) {
+            AppAcc acc = byApp.get(pkg);
+            stale = acc != null && acc.lastTreeGen != null
+                    && snap.treeGen > 0L && snap.treeGen <= acc.lastTreeGen;
+        }
+        return analyze(snap, stale);
+    }
+
+    /**
+     * Classifies and records one observed screen. Pass {@code staleTree=true} when the caller knows
+     * the accessibility tree failed to advance after a UI transition.
      */
     public Classification analyze(ScreenSnapshot snap, boolean staleTree) {
         Objects.requireNonNull(snap, "snap");
-        String pkg = (snap.foregroundPackage == null || snap.foregroundPackage.isBlank())
-                ? "(unknown)" : snap.foregroundPackage;
+        String pkg = normalizePkg(snap.foregroundPackage);
 
-        long displayArea = Math.max(1L, (long) Math.max(0, snap.dispW) * (long) Math.max(0, snap.dispH));
+        int dispW = Math.max(0, snap.dispW);
+        int dispH = Math.max(0, snap.dispH);
+        UiRect viewport = new UiRect(0, 0, dispW, dispH);
+        long displayArea = Math.max(1L, (long) dispW * (long) dispH);
+
+        List<UiNode> inWindow = new ArrayList<>();
         int visibleNodes = 0;
         int interactiveNodes = 0;
         int labeledNodes = 0;
-        double maxContainerRatio = 0.0;
 
         for (UiNode n : snap.nodes) {
             if (n == null || !n.visible || n.bounds == null || n.bounds.isEmpty()) {
                 continue;
             }
-            if (n.windowPkg != null && !n.windowPkg.isEmpty() && !pkg.equals("(unknown)")
+            if (n.windowPkg != null && !n.windowPkg.isEmpty() && !"(unknown)".equals(pkg)
                     && !pkg.equals(n.windowPkg)) {
                 continue;
             }
+            inWindow.add(n);
             visibleNodes++;
             if (n.isInteractive()) {
                 interactiveNodes++;
@@ -189,11 +218,45 @@ public final class TreeBlindnessAnalyzer {
             if (!n.label().isEmpty()) {
                 labeledNodes++;
             }
-            if (!n.isInteractive() || n.scrollable) {
-                long area = (long) Math.max(0, n.bounds.width()) * (long) Math.max(0, n.bounds.height());
-                double ratio = Math.min(1.0, (double) area / (double) displayArea);
-                if (ratio > maxContainerRatio) {
-                    maxContainerRatio = ratio;
+        }
+
+        // Build parentId -> children adjacency to measure interactive descendants per container subtree.
+        Map<String, List<UiNode>> childrenByParent = new HashMap<>();
+        for (UiNode n : inWindow) {
+            if (n.parentId != null && !n.parentId.isEmpty()) {
+                childrenByParent.computeIfAbsent(n.parentId, k -> new ArrayList<>()).add(n);
+            }
+        }
+        Map<String, Integer> interactiveSubtreeCache = new HashMap<>();
+
+        double maxOpaqueRatio = 0.0;
+        boolean foundOpaqueContainer = false;
+        for (UiNode n : inWindow) {
+            if (n.isInteractive() && !n.scrollable) {
+                continue;
+            }
+            UiRect clipped = n.bounds.intersect(viewport);
+            if (clipped == null || clipped.isEmpty()) {
+                continue;
+            }
+            long onScreenArea = (long) clipped.width() * (long) clipped.height();
+            double ratio = Math.min(1.0, (double) onScreenArea / (double) displayArea);
+            if (ratio < opaqueAreaRatio) {
+                continue;
+            }
+            int subInteractive = countInteractiveDescendants(n, childrenByParent, interactiveSubtreeCache,
+                    new HashSet<>());
+            boolean isRoot = n.parentId == null || n.parentId.isEmpty();
+            // A window root wrapping a simple 1-button dialog (subInteractive >= 1 and other nodes present)
+            // is not an opaque canvas; an opaque child container (e.g. MapView/WebView) with <= maxOpaqueInteractive
+            // descendants, or a root with 0 interactive descendants, IS opaque.
+            boolean opaque = isRoot
+                    ? (subInteractive == 0)
+                    : (subInteractive <= maxOpaqueInteractive);
+            if (opaque) {
+                foundOpaqueContainer = true;
+                if (ratio > maxOpaqueRatio) {
+                    maxOpaqueRatio = ratio;
                 }
             }
         }
@@ -203,13 +266,13 @@ public final class TreeBlindnessAnalyzer {
             cause = Cause.STALE_TREE;
         } else if (visibleNodes == 0 || (interactiveNodes == 0 && labeledNodes == 0)) {
             cause = Cause.EMPTY_TREE;
-        } else if (maxContainerRatio >= opaqueAreaRatio && interactiveNodes <= maxOpaqueInteractive) {
+        } else if (foundOpaqueContainer) {
             cause = Cause.MERGED_OPAQUE_CONTAINER;
         } else {
             cause = Cause.READABLE;
         }
         boolean blind = cause != Cause.READABLE;
-        Classification result = new Classification(pkg, blind, cause, visibleNodes, interactiveNodes, maxContainerRatio);
+        Classification result = new Classification(pkg, blind, cause, visibleNodes, interactiveNodes, maxOpaqueRatio);
 
         synchronized (this) {
             AppAcc acc = byApp.computeIfAbsent(pkg, k -> new AppAcc());
@@ -218,6 +281,9 @@ public final class TreeBlindnessAnalyzer {
                 acc.blind++;
             }
             acc.causes.merge(cause, 1, Integer::sum);
+            if (snap.treeGen > 0L) {
+                acc.lastTreeGen = snap.treeGen;
+            }
         }
 
         Map<String, Object> ev = new LinkedHashMap<>();
@@ -229,6 +295,40 @@ public final class TreeBlindnessAnalyzer {
         ev.put("interactiveNodes", interactiveNodes);
         audit.accept(Collections.unmodifiableMap(ev));
         return result;
+    }
+
+    private static int countInteractiveDescendants(
+            UiNode node,
+            Map<String, List<UiNode>> childrenByParent,
+            Map<String, Integer> cache,
+            Set<String> visiting) {
+        if (node.id == null || node.id.isEmpty()) {
+            return 0;
+        }
+        Integer cached = cache.get(node.id);
+        if (cached != null) {
+            return cached;
+        }
+        if (!visiting.add(node.id)) {
+            return 0; // guard against malformed cyclic parentId graphs
+        }
+        int total = 0;
+        List<UiNode> children = childrenByParent.get(node.id);
+        if (children != null) {
+            for (UiNode child : children) {
+                if (child.isInteractive()) {
+                    total++;
+                }
+                total += countInteractiveDescendants(child, childrenByParent, cache, visiting);
+            }
+        }
+        visiting.remove(node.id);
+        cache.put(node.id, total);
+        return total;
+    }
+
+    private static String normalizePkg(String pkg) {
+        return pkg == null || pkg.isBlank() ? "(unknown)" : pkg;
     }
 
     /** Produces an immutable aggregate and per-app S-UI-TREE report. */

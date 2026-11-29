@@ -7,7 +7,7 @@ encoding the plan's explicit ``delayed: until_8a`` gate for SIM-phone comms
 checks (Row 6 real reply and Row 7 real calls; Phone B never).
 
 Usage:
-    python3 eval/m3/shell_contract_s.py [--json] [--check-paths]
+    python3 eval/m3/shell_contract_s.py [--json]
 """
 
 from __future__ import annotations
@@ -124,11 +124,11 @@ TIER_S_MATRIX: tuple[ShellContractRow, ...] = (
         device_gate="sim_phone",
         delayed_until="until_8a",
         automated_refs=(
-            "actuator/src/main/java/com/vos/actuator/comms/NotificationReader.java",
-            "docs/TARGET-PLAN.md",
+            "ipc/src/test/java/com/vos/ipc/AgentTeamBusTest.java",
+            "actuator/src/test/java/com/vos/actuator/locked/LockedAndWakePolicyTest.java",
         ),
         emulator_verified=False,
-        notes="Real-comms call check is device:sim_phone, delayed until Pixel 8a (Phone B never).",
+        notes="JVM comms.call irreversible-reroute & locked-call refusal verified; real SIM call check delayed until Pixel 8a (Phone B never).",
     ),
     ShellContractRow(
         row=9,
@@ -203,19 +203,33 @@ TIER_S_MATRIX: tuple[ShellContractRow, ...] = (
 )
 
 
-def validate_matrix(repo_root: Path = REPO_ROOT) -> list[str]:
-    """Validates row completeness, uniqueness, delayed-gate rules, and repo-relative ref paths."""
+def _is_test_or_eval_ref(ref: str) -> bool:
+    return (
+        ref.startswith("eval/")
+        or "/src/test/" in ref
+        or "/src/androidTest/" in ref
+    )
+
+
+def validate_matrix(
+    repo_root: Path = REPO_ROOT,
+    matrix: Sequence[ShellContractRow] = TIER_S_MATRIX,
+) -> list[str]:
+    """Validates row completeness, uniqueness, delayed-gate rules, and repo-relative test/eval paths."""
     errors: list[str] = []
     seen_rows: list[int] = []
     root_resolved = repo_root.resolve()
 
-    for entry in TIER_S_MATRIX:
+    for entry in matrix:
         seen_rows.append(entry.row)
         if not entry.automated_refs:
             errors.append(f"row {entry.row}: no automated_refs listed")
         for ref in entry.automated_refs:
             if ref.startswith("/") or ".." in Path(ref).parts:
                 errors.append(f"row {entry.row}: ref must be repo-relative without traversal: {ref}")
+                continue
+            if not _is_test_or_eval_ref(ref):
+                errors.append(f"row {entry.row}: ref must be a test or eval script, not {ref}")
                 continue
             target = (root_resolved / ref).resolve()
             if not target.is_relative_to(root_resolved):
@@ -224,6 +238,8 @@ def validate_matrix(repo_root: Path = REPO_ROOT) -> list[str]:
                 errors.append(f"row {entry.row}: missing ref file: {ref}")
         if entry.device_gate == "sim_phone" and entry.delayed_until != "until_8a":
             errors.append(f"row {entry.row}: sim_phone check must be delayed until_8a")
+        if entry.delayed_until is not None and entry.emulator_verified:
+            errors.append(f"row {entry.row}: delayed row must have emulator_verified=False")
 
     if tuple(sorted(seen_rows)) != EXPECTED_TIER_S_ROWS:
         errors.append(

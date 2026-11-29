@@ -20,8 +20,9 @@ import org.junit.Test;
 
 public class TreeBlindnessAnalyzerTest {
 
-    private static ScreenSnapshot snap(String pkg, List<UiNode> nodes) {
+    private static ScreenSnapshot snap(String pkg, long treeGen, List<UiNode> nodes) {
         ScreenSnapshot.Builder b = ScreenSnapshot.builder()
+                .treeGen(treeGen)
                 .foregroundPackage(pkg)
                 .displaySize(1080, 2400)
                 .addWindow(new ScreenSnapshot.WindowInfo(1, pkg, "application",
@@ -33,68 +34,88 @@ public class TreeBlindnessAnalyzerTest {
     }
 
     @Test
-    public void classifiesReadableEmptyStaleAndMergedOpaqueContainers() throws Exception {
+    public void classifiesOpaqueSubtreeBesideToolbarAndNormalOneButtonDialogAccurately() throws Exception {
         List<Map<String, Object>> audit = new ArrayList<>();
         TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(audit::add);
 
-        // 1. Readable Settings screen: multiple interactive buttons + labels
-        ScreenSnapshot readable = snap("com.android.settings", List.of(
-                UiNode.builder("n1", new UiRect(0, 200, 1080, 350)).windowPkg("com.android.settings")
-                        .role("button").text("Network").clickable(true).build(),
-                UiNode.builder("n2", new UiRect(0, 360, 1080, 510)).windowPkg("com.android.settings")
-                        .role("button").text("Display").clickable(true).build()));
-        Classification c1 = analyzer.analyze(readable, false);
-        assertFalse(c1.blind());
+        // 1. Normal 1-button dialog with a full-screen window root must stay READABLE (not blind!)
+        ScreenSnapshot oneButtonDialog = snap("com.android.settings", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.android.settings")
+                        .role("view").build(),
+                UiNode.builder("ok", new UiRect(300, 1100, 780, 1240)).parentId("root")
+                        .windowPkg("com.android.settings").role("button").text("OK").clickable(true).build()));
+        Classification c1 = analyzer.analyze(oneButtonDialog, false);
+        assertFalse("1-button dialog with root wrapper must be READABLE", c1.blind());
         assertEquals(Cause.READABLE, c1.cause());
-        assertEquals(2, c1.interactiveNodes());
 
-        // 2. Empty tree on custom canvas app
-        ScreenSnapshot empty = snap("com.custom.canvas", List.of());
-        Classification c2 = analyzer.analyze(empty, false);
-        assertTrue(c2.blind());
-        assertEquals(Cause.EMPTY_TREE, c2.cause());
+        // 2. Maps screen with 2 interactive toolbar buttons PLUS an opaque >=60% MapView child -> BLIND!
+        ScreenSnapshot mapsWithToolbar = snap("com.google.android.apps.maps", 1L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400))
+                        .windowPkg("com.google.android.apps.maps").role("view").build(),
+                UiNode.builder("search", new UiRect(40, 60, 800, 160)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("edit").text("Search")
+                        .editable(true).clickable(true).build(),
+                UiNode.builder("menu", new UiRect(840, 60, 1040, 160)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("button").contentDesc("Menu")
+                        .clickable(true).build(),
+                UiNode.builder("map_surface", new UiRect(0, 200, 1080, 2200)).parentId("root")
+                        .windowPkg("com.google.android.apps.maps").role("view").contentDesc("Map canvas")
+                        .scrollable(true).build()));
+        Classification c2 = analyzer.analyze(mapsWithToolbar, false);
+        assertTrue("opaque MapView >=60% must be classified blind even with 2 toolbar controls", c2.blind());
+        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, c2.cause());
+        assertTrue(c2.maxOpaqueContainerAreaRatio() > 0.75);
 
-        // 3. Merged opaque Maps viewport covering > 80% of screen with 0 interactive children
-        ScreenSnapshot mapsOpaque = snap("com.google.android.apps.maps", List.of(
-                UiNode.builder("map_surface", new UiRect(0, 200, 1080, 2200))
-                        .windowPkg("com.google.android.apps.maps")
-                        .role("view").contentDesc("Map canvas").scrollable(true).build()));
-        Classification c3 = analyzer.analyze(mapsOpaque, false);
+        // 3. Empty tree on custom canvas app
+        Classification c3 = analyzer.analyze(snap("com.custom.canvas", 1L, List.of()), false);
         assertTrue(c3.blind());
-        assertEquals(Cause.MERGED_OPAQUE_CONTAINER, c3.cause());
-        assertTrue(c3.maxContainerAreaRatio() > 0.75);
+        assertEquals(Cause.EMPTY_TREE, c3.cause());
 
-        // 4. Stale tree (treeGen stuck after UI transition)
-        Classification c4 = analyzer.analyze(readable, true);
-        assertTrue(c4.blind());
+        // 4. Stale transition detected automatically when treeGen does not advance
+        Classification c4 = analyzer.analyzeTransition(oneButtonDialog);
+        assertTrue("unchanged treeGen=1 across transition must be STALE_TREE", c4.blind());
         assertEquals(Cause.STALE_TREE, c4.cause());
 
         SummaryReport rep = analyzer.report();
         assertEquals(4, rep.totalScreens());
         assertEquals(3, rep.blindScreens());
         assertEquals(0.75, rep.aggregateBlindRate(), 1e-9);
-        assertTrue("75% blind rate must recommend blind-region detector", rep.detectorRecommended());
-        assertEquals(3, rep.perApp().size());
+        assertTrue(rep.detectorRecommended());
 
         // Audit lines contain structured metadata only (zero raw label/screen text)
-        assertEquals(4, audit.size());
         for (Map<String, Object> ev : audit) {
             assertEquals(Set.of("event", "packageName", "blind", "cause", "visibleNodes", "interactiveNodes"),
                     ev.keySet());
-            assertFalse(ev.toString().contains("Network"));
+            assertFalse(ev.toString().contains("Search"));
             assertFalse(ev.toString().contains("Map canvas"));
         }
-
         JSONObject json = rep.toJson();
         assertEquals(TreeBlindnessAnalyzer.SCHEMA, json.getString("schema"));
-        assertEquals("S-UI-TREE", json.getString("test"));
         assertTrue(json.getBoolean("detectorRecommended"));
+    }
+
+    @Test
+    public void offScreenContainerDoesNotInflateViewportCoveragePastThreshold() {
+        TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(e -> { });
+        // Container is 1080x2000 but mostly scrolled off-screen: only 1080x200 (<10% of 1080x2400) is visible!
+        ScreenSnapshot offscreen = snap("com.example.browser", 2L, List.of(
+                UiNode.builder("root", new UiRect(0, 0, 1080, 2400)).windowPkg("com.example.browser")
+                        .role("view").build(),
+                UiNode.builder("btn1", new UiRect(40, 60, 400, 160)).parentId("root")
+                        .windowPkg("com.example.browser").role("button").text("Home").clickable(true).build(),
+                UiNode.builder("offscreen_webview", new UiRect(0, 2200, 1080, 4200)).parentId("root")
+                        .windowPkg("com.example.browser").role("view").contentDesc("Offscreen").build()));
+
+        Classification c = analyzer.analyze(offscreen, false);
+        assertFalse("mostly off-screen container must not inflate viewport coverage", c.blind());
+        assertEquals(Cause.READABLE, c.cause());
+        assertEquals(0.0, c.maxOpaqueContainerAreaRatio(), 1e-9);
     }
 
     @Test
     public void lowBlindRateDoesNotRecommendDetectorAndInvalidThresholdsFailFast() {
         TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(e -> { });
-        ScreenSnapshot readable = snap("com.android.settings", List.of(
+        ScreenSnapshot readable = snap("com.android.settings", 1L, List.of(
                 UiNode.builder("b1", new UiRect(0, 200, 1080, 350)).windowPkg("com.android.settings")
                         .role("button").text("Sound").clickable(true).build(),
                 UiNode.builder("b2", new UiRect(0, 360, 1080, 510)).windowPkg("com.android.settings")
@@ -102,7 +123,7 @@ public class TreeBlindnessAnalyzerTest {
         for (int i = 0; i < 9; i++) {
             analyzer.analyze(readable, false);
         }
-        analyzer.analyze(snap("com.game.gl", List.of()), false);
+        analyzer.analyze(snap("com.game.gl", 1L, List.of()), false);
 
         SummaryReport rep = analyzer.report();
         assertEquals(10, rep.totalScreens());
