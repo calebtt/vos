@@ -746,8 +746,12 @@ public final class WorkLog {
         if (file == null) {
             return;
         }
-        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
+        File parent = file.getParentFile();
+        File tmp = new File(parent, file.getName() + ".tmp");
         try {
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                throw new IOException("cannot create " + parent);
+            }
             byte[] bytes = toJson().toString().getBytes(StandardCharsets.UTF_8);
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(bytes);
@@ -791,7 +795,7 @@ public final class WorkLog {
             for (ThermalSample s : t.thermal) {
                 JSONObject so = new JSONObject();
                 so.put("step", s.step());
-                so.put("headroom", Float.isNaN(s.headroom()) ? JSONObject.NULL : (double) s.headroom());
+                so.put("headroom", Float.isFinite(s.headroom()) ? (double) s.headroom() : JSONObject.NULL);
                 so.put("status", s.status());
                 so.put("atMs", s.atMs());
                 th.put(so);

@@ -220,13 +220,27 @@ public class WorkLogTest {
     }
 
     @Test
-    public void saveFailureIsAuditedAndKeepsMemory() {
-        File dir = new File(tmp.getRoot(), "missing-dir");
-        WorkLog log = base().file(new File(dir, "worklog.json")).build();
+    public void saveFailureIsAuditedAndKeepsMemory() throws Exception {
+        File notADir = tmp.newFile("not-a-dir");
+        WorkLog log = base().file(new File(notADir, "worklog.json")).build();
         log.startTask("t1", "goal", null);
         assertTrue(audit.count(WorkLog.AUDIT_SAVE_FAILED) >= 1);
         assertEquals("Opened Settings", log.agentStep("t1", Step.open(1, null, null, "Settings")));
         assertEquals(1, log.task("t1").entries().size());
+    }
+
+    @Test
+    public void saveCreatesMissingParentAndHandlesNonFiniteHeadroom() throws Exception {
+        File nested = new File(new File(tmp.getRoot(), "nested/worklog"), "worklog.json");
+        WorkLog log = base().file(nested).build();
+        log.startTask("t1", "goal", null);
+        log.recordThermal("t1", 1, Float.POSITIVE_INFINITY, "SEVERE");
+        assertEquals(0, audit.count(WorkLog.AUDIT_SAVE_FAILED));
+        assertTrue(nested.isFile());
+
+        WorkLog reloaded = WorkLog.builder().file(nested).buildAndLoad();
+        assertEquals(1, reloaded.task("t1").thermal().size());
+        assertTrue(Float.isNaN(reloaded.task("t1").thermal().get(0).headroom()));
     }
 
     @Test
