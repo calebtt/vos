@@ -237,7 +237,7 @@ public final class TrustedPath {
                 CanonicalArgs.FrozenAct frozen = CanonicalArgs.freeze(
                         toolName, resolvedArgs, vtbIrreversibleOverride, commitButtonDetected,
                         isUiTap, containsSecret, false);
-                return dispatchFrozen(auth.turn(), frozen, OwnerPresence.Leg.NONE, "direct");
+                return dispatchFrozen(auth.turn(), frozen, OwnerPresence.Leg.NONE, "direct", false);
             }
             case DEFER_REQUIRED: {
                 CanonicalArgs.FrozenAct frozen = CanonicalArgs.freeze(
@@ -272,31 +272,58 @@ public final class TrustedPath {
     }
 
     /**
-     * Re-runs a deferred item chosen by the owner during a fresh owner turn. Re-freezes and runs
-     * the FULL trusted path under fresh presence (never trusts state from deferral time!).
-     * Deferred UI taps are refused here with {@code replan_required} so the Conductor re-plans them.
+     * Re-runs a deferred item chosen by the owner during a fresh owner turn. Authorizes the caller
+     * FIRST (a forged/closed/non-owner turnId can never inspect or delete deferred items), verifies
+     * the stored canonical arguments without allowing caller overrides, durably consumes the item
+     * before dispatch, and runs the FULL trusted path under fresh presence. Deferred UI taps are
+     * refused with {@code replan_required} so the Conductor re-plans them.
      */
-    public Outcome replayDeferred(
-            String turnId, int callingUid, String deferId, JSONObject revalidatedArgs) {
-        DeferQueue.DeferredItem item = deferQueue.consume(deferId);
-        if (item == null) {
+    public Outcome replayDeferred(String turnId, int callingUid, String deferId) {
+        OriginGate.AuthResult gate = originGate.authorize(
+                turnId, callingUid, "defer.replay", OriginGate.ActionTier.IRREVERSIBLE);
+        if (gate.decision() == OriginGate.Decision.PAUSED) {
+            return new Outcome(Status.PAUSED, gate.reason(), null, null);
+        }
+        if (gate.decision() != OriginGate.Decision.REQUIRE_TRUSTED_PATH
+                || gate.turn() == null
+                || gate.turn().origin() != OriginGate.Origin.OWNER_TURN) {
+            return new Outcome(Status.UNAUTHORIZED, "replay requires an open owner turn: " + gate.reason(), null, null);
+        }
+
+        DeferQueue.DeferredItem peeked = deferQueue.peek(deferId);
+        if (peeked == null) {
             return new Outcome(Status.FAILED, "deferred item not found or expired", null, null);
         }
-        if (item.replanRequired()) {
+        if (peeked.replanRequired()) {
             auditEvent("trusted_path.deferred_ui_replan_required", Map.of(
-                    "defer_id", item.deferId(),
-                    "tool", item.toolName()));
-            return new Outcome(Status.FAILED, "deferred UI tap requires re-plan before execution", null, item);
+                    "defer_id", peeked.deferId(),
+                    "tool", peeked.toolName()));
+            return new Outcome(Status.FAILED, "deferred UI tap requires re-plan before execution", null, peeked);
         }
-        JSONObject argsToUse;
+
+        JSONObject storedArgs;
         try {
-            argsToUse = revalidatedArgs != null ? revalidatedArgs : new JSONObject(item.canonicalArgsJson());
+            storedArgs = new JSONObject(peeked.canonicalArgsJson());
         } catch (Exception e) {
-            return new Outcome(Status.FAILED, "invalid deferred args", null, item);
+            return new Outcome(Status.FAILED, "invalid stored deferred args", null, peeked);
         }
-        boolean forceIrreversible = item.tier() == OriginGate.ActionTier.IRREVERSIBLE
-                || item.tier() == OriginGate.ActionTier.CATASTROPHIC;
-        return execute(turnId, callingUid, item.toolName(), argsToUse, forceIrreversible, false, false, false);
+        boolean forceIrreversible = peeked.tier() == OriginGate.ActionTier.IRREVERSIBLE
+                || peeked.tier() == OriginGate.ActionTier.CATASTROPHIC;
+        CanonicalArgs.FrozenAct integrityCheck = CanonicalArgs.freeze(
+                peeked.toolName(), storedArgs, forceIrreversible, false, false, false, false);
+        if (!peeked.argsSha256().equals(integrityCheck.argsSha256())) {
+            auditEvent("trusted_path.deferred_integrity_mismatch", Map.of(
+                    "defer_id", peeked.deferId(),
+                    "tool", peeked.toolName()));
+            return new Outcome(Status.FAILED, "deferred args integrity mismatch", null, peeked);
+        }
+
+        // Durably consume BEFORE running full TrustedPath + dispatch so it cannot resurrect.
+        DeferQueue.DeferredItem consumed = deferQueue.consume(deferId);
+        if (consumed == null) {
+            return new Outcome(Status.FAILED, "failed to durably consume deferred item", null, null);
+        }
+        return execute(turnId, callingUid, consumed.toolName(), storedArgs, forceIrreversible, false, false, false);
     }
 
     private Outcome runSpokenPath(
@@ -326,7 +353,7 @@ public final class TrustedPath {
                 return new Outcome(Status.CANCELLED, "catastrophic act cancelled (no spoken yes)", frozen, null);
             }
         }
-        return dispatchFrozen(turn, frozen, pres.leg(), "spoken");
+        return dispatchFrozen(turn, frozen, pres.leg(), "spoken", false);
     }
 
     private Outcome runTypedPath(
@@ -365,10 +392,10 @@ public final class TrustedPath {
                 auditCancelled(turn, frozen, "typed_guard_" + guard.name().toLowerCase(Locale.ROOT));
                 return new Outcome(Status.CANCELLED, "cancelled during typed guard countdown: " + guard, frozen, null);
             }
-            return dispatchFrozen(turn, frozen, pres.leg(), "typed");
+            return dispatchFrozen(turn, frozen, pres.leg(), "typed", false);
         }
 
-        // §5.5 step 6b (M2-CHAT-02 #71): Catastrophic typed "yes" verification.
+        // §5.5 step 6b (M2-CHAT-02 #71): Catastrophic typed "yes" verification (30 s window).
         TypedYesProof proof = typedUi.awaitTypedYes(card, CATASTROPHIC_TIMEOUT_MS);
         String refusal = validateTypedYesProof(card, proof);
         if (refusal != null) {
@@ -383,7 +410,7 @@ public final class TrustedPath {
             auditEvent("trusted_path.typed_yes_refused", fields);
             return new Outcome(Status.CANCELLED, "catastrophic typed yes refused: " + refusal, frozen, null);
         }
-        return dispatchFrozen(turn, frozen, OwnerPresence.Leg.HANDS, "typed_yes");
+        return dispatchFrozen(turn, frozen, OwnerPresence.Leg.HANDS, "typed_yes", true);
     }
 
     /**
@@ -452,10 +479,49 @@ public final class TrustedPath {
             OriginGate.Turn turn,
             CanonicalArgs.FrozenAct frozen,
             OwnerPresence.Leg presenceLeg,
-            String path) {
+            String path,
+            boolean requireFreshTypedTouch) {
         if (frozen.tier() != OriginGate.ActionTier.READ && !auditGate.writable()) {
             return new Outcome(Status.FAILED, "audit log became unwritable before dispatch", frozen, null);
         }
+
+        // Re-check origin, mode, and turn liveness immediately before dispatch (closes TOCTOU across
+        // 1.5s..45s guard/confirmation waits: pausing VOS, closing the turn, or locking the phone
+        // mid-wait MUST abort dispatch).
+        OriginGate.AuthResult reauth = originGate.authorize(
+                turn.turnId(), turn.expectedCallerUid(), frozen.toolName(), frozen.tier());
+        if (reauth.decision() == OriginGate.Decision.PAUSED) {
+            auditPreDispatchAbort(turn, frozen, "paused_during_wait");
+            return new Outcome(Status.PAUSED, "aborted before dispatch: VOS paused", frozen, null);
+        }
+        if (reauth.decision() == OriginGate.Decision.UNAUTHORIZED) {
+            auditPreDispatchAbort(turn, frozen, "turn_closed_or_revoked_during_wait");
+            return new Outcome(Status.UNAUTHORIZED, "aborted before dispatch: " + reauth.reason(), frozen, null);
+        }
+        if (reauth.decision() == OriginGate.Decision.LOCKED_ALLOWLIST_DENIED) {
+            auditPreDispatchAbort(turn, frozen, "locked_allowlist_denied_pre_dispatch");
+            return new Outcome(Status.LOCKED_DENIED, reauth.reason(), frozen, null);
+        }
+
+        OwnerPresence.Leg finalLeg = presenceLeg;
+        if (frozen.tier() == OriginGate.ActionTier.IRREVERSIBLE
+                || frozen.tier() == OriginGate.ActionTier.CATASTROPHIC) {
+            if (requireFreshTypedTouch) {
+                if (!presence.isUnlockedAndInteractive() || !presence.hasRecentPhysicalTouch()) {
+                    auditPreDispatchAbort(turn, frozen, "presence_lost_pre_dispatch_typed_yes");
+                    return new Outcome(Status.CANCELLED, "aborted before dispatch: device locked or touch expired", frozen, null);
+                }
+                finalLeg = OwnerPresence.Leg.HANDS;
+            } else {
+                OwnerPresence.CheckResult freshPres = presence.check(turn.summonSource(), turn.summonHeadsetId());
+                if (!freshPres.present()) {
+                    auditPreDispatchAbort(turn, frozen, "presence_lost_pre_dispatch_" + freshPres.reason());
+                    return new Outcome(Status.CANCELLED, "aborted before dispatch: " + freshPres.reason(), frozen, null);
+                }
+                finalLeg = freshPres.leg();
+            }
+        }
+
         Map<String, Object> line = new LinkedHashMap<>();
         line.put("event", "trusted_path.dispatched");
         line.put("turn_id", turn.turnId());
@@ -463,7 +529,7 @@ public final class TrustedPath {
         line.put("tool", frozen.toolName());
         line.put("tier", frozen.tier().name());
         line.put("path", path);
-        line.put("presence_leg", presenceLeg.name());
+        line.put("presence_leg", finalLeg.name());
         line.put("announcement_text", frozen.announcementText());
         line.put("announcement_sha256", frozen.announcementSha256());
         line.put("args_sha256", frozen.argsSha256());
@@ -481,6 +547,17 @@ public final class TrustedPath {
             return new Outcome(Status.UNVERIFIED, "dispatched but unverified", frozen, null);
         }
         return new Outcome(Status.FAILED, "dispatch failed", frozen, null);
+    }
+
+    private void auditPreDispatchAbort(OriginGate.Turn turn, CanonicalArgs.FrozenAct frozen, String reason) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("turn_id", turn.turnId());
+        fields.put("tool", frozen.toolName());
+        fields.put("tier", frozen.tier().name());
+        fields.put("announcement_sha256", frozen.announcementSha256());
+        fields.put("args_sha256", frozen.argsSha256());
+        fields.put("reason", reason);
+        auditEvent("trusted_path.aborted_pre_dispatch", fields);
     }
 
     private void auditCancelled(OriginGate.Turn turn, CanonicalArgs.FrozenAct frozen, String reason) {

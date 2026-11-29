@@ -86,10 +86,16 @@ public final class DeferQueue {
     private final List<DeferredItem> items = new ArrayList<>();
     private long ttlMs;
 
-    public DeferQueue(File file, LongSupplier clockMs, Consumer<Map<String, Object>> audit) {
-        this(file, clockMs, audit, DEFAULT_TTL_MS, "boot-0", Sealer.PASSTHROUGH);
+    /** In-memory constructor for unit tests (no disk persistence). */
+    public DeferQueue(LongSupplier clockMs, Consumer<Map<String, Object>> audit) {
+        this(null, clockMs, audit, DEFAULT_TTL_MS, "in-memory", Sealer.PASSTHROUGH);
     }
 
+    /**
+     * File-backed (or in-memory if {@code file == null}) defer queue. When {@code file != null},
+     * {@code currentBootId} MUST be a non-blank per-boot identifier (e.g. Android
+     * {@code Settings.Global.BOOT_COUNT}) so deferred acts are dropped across reboots.
+     */
     public DeferQueue(
             File file,
             LongSupplier clockMs,
@@ -101,7 +107,11 @@ public final class DeferQueue {
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
         this.audit = Objects.requireNonNull(audit, "audit");
         this.ttlMs = clampTtl(ttlMs);
-        this.currentBootId = currentBootId == null ? "" : currentBootId.trim();
+        String trimmedBoot = currentBootId == null ? "" : currentBootId.trim();
+        if (file != null && trimmedBoot.isEmpty()) {
+            throw new IllegalArgumentException("non-blank currentBootId required for file-backed DeferQueue");
+        }
+        this.currentBootId = trimmedBoot;
         this.sealer = sealer == null ? Sealer.PASSTHROUGH : sealer;
         loadFromDisk();
     }
@@ -180,32 +190,66 @@ public final class DeferQueue {
     public synchronized List<DeferredItem> raiseForOwnerTurn() {
         long now = clockMs.getAsLong();
         boolean pruned = pruneExpiredLocked(now);
-        if (pruned) {
-            persistLocked();
+        if (pruned && !persistListLocked(items)) {
+            auditEvent("defer.prune_persist_failed", Map.of("remaining", items.size()));
         }
         return List.copyOf(items);
     }
 
-    /** Removes a deferred item by ID (after the owner picks it for re-confirmation or dismisses it). */
+    /** Returns an active deferred item without removing it, or {@code null} if missing/expired. */
+    public synchronized DeferredItem peek(String deferId) {
+        if (deferId == null || deferId.isBlank()) {
+            return null;
+        }
+        pruneExpiredLocked(clockMs.getAsLong());
+        for (DeferredItem item : items) {
+            if (item.deferId().equals(deferId)) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Removes a deferred item by ID ONLY after the updated queue is durably synced to disk, so a
+     * consumed item can never resurrect after an actuator restart. Returns {@code null} if missing,
+     * expired, or if durable persistence failed (fail closed).
+     */
     public synchronized DeferredItem consume(String deferId) {
         if (deferId == null || deferId.isBlank()) {
             return null;
         }
         long now = clockMs.getAsLong();
         pruneExpiredLocked(now);
-        for (Iterator<DeferredItem> it = items.iterator(); it.hasNext(); ) {
-            DeferredItem item = it.next();
-            if (item.deferId().equals(deferId)) {
-                it.remove();
-                persistLocked();
-                auditEvent("defer.consumed", Map.of(
-                        "defer_id", item.deferId(),
-                        "tool", item.toolName(),
-                        "args_sha256", item.argsSha256()));
-                return item;
+        int foundIdx = -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).deferId().equals(deferId)) {
+                foundIdx = i;
+                break;
             }
         }
-        return null;
+        if (foundIdx < 0) {
+            return null;
+        }
+        DeferredItem target = items.get(foundIdx);
+        List<DeferredItem> remaining = new ArrayList<>(items.size() - 1);
+        for (int i = 0; i < items.size(); i++) {
+            if (i != foundIdx) {
+                remaining.add(items.get(i));
+            }
+        }
+        if (!persistListLocked(remaining)) {
+            auditEvent("defer.consume_persist_failed", Map.of(
+                    "defer_id", target.deferId(),
+                    "tool", target.toolName()));
+            return null;
+        }
+        items.remove(foundIdx);
+        auditEvent("defer.consumed", Map.of(
+                "defer_id", target.deferId(),
+                "tool", target.toolName(),
+                "args_sha256", target.argsSha256()));
+        return target;
     }
 
     private boolean pruneExpiredLocked(long now) {
@@ -271,12 +315,16 @@ public final class DeferQueue {
     }
 
     private boolean persistLocked() {
+        return persistListLocked(items);
+    }
+
+    private boolean persistListLocked(List<DeferredItem> snapshot) {
         if (file == null) {
             return true;
         }
         try {
             JSONArray arr = new JSONArray();
-            for (DeferredItem item : items) {
+            for (DeferredItem item : snapshot) {
                 JSONObject o = new JSONObject();
                 o.put("deferId", item.deferId());
                 o.put("toolName", item.toolName());

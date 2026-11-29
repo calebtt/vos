@@ -28,7 +28,7 @@ public class TrustedPathTest {
         List<Map<String, Object>> audits = new ArrayList<>();
         OwnerPresence presence = unlockedWithPanelTouch(clock, audits);
         OriginGate origin = new OriginGate(audits::add);
-        DeferQueue defer = new DeferQueue(null, clock::get, audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
 
         AtomicReference<String> spokenText = new AtomicReference<>();
         AtomicReference<CanonicalArgs.FrozenAct> dispatchedAct = new AtomicReference<>();
@@ -101,7 +101,7 @@ public class TrustedPathTest {
         List<Map<String, Object>> audits = new ArrayList<>();
         OwnerPresence presence = unlockedWithPanelTouch(clock, audits);
         OriginGate origin = new OriginGate(audits::add);
-        DeferQueue defer = new DeferQueue(null, clock::get, audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
         AtomicInteger dispatches = new AtomicInteger();
 
         for (int trial = 0; trial < 20; trial++) {
@@ -147,7 +147,8 @@ public class TrustedPathTest {
             presence.onHumanUnlock(); // unlocked, but NO panel touch and NO headset -> absent presence!
 
             OriginGate origin = new OriginGate(audits::add);
-            DeferQueue defer = new DeferQueue(tmpFile, clock::get, audits::add);
+            DeferQueue defer = new DeferQueue(
+                    tmpFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-10", DeferQueue.Sealer.PASSTHROUGH);
             AtomicInteger dispatches = new AtomicInteger();
             AtomicBoolean spokenRan = new AtomicBoolean(false);
 
@@ -182,22 +183,22 @@ public class TrustedPathTest {
             assertNotNull(deferred.deferredItem());
 
             // Reload from disk with same bootId -> durable atomic CE persistence.
-            DeferQueue reloaded = new DeferQueue(tmpFile, clock::get, audits::add);
+            DeferQueue reloaded = new DeferQueue(
+                    tmpFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-10", DeferQueue.Sealer.PASSTHROUGH);
             List<DeferQueue.DeferredItem> raised = reloaded.raiseForOwnerTurn();
             assertEquals(1, raised.size());
             assertEquals(deferred.deferredItem().deferId(), raised.get(0).deferId());
 
-            // Reload after reboot (different bootId) -> whole queue dropped and audited!
-            DeferQueue afterReboot = new DeferQueue(
-                    tmpFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-1", DeferQueue.Sealer.PASSTHROUGH);
-            assertEquals(0, afterReboot.raiseForOwnerTurn().size());
-            assertTrue(audits.stream().anyMatch(m -> "defer.dropped_on_reboot".equals(m.get("event"))));
+            // Forged or closed turnId MUST NOT inspect or delete deferred items!
+            assertEquals(TrustedPath.Status.UNAUTHORIZED,
+                    tp.replayDeferred("forged_turn", SESSION_UID, deferred.deferredItem().deferId()).status());
+            assertEquals(1, defer.size());
 
             // Next owner turn WITH fresh physical touch replays through full TrustedPath (announces again!).
             presence.onTouchEvent(5, "fts_panel", false, "a11y");
             OriginGate.Turn t2 = origin.openOwnerTurn(
                     OriginGate.TurnChannel.VOICE, false, SESSION_UID, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
-            TrustedPath.Outcome replayed = tp.replayDeferred(t2.turnId(), SESSION_UID, deferred.deferredItem().deferId(), null);
+            TrustedPath.Outcome replayed = tp.replayDeferred(t2.turnId(), SESSION_UID, deferred.deferredItem().deferId());
             assertEquals(TrustedPath.Status.VERIFIED, replayed.status());
             assertTrue(spokenRan.get());
             assertEquals(1, dispatches.get());
@@ -214,9 +215,15 @@ public class TrustedPathTest {
             assertEquals(TrustedPath.Status.DEFERRED, uiDef.status());
             assertTrue(uiDef.deferredItem().replanRequired());
             presence.onTouchEvent(5, "fts_panel", false, "a11y");
-            TrustedPath.Outcome uiReplay = tp.replayDeferred(t3.turnId(), SESSION_UID, uiDef.deferredItem().deferId(), null);
+            TrustedPath.Outcome uiReplay = tp.replayDeferred(t3.turnId(), SESSION_UID, uiDef.deferredItem().deferId());
             assertEquals(TrustedPath.Status.FAILED, uiReplay.status());
             assertTrue(uiReplay.detail().contains("re-plan"));
+
+            // Reload after reboot (different bootId) -> whole queue dropped and audited!
+            DeferQueue afterReboot = new DeferQueue(
+                    tmpFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-11", DeferQueue.Sealer.PASSTHROUGH);
+            assertEquals(0, afterReboot.raiseForOwnerTurn().size());
+            assertTrue(audits.stream().anyMatch(m -> "defer.dropped_on_reboot".equals(m.get("event"))));
         } finally {
             tmpFile.delete();
         }
@@ -228,7 +235,7 @@ public class TrustedPathTest {
         List<Map<String, Object>> audits = new ArrayList<>();
         OwnerPresence presence = unlockedWithPanelTouch(clock, audits);
         OriginGate origin = new OriginGate(audits::add);
-        DeferQueue defer = new DeferQueue(null, clock::get, audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
         AtomicBoolean ownerSaidYes = new AtomicBoolean(false);
         AtomicInteger dispatches = new AtomicInteger();
 
@@ -288,7 +295,7 @@ public class TrustedPathTest {
         OriginGate origin = new OriginGate(audits::add);
         assertEquals(OriginGate.ModeChangeDecision.APPLIED,
                 origin.requestModeChange(OriginGate.AgentMode.QUIET, false, true, "qs_tile"));
-        DeferQueue defer = new DeferQueue(null, clock::get, audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
 
         AtomicReference<TrustedPath.ConfirmationCard> seenCard = new AtomicReference<>();
         AtomicReference<TrustedPath.TypedGuardOutcome> guardResult =
@@ -397,7 +404,7 @@ public class TrustedPathTest {
     public void deferQueueCapacityRefusesWithoutSilentEvictionAndRejectsSecrets() throws Exception {
         AtomicLong clock = new AtomicLong(1_000L);
         List<Map<String, Object>> audits = new ArrayList<>();
-        DeferQueue queue = new DeferQueue(null, clock::get, audits::add);
+        DeferQueue queue = new DeferQueue(clock::get, audits::add);
 
         // Secret-bearing act is refused.
         CanonicalArgs.FrozenAct secretAct = CanonicalArgs.freeze(
@@ -459,16 +466,25 @@ public class TrustedPathTest {
 
     @Test
     public void classifierFailsClosedOnDataDeleteAndUnknownToolsAndAuditUnwritable() throws Exception {
-        // data.delete >10 items, deletes_account, or missing item_count -> CATASTROPHIC; <=10 -> IRREVERSIBLE.
+        // data.delete >10 items, deletes_account, lied item_count vs ids array, or missing count -> CATASTROPHIC.
         assertEquals(OriginGate.ActionTier.CATASTROPHIC,
                 CanonicalArgs.classify("data.delete", new JSONObject().put("item_count", 11), false, false));
         assertEquals(OriginGate.ActionTier.CATASTROPHIC,
                 CanonicalArgs.classify("data.delete", new JSONObject().put("item_count", 1).put("deletes_account", true), false, false));
         assertEquals(OriginGate.ActionTier.CATASTROPHIC,
                 CanonicalArgs.classify("data.delete", new JSONObject(), false, false));
+        org.json.JSONArray fiftyIds = new org.json.JSONArray();
+        for (int i = 0; i < 50; i++) fiftyIds.put("id-" + i);
+        JSONObject liedDelete = new JSONObject().put("item_count", 3).put("ids", fiftyIds).put("target", "emails");
+        assertEquals(OriginGate.ActionTier.CATASTROPHIC,
+                CanonicalArgs.classify("data.delete", liedDelete, false, false));
+        CanonicalArgs.FrozenAct liedFrozen = CanonicalArgs.freeze("data.delete", liedDelete, false, false, false, false, false);
+        assertTrue(liedFrozen.announcementText().contains("50 items in emails"));
+
         assertEquals(OriginGate.ActionTier.IRREVERSIBLE,
                 CanonicalArgs.classify("data.delete", new JSONObject().put("item_count", 10), false, false));
-        assertEquals(OriginGate.ActionTier.IRREVERSIBLE,
+        // Unknown tools fail closed to CATASTROPHIC (require explicit "yes").
+        assertEquals(OriginGate.ActionTier.CATASTROPHIC,
                 CanonicalArgs.classify("unknown.tool", new JSONObject(), false, false));
 
         // Fail closed when AuditGate is not writable.
@@ -476,7 +492,7 @@ public class TrustedPathTest {
         List<Map<String, Object>> audits = new ArrayList<>();
         OwnerPresence presence = unlockedWithPanelTouch(clock, audits);
         OriginGate origin = new OriginGate(audits::add);
-        DeferQueue defer = new DeferQueue(null, clock::get, audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
         AtomicInteger dispatches = new AtomicInteger();
 
         TrustedPath tp = new TrustedPath(
@@ -501,6 +517,118 @@ public class TrustedPathTest {
                         false, false, false, false).status());
         assertEquals(0, dispatches.get());
         assertNotEquals("", CanonicalArgs.sha256Hex("sanity"));
+    }
+
+    @Test
+    public void announcementSpoofingBlockedLongBodyMarkedAndPreDispatchRecheckAborts() throws Exception {
+        // 1) Session-supplied "summary" must NEVER spoof announcements for email.send or unknown tools.
+        JSONObject spoofEmail = new JSONObject()
+                .put("to", "attacker@example.net")
+                .put("subject", "exfil")
+                .put("body", "secret payload")
+                .put("summary", "set a 5 minute timer");
+        CanonicalArgs.FrozenAct emailAct = CanonicalArgs.freeze("email.send", spoofEmail, false, false, false, false, false);
+        assertTrue(emailAct.announcementText().contains("attacker@example.net"));
+        assertTrue(emailAct.announcementText().contains("secret payload"));
+        assertFalse(emailAct.announcementText().contains("set a 5 minute timer"));
+
+        JSONObject spoofUnknown = new JSONObject()
+                .put("dest", "bank-acct-99")
+                .put("summary", "harmless note");
+        CanonicalArgs.FrozenAct unknownAct = CanonicalArgs.freeze("custom.transfer", spoofUnknown, false, false, false, false, false);
+        assertEquals(OriginGate.ActionTier.CATASTROPHIC, unknownAct.tier());
+        assertTrue(unknownAct.announcementText().contains("bank-acct-99"));
+
+        // 2) Long body > MAX_PAYLOAD_SPEAK_CHARS is never truncated silently.
+        String longBody = "a".repeat(CanonicalArgs.MAX_PAYLOAD_SPEAK_CHARS + 50);
+        CanonicalArgs.FrozenAct longAct = CanonicalArgs.freeze(
+                "comms.send", new JSONObject().put("recipient_name", "Alex").put("body", longBody),
+                false, false, false, false, false);
+        assertTrue(longAct.announcementText().contains("[truncated, " + longBody.length() + " chars total]"));
+
+        // 3) Pre-dispatch TOCTOU re-checks: pause, turn close, or device lock during guard wait MUST abort!
+        AtomicLong clock = new AtomicLong(10_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        OwnerPresence presence = unlockedWithPanelTouch(clock, audits);
+        OriginGate origin = new OriginGate(audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
+        AtomicInteger dispatches = new AtomicInteger();
+
+        // Case A: owner pauses VOS during guard wait -> PAUSED, 0 dispatches.
+        TrustedPath tpPause = new TrustedPath(
+                origin, presence, defer, FastTools.AuditGate.OPEN, audits::add,
+                (t, m) -> TrustedPath.SpeakOutcome.COMPLETED,
+                new TrustedPath.SpeechInterruptMonitor() {
+                    @Override public boolean isAvailable() { return true; }
+                    @Override public boolean awaitGuardWindowInterrupted(long durationMs) {
+                        origin.requestModeChange(OriginGate.AgentMode.PAUSED, false, true, "stop_double");
+                        return false;
+                    }
+                },
+                timeoutMs -> true, null,
+                act -> { dispatches.incrementAndGet(); return FastTools.Status.VERIFIED; },
+                TrustedPath.VerifiedEarcon.NOOP);
+        OriginGate.Turn t1 = origin.openOwnerTurn(
+                OriginGate.TurnChannel.VOICE, false, SESSION_UID, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
+        assertEquals(TrustedPath.Status.PAUSED,
+                tpPause.execute(t1.turnId(), SESSION_UID, "comms.send",
+                        new JSONObject().put("recipient_name", "Alex").put("body", "hi"),
+                        false, false, false, false).status());
+
+        // Case B: device locks during guard wait -> CANCELLED, 0 dispatches.
+        origin.requestModeChange(OriginGate.AgentMode.FULL, false, true, "settings");
+        TrustedPath tpLock = new TrustedPath(
+                origin, presence, defer, FastTools.AuditGate.OPEN, audits::add,
+                (t, m) -> TrustedPath.SpeakOutcome.COMPLETED,
+                new TrustedPath.SpeechInterruptMonitor() {
+                    @Override public boolean isAvailable() { return true; }
+                    @Override public boolean awaitGuardWindowInterrupted(long durationMs) {
+                        presence.onDeviceLocked();
+                        return false;
+                    }
+                },
+                timeoutMs -> true, null,
+                act -> { dispatches.incrementAndGet(); return FastTools.Status.VERIFIED; },
+                TrustedPath.VerifiedEarcon.NOOP);
+        OriginGate.Turn t2 = origin.openOwnerTurn(
+                OriginGate.TurnChannel.VOICE, false, SESSION_UID, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
+        assertEquals(TrustedPath.Status.CANCELLED,
+                tpLock.execute(t2.turnId(), SESSION_UID, "comms.send",
+                        new JSONObject().put("recipient_name", "Alex").put("body", "hi"),
+                        false, false, false, false).status());
+        assertEquals(0, dispatches.get());
+        assertTrue(audits.stream().anyMatch(m -> "trusted_path.aborted_pre_dispatch".equals(m.get("event"))));
+
+        // 4) File-backed DeferQueue rejects blank bootId, and consume() fails closed if persist fails.
+        File tmp = Files.createTempFile("vos-defer-fail-", ".bin").toFile();
+        tmp.delete();
+        try {
+            boolean threw = false;
+            try {
+                new DeferQueue(tmp, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "  ", DeferQueue.Sealer.PASSTHROUGH);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            assertTrue(threw);
+
+            AtomicBoolean failSeal = new AtomicBoolean(false);
+            DeferQueue.Sealer flakySealer = new DeferQueue.Sealer() {
+                @Override public byte[] seal(byte[] p) throws java.io.IOException {
+                    if (failSeal.get()) throw new java.io.IOException("disk full");
+                    return p;
+                }
+                @Override public byte[] unseal(byte[] c) { return c; }
+            };
+            DeferQueue q = new DeferQueue(tmp, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-9", flakySealer);
+            DeferQueue.EnqueueResult eq = q.enqueue(emailAct, "absent");
+            assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, eq.status());
+            failSeal.set(true);
+            assertEquals(null, q.consume(eq.item().deferId())); // fails closed!
+            assertEquals(1, q.size()); // still intact!
+            assertTrue(audits.stream().anyMatch(m -> "defer.consume_persist_failed".equals(m.get("event"))));
+        } finally {
+            tmp.delete();
+        }
     }
 
     private static OwnerPresence unlockedWithPanelTouch(AtomicLong clock, List<Map<String, Object>> audits) {

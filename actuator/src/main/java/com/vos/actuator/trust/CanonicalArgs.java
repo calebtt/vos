@@ -31,8 +31,12 @@ import org.json.JSONObject;
  */
 public final class CanonicalArgs {
     public static final String CANONICAL_PREFIX = "vos.tp.args/1\n";
-    private static final int MAX_PAYLOAD_SPEAK_CHARS = 180;
-    private static final int MAX_LABEL_CHARS = 64;
+    /**
+     * Full body is spoken/shown up to this generous safety bound; if exceeded, an explicit
+     * truncation marker with total character count is appended so text is never cut silently.
+     */
+    public static final int MAX_PAYLOAD_SPEAK_CHARS = 2_000;
+    private static final int MAX_LABEL_CHARS = 128;
 
     private static final Set<String> ALWAYS_CATASTROPHIC = Set.of(
             "commerce.pay",
@@ -100,19 +104,19 @@ public final class CanonicalArgs {
             return OriginGate.ActionTier.CATASTROPHIC;
         }
         if ("data.delete".equals(tool)) {
-            // §5.5 step 6: data.delete of >10 items or any account is catastrophic. Fail closed if
-            // item_count is missing or invalid!
+            // §5.5 step 6: data.delete of >10 items or any account is catastrophic. Never trust a
+            // smaller session-reported item_count over actual ids/items arrays; fail closed if
+            // missing, negative, non-integer, or bulk/recursive.
             if (resolvedArgs == null) {
                 return OriginGate.ActionTier.CATASTROPHIC;
             }
-            if (resolvedArgs.optBoolean("deletes_account", false)) {
+            if (resolvedArgs.optBoolean("deletes_account", false)
+                    || resolvedArgs.optBoolean("all", false)
+                    || resolvedArgs.optBoolean("recursive", false)) {
                 return OriginGate.ActionTier.CATASTROPHIC;
             }
-            if (!resolvedArgs.has("item_count")) {
-                return OriginGate.ActionTier.CATASTROPHIC;
-            }
-            int count = resolvedArgs.optInt("item_count", -1);
-            if (count < 0 || count > 10) {
+            int effectiveCount = effectiveDeleteCount(resolvedArgs);
+            if (effectiveCount < 0 || effectiveCount > 10) {
                 return OriginGate.ActionTier.CATASTROPHIC;
             }
             return OriginGate.ActionTier.IRREVERSIBLE;
@@ -126,8 +130,44 @@ public final class CanonicalArgs {
         if (REVERSIBLE_TOOLS.contains(tool)) {
             return OriginGate.ActionTier.REVERSIBLE;
         }
-        // Fail closed on unknown tools: never downgrade to READ or REVERSIBLE.
-        return OriginGate.ActionTier.IRREVERSIBLE;
+        // Fail closed on unknown tools: an unfamiliar tool name could perform a payment or reset,
+        // so require full catastrophic confirmation ("yes") rather than downgrading.
+        return OriginGate.ActionTier.CATASTROPHIC;
+    }
+
+    /**
+     * Computes the conservative effective deletion count from resolved args: takes the maximum of
+     * {@code item_count} and the length of any {@code ids}/{@code items} array, returning {@code -1}
+     * (fail closed -> catastrophic) if no valid non-negative count can be determined.
+     */
+    static int effectiveDeleteCount(JSONObject args) {
+        int arrayCount = -1;
+        JSONArray ids = args.optJSONArray("ids");
+        if (ids != null) {
+            arrayCount = Math.max(arrayCount, ids.length());
+        }
+        JSONArray items = args.optJSONArray("items");
+        if (items != null) {
+            arrayCount = Math.max(arrayCount, items.length());
+        }
+        int reported = -1;
+        if (args.has("item_count")) {
+            Object raw = args.opt("item_count");
+            if (raw instanceof Number n) {
+                double d = n.doubleValue();
+                if (Double.isFinite(d) && d == Math.rint(d) && d >= 0 && d <= Integer.MAX_VALUE) {
+                    reported = (int) d;
+                } else {
+                    return -1; // invalid/negative/fractional count -> fail closed
+                }
+            } else {
+                return -1; // non-numeric count -> fail closed
+            }
+        }
+        if (reported < 0 && arrayCount < 0) {
+            return -1;
+        }
+        return Math.max(reported, arrayCount);
     }
 
     /**
@@ -192,6 +232,33 @@ public final class CanonicalArgs {
             String target = dest.isEmpty() ? recipient : recipient + " (" + dest + ")";
             return "VOS confirm — " + cue + " Sending to " + target + ": \"" + body + "\"";
         }
+        if ("comms.call".equals(lower)) {
+            String callee = sanitizeLabel(args.optString("callee_name", "unknown contact"));
+            String number = sanitizeLabel(args.optString("phone_number", ""));
+            String target = number.isEmpty() ? callee : callee + " (" + number + ")";
+            return "VOS confirm — " + cue + " Calling " + target + ".";
+        }
+        if ("email.send".equals(lower)) {
+            String to = sanitizeLabel(args.optString("to", "unknown recipient"));
+            String subject = sanitizeLabel(args.optString("subject", ""));
+            String body = sanitizePayload(args.optString("body", ""));
+            return "VOS confirm — " + cue + " Emailing " + to
+                    + (subject.isEmpty() ? "" : " subject \"" + subject + "\"")
+                    + ": \"" + body + "\"";
+        }
+        if ("calendar.delete".equals(lower)) {
+            String title = sanitizeLabel(args.optString("event_title", args.optString("event_id", "calendar event")));
+            return "VOS confirm — " + cue + " Deleting calendar event \"" + title + "\".";
+        }
+        if ("app.uninstall".equals(lower)) {
+            String pkg = sanitizeLabel(args.optString("package", args.optString("app_name", "unknown app")));
+            return "VOS confirm — " + cue + " Uninstalling app " + pkg + ".";
+        }
+        if ("vault.fill_secret".equals(lower)) {
+            String label = sanitizeLabel(args.optString("entry_label", args.optString("slot", "vault entry")));
+            String target = sanitizeLabel(args.optString("target_domain", args.optString("target_package", "active app")));
+            return "VOS confirm — " + cue + " Filling vault credential " + label + " into " + target + ".";
+        }
         if ("commerce.pay".equals(lower)) {
             String payee = sanitizeLabel(args.optString("payee", "unknown payee"));
             String amount = sanitizeLabel(args.optString("amount", "unspecified amount"));
@@ -201,11 +268,17 @@ public final class CanonicalArgs {
             String base = "VOS catastrophic confirm — " + cue + " Paying " + total + " to " + payee;
             return memo.isEmpty() ? base : base + " — memo: \"" + memo + "\"";
         }
+        if ("system.reset".equals(lower) || "account.change".equals(lower) || "settings.security".equals(lower)) {
+            String rawCanonical = sanitizePayload(canonicalizeObject(args));
+            return "VOS catastrophic confirm — " + cue + " Running " + sanitizeLabel(toolName)
+                    + " with args: \"" + rawCanonical + "\"";
+        }
         if ("data.delete".equals(lower)) {
             String target = sanitizeLabel(args.optString("target", "items"));
-            int count = args.optInt("item_count", -1);
+            int count = effectiveDeleteCount(args);
             boolean acct = args.optBoolean("deletes_account", false);
-            String scope = acct ? "account " + target : (count >= 0 ? count + " items in " + target : target);
+            String scope = acct ? "account " + target
+                    : (count >= 0 ? count + " items in " + target : "unspecified items in " + target);
             return "VOS confirm — " + cue + " Deleting " + scope + ".";
         }
         if ("ui.commit".equals(lower)) {
@@ -215,9 +288,11 @@ public final class CanonicalArgs {
             String base = "VOS confirm — " + cue + " Tapping " + button + " in " + app;
             return draft.isEmpty() ? base : base + " with draft: \"" + draft + "\"";
         }
-        String summary = sanitizePayload(args.optString("summary", ""));
-        String base = "VOS confirm — " + cue + " Running " + sanitizeLabel(toolName);
-        return summary.isEmpty() ? base + "." : base + ": \"" + summary + "\"";
+        // NEVER trust a session-supplied free-form "summary" field: serialize the actual canonical
+        // arguments directly so the owner always hears/sees the true tool and arguments.
+        String canonicalArgs = sanitizePayload(canonicalizeObject(args));
+        return "VOS confirm — " + cue + " Running " + sanitizeLabel(toolName)
+                + " with args: \"" + canonicalArgs + "\"";
     }
 
     /** Produces deterministic sorted-key JSON with no extraneous whitespace. */
@@ -299,31 +374,30 @@ public final class CanonicalArgs {
         if (s == null || s.isEmpty()) {
             return "";
         }
-        StringBuilder out = new StringBuilder(Math.min(s.length(), maxLen));
+        StringBuilder normalized = new StringBuilder(s.length());
         boolean pendingSpace = false;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (Character.isISOControl(c) || Character.getType(c) == Character.FORMAT) {
-                pendingSpace = out.length() > 0;
+                pendingSpace = normalized.length() > 0;
                 continue;
             }
             if (Character.isWhitespace(c)) {
-                pendingSpace = out.length() > 0;
+                pendingSpace = normalized.length() > 0;
                 continue;
             }
             if (pendingSpace) {
-                if (out.length() >= maxLen) {
-                    break;
-                }
-                out.append(' ');
+                normalized.append(' ');
                 pendingSpace = false;
             }
-            if (out.length() >= maxLen) {
-                break;
-            }
             // Escape double quotes so untrusted payload cannot close the quote framing.
-            out.append(c == '"' ? '\'' : c);
+            normalized.append(c == '"' ? '\'' : c);
         }
-        return out.toString().trim();
+        String full = normalized.toString().trim();
+        if (full.length() <= maxLen) {
+            return full;
+        }
+        // Never silently truncate: mark truncation explicitly with total character count.
+        return full.substring(0, maxLen).trim() + "... [truncated, " + full.length() + " chars total]";
     }
 }

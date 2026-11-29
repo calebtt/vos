@@ -86,11 +86,16 @@ public class OwnerPresenceTest {
         assertFalse(p.hasUnbrokenHeadsetAcl("AA:BB:CC:DD:EE:01"));
         assertFalse(p.check(OwnerPresence.SummonSource.HEADSET, "AA:BB:CC:DD:EE:01").present());
 
-        // Device lock clears presence; presence never unlocks a locked phone.
+        // Device lock blocks irreversible check(), while preserving unbroken headset ACL strictly for
+        // §5.7 locked private reads until ACL disconnects. Presence never unlocks a locked phone.
         p.onHumanUnlock();
         assertTrue(p.hasUnbrokenHeadsetAcl("AA:BB:CC:DD:EE:01"));
         p.onDeviceLocked();
-        assertFalse(p.hasUnbrokenHeadsetAcl("AA:BB:CC:DD:EE:01"));
+        assertTrue(p.isLocked());
         assertFalse(p.check(OwnerPresence.SummonSource.PHONE_LOCKED, "AA:BB:CC:DD:EE:01").present());
+        assertFalse(p.check(OwnerPresence.SummonSource.HEADSET, "AA:BB:CC:DD:EE:01").present());
+        assertTrue(p.checkLockedPrivateRead("AA:BB:CC:DD:EE:01").present());
+        p.onAclDisconnected("AA:BB:CC:DD:EE:01");
+        assertFalse(p.checkLockedPrivateRead("AA:BB:CC:DD:EE:01").present());
     }
 }

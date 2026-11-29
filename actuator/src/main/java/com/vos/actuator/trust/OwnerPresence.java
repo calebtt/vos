@@ -145,12 +145,16 @@ public final class OwnerPresence {
         // unbrokenSinceHumanUnlock.
     }
 
-    /** Records device lock (keyguard engaged). Clears unlocked state, touch freshness, and Leg (a). */
+    /**
+     * Records device lock (keyguard engaged). Clears unlocked state and touch freshness, while
+     * preserving unbroken headset ACL anchors (which break only on {@link #onAclDisconnected}) so
+     * §5.7 private reads on a locked phone can check {@link #checkLockedPrivateRead(String)}.
+     * Irreversible acts still fail closed when locked via {@link #check}.
+     */
     public synchronized void onDeviceLocked() {
         this.locked = true;
         this.interactive = false;
         this.lastPhysicalTouchMs = -1L;
-        this.unbrokenSinceHumanUnlock.clear();
     }
 
     /** Updates screen interactive state (screen on vs off/dozing). */
@@ -264,6 +268,18 @@ public final class OwnerPresence {
             }
         }
         return false;
+    }
+
+    /**
+     * Evaluates §5.7 presence specifically for private reads on a locked phone (requires an
+     * allowlisted headset with an unbroken ACL link since the last human unlock). Never unlocks
+     * the phone and never authorizes irreversible acts.
+     */
+    public synchronized CheckResult checkLockedPrivateRead(String summonHeadsetId) {
+        if (hasUnbrokenHeadsetAcl(summonHeadsetId)) {
+            return CheckResult.present(Leg.HEADSET, "locked_private_read_unbroken_headset_acl");
+        }
+        return CheckResult.absent("no_unbroken_headset_acl_for_locked_private_read");
     }
 
     /**
