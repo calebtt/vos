@@ -420,4 +420,14 @@ public class UiStepRunnerEscalationAndMinimizationTest {
         assertTrue(act.executedActions.get(2).contains("\"id\":\"e2\""));
         assertTrue(events(audit, "ui.escalation_exhausted").isEmpty());
     }
+
+    @Test
+    public void sentinelInPrimaryForegroundKeyFallsBackToForegroundPkg() {
+        org.json.JSONObject mixed = new org.json.JSONObject(Map.of(
+                "foreground_package", "[blocked]",
+                "foreground_pkg", "com.android.systemui"));
+        assertEquals("com.android.systemui", UiObservationSanitizer.foregroundPackage(mixed));
+        org.json.JSONObject onlySentinel = new org.json.JSONObject(Map.of("foreground_pkg", "[scope_empty]"));
+        assertEquals("", UiObservationSanitizer.foregroundPackage(onlySentinel));
+    }
 }

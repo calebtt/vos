@@ -1279,12 +1279,14 @@ public class XaiRealtimeBackendTest {
 
     /** Script side: waits (bounded) until the session's heard note has reached the vendor. */
     private void awaitNoteSeen() throws InterruptedException {
-        awaitUntil(() -> vendorLog.contains("got conversation.item.create note"), 5_000);
+        assertTrue("timed out waiting for heard note at vendor",
+                awaitUntil(() -> vendorLog.contains("got conversation.item.create note"), 5_000));
     }
 
     /** Script side: waits (bounded) until the vendor has answered {@code n} heard notes. */
     private void awaitNotesAnswered(int n) throws InterruptedException {
-        awaitUntil(() -> notesAnswered.get() >= n, 5_000);
+        assertTrue("timed out waiting for " + n + " answered heard notes",
+                awaitUntil(() -> notesAnswered.get() >= n, 5_000));
     }
 
     private interface Script {
@@ -1367,8 +1369,9 @@ public class XaiRealtimeBackendTest {
                                     + "\"role\":\"system\",\"content\":" + item.optJSONArray("content") + "}}"
                             : answer == NoteAnswer.REFUSED ? xaiError("invalid_event") : null;
                     if (reply != null && answerDelayMs == 0) {
-                        ws.send(reply);
-                        notesAnswered.incrementAndGet();
+                        if (ws.send(reply)) {
+                            notesAnswered.incrementAndGet();
+                        }
                     } else if (reply != null) {
                         new Thread(() -> {
                             try {
@@ -1376,8 +1379,9 @@ public class XaiRealtimeBackendTest {
                             } catch (InterruptedException ignored) {
                                 // test
                             }
-                            ws.send(reply);
-                            notesAnswered.incrementAndGet();
+                            if (ws.send(reply)) {
+                                notesAnswered.incrementAndGet();
+                            }
                         }).start();
                     }
                 }

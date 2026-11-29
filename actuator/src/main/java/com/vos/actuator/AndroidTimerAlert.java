@@ -171,31 +171,49 @@ final class AndroidTimerAlert implements TimerFireAudit.AlertSink {
     }
 
     private boolean playTone() {
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper == null) {
+                return false;
+            }
+            Handler main = new Handler(mainLooper);
+            if (Looper.myLooper() == mainLooper) {
+                return startToneOnMain(main);
+            }
+            return main.post(() -> startToneOnMain(main));
+        } catch (RuntimeException e) { // no audio HAL (headless / emulator), or SecurityException
+            return false;
+        }
+    }
+
+    /** Creates, starts, and schedules release of {@link ToneGenerator} strictly on the main looper thread. */
+    private static boolean startToneOnMain(Handler main) {
         ToneGenerator tone = null;
         try {
             tone = new ToneGenerator(AudioManager.STREAM_ALARM, TONE_VOLUME);
             if (!tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, TONE_MS)) {
-                tone.release();
+                safeRelease(tone);
                 return false;
             }
             ToneGenerator started = tone;
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                try {
-                    started.release();
-                } catch (RuntimeException ignored) {
-                    // Already released or the audio service went away.
-                }
-            }, TONE_MS + 200L);
-            return true;
-        } catch (RuntimeException e) { // no audio HAL (headless / emulator), or SecurityException
-            if (tone != null) {
-                try {
-                    tone.release();
-                } catch (RuntimeException ignored) {
-                    // Nothing left to release.
-                }
+            if (!main.postDelayed(() -> safeRelease(started), TONE_MS + 200L)) {
+                safeRelease(started);
+                return false;
             }
+            return true;
+        } catch (RuntimeException e) {
+            safeRelease(tone);
             return false;
+        }
+    }
+
+    private static void safeRelease(ToneGenerator tone) {
+        if (tone != null) {
+            try {
+                tone.release();
+            } catch (RuntimeException ignored) {
+                // Already released or the audio service went away.
+            }
         }
     }
 }

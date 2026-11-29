@@ -79,19 +79,27 @@ final class UiObservationSanitizer {
 
     /**
      * Foreground package of an observation: {@code foreground_package}, falling back to the
-     * {@code foreground_pkg} key that {@code UiActionCodec.encodeObservation} emits. Bracketed
-     * actuator sentinels ({@code [blocked]}, {@code [scope_empty]}) are not packages and map to
-     * {@code ""}.
+     * {@code foreground_pkg} key that {@code UiActionCodec.encodeObservation} emits. Blank values
+     * and bracketed actuator sentinels ({@code [blocked]}, {@code [scope_empty]}) are treated as
+     * absent before falling back.
      */
     static String foregroundPackage(JSONObject obs) {
         if (obs == null) {
             return "";
         }
-        String fg = obs.optString("foreground_package", "").trim();
-        if (fg.isEmpty()) {
-            fg = obs.optString("foreground_pkg", "").trim();
+        String primary = normalizePackage(obs.optString("foreground_package", ""));
+        if (!primary.isEmpty()) {
+            return primary;
         }
-        return fg.startsWith("[") ? "" : fg;
+        return normalizePackage(obs.optString("foreground_pkg", ""));
+    }
+
+    private static String normalizePackage(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty() || (s.startsWith("[") && s.endsWith("]"))) {
+            return "";
+        }
+        return s;
     }
 
     Sanitized sanitize(JSONObject rawObs, Set<String> scopePackages) throws JSONException {
