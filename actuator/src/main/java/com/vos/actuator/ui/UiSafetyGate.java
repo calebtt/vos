@@ -62,8 +62,11 @@ public final class UiSafetyGate {
     private static final Pattern BLOCKED_TITLES = Pattern.compile(
             "(?i)\\b(lock screen|enter pin|enter password|confirm your pin|biometric|security & privacy)\\b");
 
-    /** §5.5 step 1 English commit-button lexicon (matched as whole words). */
-    private static final Pattern COMMIT_LEXICON = Pattern.compile(
+    /**
+     * §5.5 step 1 English commit-button lexicon (matched as whole words). Single source of truth
+     * shared with {@link CommitButtonClassifier}.
+     */
+    static final Pattern COMMIT_LEXICON = Pattern.compile(
             "(?i)\\b(send|pay|buy|place order|confirm|delete|remove|post|publish|transfer|uninstall|sign out|log out|reset|purchase|checkout)\\b");
 
     /** Browsers whose URL bar and web inputs count as {@code to: network} (decision 32). */
@@ -73,6 +76,8 @@ public final class UiSafetyGate {
     /** Normalized high-risk string → source app package (decision 32 exact-copy taint set). */
     private final Map<String, String> taintSet = new HashMap<>();
     private final Set<String> financeAndCommsPackages;
+    /** Optional OCR-backed commit classifier for unlabeled buttons (M3-UI-04 #161); null = labels only. */
+    private volatile CommitButtonClassifier commitClassifier;
 
     public UiSafetyGate() {
         this(Set.of());
@@ -81,6 +86,20 @@ public final class UiSafetyGate {
     public UiSafetyGate(Set<String> financeAndCommsPackages) {
         this.financeAndCommsPackages = financeAndCommsPackages == null
                 ? Set.of() : Collections.unmodifiableSet(financeAndCommsPackages);
+    }
+
+    public UiSafetyGate(Set<String> financeAndCommsPackages, CommitButtonClassifier commitClassifier) {
+        this(financeAndCommsPackages);
+        this.commitClassifier = commitClassifier;
+    }
+
+    /**
+     * Attaches a {@link CommitButtonClassifier} so unlabeled icon/image/canvas commit buttons are
+     * detected via local on-device OCR. Returns {@code this}.
+     */
+    public UiSafetyGate withCommitClassifier(CommitButtonClassifier classifier) {
+        this.commitClassifier = classifier;
+        return this;
     }
 
     /** Records a high-risk string (e.g. OTP code) released from {@code sourcePkg} during this task. */
@@ -169,15 +188,21 @@ public final class UiSafetyGate {
         }
 
         // Commit-button & irreversible-action check (§5.5 step 1).
-        if (target != null && isCommitTap(action, target, targetPkg)) {
+        CommitButtonClassifier.Classification commit =
+                target != null ? classifyCommitTap(action, snapshot, target, targetPkg) : null;
+        if (commit != null && commit.isCommit()) {
             String effectClass = financeAndCommsPackages.contains(targetPkg) ? "comms.or.finance" : "ui.commit";
+            boolean viaOcr = CommitButtonClassifier.SOURCE_OCR.equals(commit.source());
             if (!ownerPresent) {
                 return new Veto("owner_absent", effectClass, actId,
-                        "irreversible UI commit deferred: owner not present");
+                        "irreversible UI commit deferred: owner not present"
+                                + (viaOcr ? " (unlabeled commit button (OCR))" : ""));
             }
             if (!action.confirmedByTrustedPath) {
-                return new Veto("needs_confirmation", effectClass, actId,
-                        "commit button \"" + target.safeLabel() + "\" requires trusted-path announcement");
+                return new Veto("needs_confirmation", effectClass, actId, viaOcr
+                        ? "unlabeled commit button (OCR) \"" + commit.matchedWord()
+                                + "\" requires trusted-path announcement"
+                        : "commit button \"" + target.safeLabel() + "\" requires trusted-path announcement");
             }
         }
         return null;
@@ -294,17 +319,35 @@ public final class UiSafetyGate {
         return (int) d;
     }
 
+    /**
+     * Whether tapping {@code target} is a commit: the label/finance-comms rule, plus the attached
+     * {@link CommitButtonClassifier}'s local OCR fallback for unlabeled nodes when present.
+     */
+    public boolean isCommitTap(UiAction action, ScreenSnapshot snapshot, UiNode target, String targetPkg) {
+        CommitButtonClassifier.Classification c = classifyCommitTap(action, snapshot, target, targetPkg);
+        return c != null && c.isCommit();
+    }
+
+    private CommitButtonClassifier.Classification classifyCommitTap(UiAction action,
+            ScreenSnapshot snapshot, UiNode target, String targetPkg) {
+        if (action.kind != UiAction.Kind.TAP && action.kind != UiAction.Kind.LONG_PRESS) {
+            return null;
+        }
+        CommitButtonClassifier.Classification labeled =
+                CommitButtonClassifier.classifyLabel(target, targetPkg, financeAndCommsPackages);
+        if (labeled.isCommit()) {
+            return labeled;
+        }
+        CommitButtonClassifier classifier = commitClassifier;
+        return classifier == null ? null : classifier.classify(snapshot, target, targetPkg);
+    }
+
     /** Whether tapping {@code target} matches the commit lexicon or a finance/comms submit button. */
     public boolean isCommitTap(UiAction action, UiNode target, String targetPkg) {
         if (action.kind != UiAction.Kind.TAP && action.kind != UiAction.Kind.LONG_PRESS) {
             return false;
         }
-        String combined = target.text + " " + target.contentDesc + " " + target.resourceId;
-        if (COMMIT_LEXICON.matcher(combined).find()) {
-            return true;
-        }
-        return financeAndCommsPackages.contains(targetPkg)
-                && ("button".equalsIgnoreCase(target.role) || target.resourceId.toLowerCase(Locale.ROOT).contains("submit"));
+        return CommitButtonClassifier.classifyLabel(target, targetPkg, financeAndCommsPackages).isCommit();
     }
 
     /** Decision 32 normalization: NFKC fold, lowercase, strip whitespace and common separators. */
