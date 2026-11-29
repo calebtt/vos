@@ -6,6 +6,7 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
+import com.vos.ipc.AgentMsgWire;
 import com.vos.ipc.BinderGuard;
 import com.vos.ipc.Grant;
 import com.vos.ipc.IVosActuator;
@@ -86,6 +87,13 @@ public final class ActuatorService extends Service {
         public String executeUiAction(String turnId, String actionJson, String scopeJson) {
             guard.require(Binder.getCallingUid(), Grant.SESSION_CORE);
             return ((ActuatorApp) getApplication()).uiAgentBridge().execute(turnId, actionJson, scopeJson);
+        }
+
+        @Override
+        public String sendAgentMsg(String msgJson) {
+            guard.require(Binder.getCallingUid(), Grant.SESSION_CORE);
+            ActuatorApp app = (ActuatorApp) getApplication();
+            return AgentMsgWire.handleFromSession(msgJson, app.teamRuntime().bus(), app.audit()::record);
         }
     };
 

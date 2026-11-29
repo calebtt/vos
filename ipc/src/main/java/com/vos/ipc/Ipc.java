@@ -10,9 +10,10 @@ public final class Ipc {
      * 4: modelCallStarted/modelCallEnded (the generating indicator). 5: typed turns
      * (onTypedTurn, recentThread, typedReply). 6: onTurnClosed ends a typed turn (the owner's stop),
      * and the session answers it with endTurn. 7: observeScreen and executeUiAction for the modern
-     * computer-use and zero-knowledge vault bridge.
+     * computer-use and zero-knowledge vault bridge. 8: sendAgentMsg on both IVosActuator and
+     * IVosSession for cross-UID AgentMsg envelopes (§3.4, §3.7, M1-TEAM-01/02/03).
      */
-    public static final int PROTOCOL_VERSION = 7;
+    public static final int PROTOCOL_VERSION = 8;
 
     /** Turn audio on both pipes: mono, signed 16-bit little-endian, at this rate (§3.2). */
     public static final int TURN_SAMPLE_RATE = 16000;

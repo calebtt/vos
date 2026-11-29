@@ -56,4 +56,13 @@ interface IVosActuator {
      * NEEDS_USER, or FAILED), oracle detail, and any typed Q23 veto.
      */
     String executeUiAction(String turnId, String actionJson, String scopeJson);
+
+    /**
+     * Dispatches one cross-UID {@link com.vos.ipc.AgentMsg} JSON envelope from a session role
+     * ({@code !from.actuator}) to an actuator role ({@code to.actuator}) through the actuator's
+     * {@link com.vos.ipc.AgentTeamBus} (protocol v8, §3.4, §3.7). Refuses any spoofed actuator
+     * {@code from_role}, oversized payload, or malformed JSON; returns JSON
+     * {@code {outcome, verdict, reason?, reply?}}.
+     */
+    String sendAgentMsg(String msgJson);
 }

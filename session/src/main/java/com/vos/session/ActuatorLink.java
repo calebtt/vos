@@ -4,6 +4,9 @@ import android.content.Context;
 import android.os.IBinder;
 import android.os.RemoteException;
 import android.util.Log;
+import com.vos.ipc.AgentMsg;
+import com.vos.ipc.AgentMsgWire;
+import com.vos.ipc.AgentTeamBus;
 import com.vos.ipc.IVosActuator;
 import com.vos.ipc.Ipc;
 import com.vos.ipc.PeerLink;
@@ -116,6 +119,31 @@ final class ActuatorLink implements TypedTurns.Actuator, UiStepRunner.Actuator {
             return ready.get(2, TimeUnit.SECONDS).executeUiAction(turnId, actionJson, scopeJson);
         } catch (Exception e) {
             return "{\"status\":\"FAILED\",\"reason\":\"ipc_unreachable\",\"detail\":\"the actuator could not be reached\"}";
+        }
+    }
+
+    /** Sends one validated cross-UID session → actuator {@link AgentMsg} over protocol v8 Binder. */
+    AgentMsgWire.WireResponse sendAgentMsg(AgentMsg msg) {
+        if (msg == null || msg.from == null || msg.to == null || msg.from.actuator || !msg.to.actuator) {
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, "must send from a session role to an actuator role", null);
+        }
+        String bad = msg.check();
+        if (bad != null) {
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED, AgentTeamBus.VERDICT_REFUSED, bad, null);
+        }
+        String wire = msg.toJson();
+        if (wire.length() > AgentMsgWire.MAX_WIRE_CHARS) {
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, "agent message exceeds wire size cap", null);
+        }
+        CompletableFuture<IVosActuator> ready = new CompletableFuture<>();
+        send(ready::complete);
+        try {
+            return AgentMsgWire.parseResponse(ready.get(2, TimeUnit.SECONDS).sendAgentMsg(wire));
+        } catch (Exception e) {
+            return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                    AgentMsgWire.VERDICT_REFUSED_WIRE, "the actuator could not be reached", null);
         }
     }
 
