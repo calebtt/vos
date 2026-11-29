@@ -167,14 +167,16 @@ public final class UiActionCodec {
             List<VaultEntry.Handle> vaultHandles, Predicate<UiNode> vaultFilledRedactor,
             boolean blockedSurface) {
         try {
+            boolean emptyScope = allowedPackages == null || allowedPackages.isEmpty();
+            boolean suppress = blockedSurface || emptyScope;
             JSONObject root = new JSONObject();
             root.put("status", "OK");
             root.put("settled", settledState.name());
             root.put("tree_gen", snap.treeGen);
-            root.put("foreground_pkg", blockedSurface ? "[blocked]" : snap.foregroundPackage);
-            root.put("activity", blockedSurface ? "" : snap.activityName);
-            root.put("title", blockedSurface ? "" : snap.pageTitle);
-            if (!blockedSurface && snap.activeDomain != null) {
+            root.put("foreground_pkg", blockedSurface ? "[blocked]" : (emptyScope ? "" : snap.foregroundPackage));
+            root.put("activity", suppress ? "" : snap.activityName);
+            root.put("title", suppress ? "" : snap.pageTitle);
+            if (!suppress && snap.activeDomain != null) {
                 root.put("active_domain", snap.activeDomain);
             }
             root.put("screen_sig", snap.signature.hash);
@@ -186,6 +188,10 @@ public final class UiActionCodec {
                 root.put("element_count", 0);
                 root.put("dropped_count", 0);
                 root.put("observation_text", "[blocked_surface]\n");
+            } else if (emptyScope) {
+                root.put("element_count", 0);
+                root.put("dropped_count", 0);
+                root.put("observation_text", "[scope_empty]\n");
             } else {
                 ScreenSnapshot.PrunedObservation pruned =
                         snap.pruneForModel(allowedPackages, vaultFilledRedactor);
@@ -194,7 +200,7 @@ public final class UiActionCodec {
                 root.put("observation_text", pruned.promptText);
             }
             root.put("tree_trust", memoryHints == null ? "TREE_PARTIAL" : memoryHints.treeTrust().name());
-            root.put("memory_snippet", blockedSurface || memoryHints == null ? "" : memoryHints.toPromptSnippet());
+            root.put("memory_snippet", suppress || memoryHints == null ? "" : memoryHints.toPromptSnippet());
             JSONArray va = new JSONArray();
             if (vaultHandles != null) {
                 for (VaultEntry.Handle h : vaultHandles) {

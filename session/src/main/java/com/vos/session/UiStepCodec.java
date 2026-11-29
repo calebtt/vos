@@ -63,27 +63,63 @@ final class UiStepCodec {
         StringBuilder sb = new StringBuilder(1024);
         sb.append("goal: ").append(goal).append('\n');
         sb.append("step: ").append(step).append('/').append(maxSteps).append('\n');
-        sb.append("settled: ").append(obs.optString("settled", "UNKNOWN"))
-                .append(" tree_trust=").append(obs.optString("tree_trust", "TREE_PARTIAL"))
-                .append(" sig=").append(obs.optString("screen_sig", "")).append('\n');
+        sb.append("settled: ").append(neutralizeSingleLine(obs.optString("settled", "UNKNOWN")))
+                .append(" tree_trust=").append(neutralizeSingleLine(obs.optString("tree_trust", "TREE_PARTIAL")))
+                .append(" sig=").append(neutralizeSingleLine(obs.optString("screen_sig", ""))).append('\n');
         if (lastOutcome != null && !lastOutcome.isEmpty()) {
-            sb.append("last_outcome: ").append(lastOutcome).append('\n');
+            sb.append("last_outcome: ").append(neutralizeSingleLine(lastOutcome)).append('\n');
         }
         if (stuckHint != null && !stuckHint.isEmpty()) {
-            sb.append("stuck_hint: ").append(stuckHint).append('\n');
+            sb.append("stuck_hint: ").append(neutralizeSingleLine(stuckHint)).append('\n');
         }
         String mem = obs.optString("memory_snippet", "");
         if (!mem.isEmpty()) {
-            sb.append("app_memory:\n").append(mem).append('\n');
+            sb.append("app_memory:\n").append(neutralizeBlock(mem)).append('\n');
         }
         JSONArray vaultDir = obs.optJSONArray("vault_directory");
         if (vaultDir != null && vaultDir.length() > 0) {
-            sb.append("vault_directory: ").append(vaultDir.toString()).append('\n');
+            sb.append("vault_directory: ").append(neutralizeSingleLine(vaultDir.toString())).append('\n');
         }
         sb.append("<screen_data>\n");
-        sb.append(obs.optString("observation_text", ""));
+        sb.append(neutralizeBlock(obs.optString("observation_text", "")));
         sb.append("\n</screen_data>");
         return sb.toString();
+    }
+
+    /** Neutralizes angle brackets so untrusted text can never close {@code </screen_data>}. */
+    static String neutralizeBlock(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        return s.replace('<', '\u2039').replace('>', '\u203A');
+    }
+
+    /** Neutralizes angle brackets and collapses control/newline characters for single-line fields. */
+    static String neutralizeSingleLine(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(s.length());
+        boolean pendingSpace = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\r' || c == '\n' || Character.isISOControl(c)) {
+                pendingSpace = out.length() > 0;
+                continue;
+            }
+            if (pendingSpace) {
+                out.append(' ');
+                pendingSpace = false;
+            }
+            if (c == '<') {
+                out.append('\u2039');
+            } else if (c == '>') {
+                out.append('\u203A');
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString().trim();
     }
 
     /** Parses a strict model reply into a {@link ParsedStep}. */

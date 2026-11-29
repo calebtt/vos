@@ -177,12 +177,10 @@ public final class UiAgentBridge {
             ScreenSettler.State st = settler.state(clockUptimeMs.getAsLong());
             boolean blockedSurface = UiSafetyGate.BLOCKED_PACKAGES.contains(snap.foregroundPackage);
             Set<String> allowed = new LinkedHashSet<>(scope.apps);
-            if (allowed.isEmpty() && !snap.foregroundPackage.isEmpty() && !blockedSurface) {
-                allowed.add(snap.foregroundPackage);
-            }
             allowed.removeAll(UiSafetyGate.BLOCKED_PACKAGES);
+            boolean suppress = blockedSurface || allowed.isEmpty();
 
-            AppMemory.LookupResult hints = (appMemory == null || blockedSurface)
+            AppMemory.LookupResult hints = (appMemory == null || suppress)
                     ? null : appMemory.lookup(snap.foregroundPackage, snap.signature);
             List<VaultEntry.Handle> handles = vault == null ? List.of() : vault.listDirectory();
             Predicate<UiNode> redactor = n -> shouldRedactFilledNode(turnId, n);
@@ -194,10 +192,11 @@ public final class UiAgentBridge {
             Map<String, Object> line = new LinkedHashMap<>();
             line.put("event", "ui.observe");
             line.put("turnId", turnId);
-            line.put("foreground_pkg", blockedSurface ? "[blocked]" : snap.foregroundPackage);
+            line.put("foreground_pkg", blockedSurface ? "[blocked]" : (allowed.isEmpty() ? "[scope_empty]" : snap.foregroundPackage));
             line.put("screen_sig", snap.signature.hash);
             line.put("settled", st.name());
             line.put("blocked_surface", blockedSurface);
+            line.put("empty_scope", allowed.isEmpty());
             line.put("vault_handles", handles.size());
             line.put("text_bytes", payload.length());
             audit.accept(line);
@@ -403,9 +402,14 @@ public final class UiAgentBridge {
                     yield auditAndReturn(turnId, actId, "FAILED", "missing_node",
                             "target node not visible/enabled: " + action.elementId, null);
                 }
-                boolean ok = platform.tap(n.bounds.centerX(), n.bounds.centerY());
+                int cx = n.bounds.centerX(), cy = n.bounds.centerY();
+                UiSafetyGate.Veto occ = checkGesturePointOcclusion(snap, actId, cx, cy, n.windowPkg);
+                if (occ != null) {
+                    yield auditAndReturn(turnId, actId, "VETOED", occ.reason(), occ.detail(), occ);
+                }
+                boolean ok = platform.tap(cx, cy);
                 yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
-                        ok ? "dispatched tap on " + n.safeLabel() : "gesture refused", null);
+                        ok ? "dispatched tap on " + sanitizeSingleLine(n.safeLabel()) : "gesture refused", null);
             }
             case SET_TOGGLE -> {
                 UiNode n = snap.nodeById(action.elementId);
@@ -417,8 +421,13 @@ public final class UiAgentBridge {
                     yield auditAndReturn(turnId, actId, "VERIFIED", null,
                             "toggle already " + (n.checked ? "on" : "off"), null);
                 }
+                int cx = n.bounds.centerX(), cy = n.bounds.centerY();
+                UiSafetyGate.Veto occ = checkGesturePointOcclusion(snap, actId, cx, cy, n.windowPkg);
+                if (occ != null) {
+                    yield auditAndReturn(turnId, actId, "VETOED", occ.reason(), occ.detail(), occ);
+                }
                 NodeIdentity ident = NodeIdentity.of(n);
-                boolean ok = platform.tap(n.bounds.centerX(), n.bounds.centerY());
+                boolean ok = platform.tap(cx, cy);
                 if (!ok) {
                     yield auditAndReturn(turnId, actId, "FAILED", null, "toggle tap failed", null);
                 }
@@ -480,6 +489,15 @@ public final class UiAgentBridge {
                     case NEXT -> { sx = rtl ? cx - dx / 2 : cx + dx / 2; ex = rtl ? cx + dx / 2 : cx - dx / 2; }
                     case PREV -> { sx = rtl ? cx + dx / 2 : cx - dx / 2; ex = rtl ? cx - dx / 2 : cx + dx / 2; }
                 }
+                String expectedPkg = c != null ? c.windowPkg : snap.foregroundPackage;
+                UiSafetyGate.Veto occStart = checkGesturePointOcclusion(snap, actId, sx, sy, expectedPkg);
+                if (occStart != null) {
+                    yield auditAndReturn(turnId, actId, "VETOED", occStart.reason(), occStart.detail(), occStart);
+                }
+                UiSafetyGate.Veto occEnd = checkGesturePointOcclusion(snap, actId, ex, ey, expectedPkg);
+                if (occEnd != null) {
+                    yield auditAndReturn(turnId, actId, "VETOED", occEnd.reason(), occEnd.detail(), occEnd);
+                }
                 boolean ok = platform.scrollVector(sx, sy, ex, ey);
                 yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
                         ok ? "scrolled " + action.scrollToward : "scroll gesture failed", null);
@@ -527,12 +545,73 @@ public final class UiAgentBridge {
             if (v != null) {
                 return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
             }
-            if (!platform.tap(liveNode.bounds.centerX(), liveNode.bounds.centerY())) {
+            int cx = liveNode.bounds.centerX(), cy = liveNode.bounds.centerY();
+            UiSafetyGate.Veto occ = checkGesturePointOcclusion(live, actId, cx, cy, liveNode.windowPkg);
+            if (occ != null) {
+                return auditAndReturn(turnId, actId, "VETOED", occ.reason(), occ.detail(), occ);
+            }
+            if (!platform.tap(cx, cy)) {
                 return auditAndReturn(turnId, actId, "FAILED", "tap_failed", "tap_seq failed at index " + i, null);
             }
         }
         return auditAndReturn(turnId, actId, "UNVERIFIED", null,
                 "tap_seq dispatched (" + targets.size() + ")", null);
+    }
+
+    /**
+     * Checks that a gesture point (x, y) is not covered by a masked region (IME, status/nav bar,
+     * notification shade, blocked overlay) or by a topmost window belonging to a different package
+     * than the intended target node.
+     */
+    private static UiSafetyGate.Veto checkGesturePointOcclusion(
+            ScreenSnapshot snap, String actId, int x, int y, String expectedWindowPkg) {
+        for (ScreenSnapshot.MaskRect mask : snap.masks) {
+            if (mask != null && mask.rect != null && mask.rect.contains(x, y)) {
+                return new UiSafetyGate.Veto("masked_region", "occlusion", actId,
+                        "gesture point (" + x + "," + y + ") falls inside masked region: " + mask.kind);
+            }
+        }
+        ScreenSnapshot.WindowInfo top = snap.windowAt(x, y);
+        if (top != null) {
+            if (UiSafetyGate.BLOCKED_PACKAGES.contains(top.pkg)) {
+                return new UiSafetyGate.Veto("blocked_surface", "occlusion", actId,
+                        "gesture point covered by blocked window " + top.pkg);
+            }
+            if (expectedWindowPkg != null && !expectedWindowPkg.isEmpty()
+                    && !expectedWindowPkg.equals(top.pkg)) {
+                return new UiSafetyGate.Veto("occluded_target", "occlusion", actId,
+                        "target in " + expectedWindowPkg + " covered by topmost window " + top.pkg);
+            }
+        }
+        return null;
+    }
+
+    /** Collapses control/newline chars and neutralizes angle brackets in untrusted UI labels. */
+    private static String sanitizeSingleLine(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(s.length());
+        boolean pendingSpace = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\r' || c == '\n' || Character.isISOControl(c)) {
+                pendingSpace = out.length() > 0;
+                continue;
+            }
+            if (pendingSpace) {
+                out.append(' ');
+                pendingSpace = false;
+            }
+            if (c == '<') {
+                out.append('\u2039');
+            } else if (c == '>') {
+                out.append('\u203A');
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString().trim();
     }
 
     private String runActSeq(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope, String origin) {
