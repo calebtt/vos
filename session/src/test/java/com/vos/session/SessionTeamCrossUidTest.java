@@ -155,6 +155,8 @@ public class SessionTeamCrossUidTest {
         AgentMsg goal2 = new AgentMsg(CONDUCTOR, OPERATOR, "g-2", "t-mid", GOAL,
                 new JSONObject("{\"actId\":\"a2\"}"), "role:conductor");
         AgentMsgWire.WireResponse r2 = rt.sendToActuator(goal2);
+        assertTrue("reply refused by local cancelled bus must surface as REFUSED", r2.refused());
+        assertEquals(AgentTeamBus.VERDICT_TURN_CANCELLED, r2.verdict());
         assertNull("reply refused by local cancelled bus must be stripped", r2.reply());
         assertEquals(0, conductorCalls.get());
     }

@@ -185,13 +185,23 @@ public final class SessionTeamRuntime {
                     || !msg.goalId.equals(reply.goalId)
                     || !msg.turnId.equals(reply.turnId)) {
                 String why = "wire reply violates UID boundary or request ids";
-                auditRefusal(reply, AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why);
+                auditReplyRefusal(msg, reply, AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why);
                 return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
                         AgentMsgWire.VERDICT_REFUSED_UID_SPOOF, why, null);
             }
             AgentTeamBus.DispatchResult replyRes = bus.dispatch(reply);
             if (replyRes.refused()) {
-                return new AgentMsgWire.WireResponse(resp.outcome(), resp.verdict(), resp.reason(), null);
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REFUSED,
+                        replyRes.verdict, replyRes.reason, null);
+            }
+            if (replyRes.outcome == AgentTeamBus.Outcome.REROUTED_TO_ANNOUNCER) {
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.REROUTED_TO_ANNOUNCER,
+                        AgentTeamBus.VERDICT_REROUTED,
+                        "reply rerouted to announcer for trusted confirmation", null);
+            }
+            if (replyRes.outcome == AgentTeamBus.Outcome.HANDLER_FAILED) {
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.HANDLER_FAILED,
+                        replyRes.verdict, replyRes.reason, null);
             }
         }
         return resp;
@@ -199,6 +209,15 @@ public final class SessionTeamRuntime {
 
     private void auditRefusal(AgentMsg msg, String verdict, String reason) {
         Map<String, Object> line = msg.auditLine(verdict);
+        line.put("reason", reason);
+        audit(line);
+    }
+
+    /** Audits a rejected peer reply using only the local request's IDs plus the peer reply's enum roles. */
+    private void auditReplyRefusal(AgentMsg request, AgentMsg reply, String verdict, String reason) {
+        Map<String, Object> line = request.auditLine(verdict);
+        line.put("reply_from_role", reply.from == null ? null : reply.from.wire());
+        line.put("reply_to_role", reply.to == null ? null : reply.to.wire());
         line.put("reason", reason);
         audit(line);
     }

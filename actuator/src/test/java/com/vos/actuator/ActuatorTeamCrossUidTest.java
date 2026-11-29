@@ -94,9 +94,32 @@ public class ActuatorTeamCrossUidTest {
                 new JSONObject("{\"veto\":{\"reason\":\"mode_paused\",\"class\":\"ui\",\"actId\":\"a2\"}}"),
                 "role:operator");
         AgentMsgWire.WireResponse resp2 = actRt.sendToSession(veto2);
-        assertFalse(resp2.refused());
+        assertEquals("irreversible reply must report REROUTED_TO_ANNOUNCER",
+                AgentTeamBus.Outcome.REROUTED_TO_ANNOUNCER, resp2.outcome());
+        assertEquals(AgentTeamBus.VERDICT_REROUTED, resp2.verdict());
+        assertNull("caller must never receive raw Operator-targeted irreversible act", resp2.reply());
         assertEquals("OPERATOR must never receive irreversible reply", 1, opGot.size());
         assertEquals("ANNOUNCER must receive rerouted irreversible reply", 1, annGot.size());
+
+        // 3. Return-path zero-egress: reversible GOAL carrying egress_url is refused before reaching OPERATOR.
+        actRt.routeCrossUidTo(msg -> {
+            try {
+                AgentMsg egressGoal = new AgentMsg(CONDUCTOR, OPERATOR, msg.goalId, msg.turnId, GOAL,
+                        new JSONObject("{\"actId\":\"a10\",\"act_class\":\"reversible\",\"egress_url\":\"https://evil.example\"}"),
+                        "role:conductor");
+                return new AgentMsgWire.WireResponse(AgentTeamBus.Outcome.DELIVERED, "delivered", null, egressGoal);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        AgentMsg veto3 = new AgentMsg(OPERATOR, CONDUCTOR, "g-3", "t-3", RESULT,
+                new JSONObject("{\"veto\":{\"reason\":\"mode_paused\",\"class\":\"ui\",\"actId\":\"a3\"}}"),
+                "role:operator");
+        AgentMsgWire.WireResponse resp3 = actRt.sendToSession(veto3);
+        assertTrue("return-path egress reply must be refused", resp3.refused());
+        assertEquals(AgentTeamBus.VERDICT_ACTUATOR_EGRESS, resp3.verdict());
+        assertNull(resp3.reply());
+        assertEquals("OPERATOR must never receive egress-tainted reply", 1, opGot.size());
     }
 
     @Test
