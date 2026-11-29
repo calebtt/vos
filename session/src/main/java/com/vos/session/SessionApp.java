@@ -144,12 +144,9 @@ public final class SessionApp extends Application {
 
     /** chat_text (decision 21): the policy's first available text model, or null. */
     XaiTextBackend textBackend() {
-        ModelPolicy.Entry e = modelPolicy.pick("chat_text", null, BuildConfig.DEBUG, this::available);
-        Map<String, Object> line = new LinkedHashMap<>();
-        line.put("event", "model.pick");
-        line.put("task_class", "chat_text");
-        line.put("model", e == null ? null : e.id);
-        audit.record(line);
+        ModelPolicy.PickOutcome pick = modelPolicy.pickWithFallback("chat_text", null, BuildConfig.DEBUG, this::available);
+        audit.record(modelPickAuditLine(pick));
+        ModelPolicy.Entry e = pick.selected;
         return e != null && "xai".equals(e.vendor) && "text_chat".equals(e.kind)
                 ? new XaiTextBackend(egress, keyVault, e, instructions() + TYPED_NOTE, fastTools) : null;
     }
@@ -216,16 +213,15 @@ public final class SessionApp extends Application {
 
     /**
      * ModelRouter v0 for chat_voice: the policy's first available backend (a debug build may put one
-     * first with files/debug/chat_voice). Each pick is audited; null ends the turn honestly.
+     * first with files/debug/chat_voice). Each pick is audited (including fallback & spoken notice
+     * metadata, M1-MODEL-01); null ends the turn honestly.
      */
     SessionTurns.Backend voiceBackend() {
         importPushedKeys(); // a debug key pushed just before the turn counts
-        ModelPolicy.Entry e = modelPolicy.pick("chat_voice", debugOverride(), BuildConfig.DEBUG, this::available);
-        Map<String, Object> line = new LinkedHashMap<>();
-        line.put("event", "model.pick");
-        line.put("task_class", "chat_voice");
-        line.put("model", e == null ? null : e.id);
-        audit.record(line);
+        ModelPolicy.PickOutcome pick = modelPolicy.pickWithFallback(
+                "chat_voice", debugOverride(), BuildConfig.DEBUG, this::available);
+        audit.record(modelPickAuditLine(pick));
+        ModelPolicy.Entry e = pick.selected;
         if (e == null) {
             return null;
         }
@@ -239,6 +235,28 @@ public final class SessionApp extends Application {
                     actuatorLink()::callTool, actuatorLink(), timing, conversation);
         }
         return null;
+    }
+
+    /** Structured {@code model.pick} audit line including override, fallback, and notice fields (M1-MODEL-01). */
+    static Map<String, Object> modelPickAuditLine(ModelPolicy.PickOutcome pick) {
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("event", "model.pick");
+        line.put("task_class", pick.taskClass);
+        line.put("model", pick.selected == null ? null : pick.selected.id);
+        line.put("fallback_used", pick.fallbackUsed);
+        if (pick.overrideUsed) {
+            line.put("override_used", true);
+        }
+        if (pick.primaryId != null && (pick.selected == null || !pick.primaryId.equals(pick.selected.id))) {
+            line.put("primary_model", pick.primaryId);
+        }
+        if (!pick.skippedIds.isEmpty()) {
+            line.put("skipped_models", String.join(",", pick.skippedIds));
+        }
+        if (pick.notice != null) {
+            line.put("fallback_notice", pick.notice);
+        }
+        return line;
     }
 
     /**

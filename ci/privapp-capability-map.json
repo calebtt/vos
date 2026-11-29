@@ -1,0 +1,237 @@
+{
+  "_comment": "M4-PRIV-01 (#183): Maps every privileged permission in ci/privileged-permissions.txt and image/overlays/**/privapp-permissions-*.xml to a named capability, tier, grant locations, and test-covered references. Checked by ci/policy_check.py.",
+  "permissions": {
+    "android.permission.MODIFY_AUDIO_ROUTING": {
+      "capability": "audio.routing",
+      "description": "Route summon, barge-in, and voice-turn audio across speaker, earpiece, and headset",
+      "tier": "P",
+      "granted_in": [
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+      ],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java",
+        "actuator/src/test/java/com/vos/actuator/AndroidAudioPlatformTest.java"
+      ]
+    },
+    "android.permission.CAPTURE_AUDIO_OUTPUT": {
+      "capability": "audio.playback_capture",
+      "description": "RAM-only 30s playback capture ring buffer and AEC reference feed",
+      "tier": "P",
+      "granted_in": [
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+      ],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/audio/AudioGuardsTest.java",
+        "actuator/src/test/java/com/vos/actuator/AudioPlaneGuardsWiringTest.java"
+      ]
+    },
+    "android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT": {
+      "capability": "audio.voice_comm_capture",
+      "description": "Duplex voice-communication audio capture under actuator loopback guard",
+      "tier": "P",
+      "granted_in": [
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+      ],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/AudioPlaneGuardsWiringTest.java",
+        "actuator/src/test/java/com/vos/actuator/sessionguard/VirtualAudioProbePolicyTest.java"
+      ]
+    },
+    "android.permission.CAPTURE_MEDIA_OUTPUT": {
+      "capability": "audio.media_capture",
+      "description": "Media output loopback capture for owner-authorized playback inspection",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/audio/AudioGuardsTest.java"
+      ]
+    },
+    "android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION": {
+      "capability": "audio.concurrent_mic",
+      "description": "Keep actuator wake/stop ear active during concurrent media or call audio",
+      "tier": "P",
+      "granted_in": [
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+      ],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/wake/WakeAecControllerTest.java",
+        "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java"
+      ]
+    },
+    "android.permission.CALL_AUDIO_INTERCEPTION": {
+      "capability": "audio.call_interception",
+      "description": "Actuator-owned call audio routing for duplex call assistance",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java"
+      ]
+    },
+    "android.permission.MEDIA_CONTENT_CONTROL": {
+      "capability": "media.control",
+      "description": "Observe active media sessions and verify play/pause/skip oracles",
+      "tier": "P",
+      "granted_in": [
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+      ],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/FastToolsTest.java",
+        "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java"
+      ]
+    },
+    "android.permission.WRITE_SECURE_SETTINGS": {
+      "capability": "settings.secure_write",
+      "description": "Actuator-only system settings and assistant-role persistence on VOS image",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/wake/AssistantRoleGuardTest.java"
+      ]
+    },
+    "android.permission.MODIFY_PHONE_STATE": {
+      "capability": "telephony.state",
+      "description": "Reserved telephony state control under trusted-path confirmation",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/trust/TrustedPathTest.java"
+      ]
+    },
+    "android.permission.INSTALL_PACKAGES": {
+      "capability": "ota.package_install",
+      "description": "Signed VOS OTA channel update verification and install",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/update/OtaChannelPolicyTest.java"
+      ]
+    },
+    "android.permission.DELETE_PACKAGES": {
+      "capability": "packages.delete",
+      "description": "Reserved package removal gated by catastrophic owner confirmation",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/trust/TrustedPathTest.java"
+      ]
+    },
+    "android.permission.PROVIDE_TRUST_AGENT": {
+      "capability": "presence.unlock_lease",
+      "description": "Presence-held unlock lease without granting biometric bypass",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/sessionguard/UnlockPresenceLeaseTest.java"
+      ]
+    },
+    "android.permission.EXECUTE_APP_FUNCTIONS": {
+      "capability": "tools.app_functions",
+      "description": "Invoke verified Android AppFunctions on behalf of an open owner turn",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
+      ]
+    },
+    "android.permission.ACCESS_COMPUTER_CONTROL": {
+      "capability": "ui.computer_control",
+      "description": "Tier F computer-control API under UiSafetyGate and TaskScope",
+      "tier": "F",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/ui/UiAgentBridgeTest.java"
+      ]
+    },
+    "android.permission.CREATE_VIRTUAL_DEVICE": {
+      "capability": "virtual_device.session",
+      "description": "Isolated virtual audio/display probe guard on VOS image",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/sessionguard/VirtualAudioProbePolicyTest.java"
+      ]
+    },
+    "android.permission.READ_FRAME_BUFFER": {
+      "capability": "screen.frame_read",
+      "description": "Actuator-local masked screenshot capture with FLAG_SECURE enforcement",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/ui/UiSafetyGateAndMemoryTest.java"
+      ]
+    },
+    "android.permission.INJECT_EVENTS": {
+      "capability": "ui.event_inject",
+      "description": "Actuator gesture injection under UiSafetyGate and takeover halt",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/ui/UiAgentBridgeTest.java",
+        "actuator/src/test/java/com/vos/actuator/worklog/TakeoverControllerTest.java"
+      ]
+    },
+    "android.permission.CAPTURE_SECURE_VIDEO_OUTPUT": {
+      "capability": "screen.secure_pixels_guard",
+      "description": "Never granted to session; reserved for Tier F secure-pixel mask enforcement audit",
+      "tier": "F",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/ui/UiSafetyGateAndMemoryTest.java"
+      ]
+    },
+    "android.permission.DEVICE_POWER": {
+      "capability": "screen.power",
+      "description": "Actuator screen wake, sleep, and keep-awake control",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/screen/ScreenControlTest.java"
+      ]
+    },
+    "android.permission.MANAGE_ACTIVITY_TASKS": {
+      "capability": "window.task_attribution",
+      "description": "Window and task attribution across multi-window surfaces",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/TimerFireAndMultiWindowTest.java"
+      ]
+    },
+    "android.permission.INTERACT_ACROSS_USERS_FULL": {
+      "capability": "users.cross_profile_guard",
+      "description": "Never granted to session; reserved for owner/work profile boundary checks",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/trust/OriginGateTest.java"
+      ]
+    },
+    "android.permission.PACKAGE_USAGE_STATS": {
+      "capability": "query.package_stats",
+      "description": "Actuator-local typed package inventory and foreground attribution",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/AndroidThermalAndQueryAdapterTest.java"
+      ]
+    },
+    "android.permission.BIND_DEVICE_ADMIN": {
+      "capability": "admin.policy_denied",
+      "description": "Session-denied backstop; VOS does not require DeviceAdmin in Tier S/P",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "ci/tests/test_policy_check.py"
+      ]
+    },
+    "com.vos.permission.BIND_VTB_PROVIDER": {
+      "capability": "vtb.provider_bind",
+      "description": "Actuator-only binding to external VOS Tool Bus providers under signature check",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
+      ]
+    }
+  }
+}

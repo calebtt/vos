@@ -140,7 +140,7 @@ class PermissionRules(unittest.TestCase):
 
     def test_session_with_privileged_permission_fails(self):
         for perm in ("android.permission.MODIFY_AUDIO_ROUTING", "android.permission.CAPTURE_AUDIO_OUTPUT",
-                     "android.permission.WRITE_SECURE_SETTINGS"):
+                     "android.permission.WRITE_SECURE_SETTINGS", "android.permission.BIND_DEVICE_ADMIN"):
             f = facts("com.vos.session", ["android.permission.INTERNET", perm])
             self.assertTrue(pc.check_denied_permissions("session", f, self.session_denied), perm)
 
@@ -414,6 +414,151 @@ class ModelPolicyRules(unittest.TestCase):
         self.assertEqual(len(pc.check_model_policy(self.bound("chat_voice", "ghost"), self.classes)), 1)
         self.assertEqual(len(pc.check_model_policy("{", self.classes)), 1)
         self.assertEqual(len(pc.check_model_policy("{}", self.classes)), 1)
+
+
+class PrivappAllowlistRules(unittest.TestCase):
+    """M4-PRIV-01 (#183): every privileged permission maps to a documented, test-covered capability."""
+
+    def setUp(self):
+        self.root = CI.parent
+        self.priv_list = pc.read_list(CI / "privileged-permissions.txt")
+        self.cap_map = json.loads((CI / "privapp-capability-map.json").read_text(encoding="utf-8"))
+        self.overlay_xmls = {
+            str(p.relative_to(self.root)): p.read_text(encoding="utf-8")
+            for p in sorted((self.root / "image" / "overlays").rglob("privapp-permissions-*.xml"))
+        }
+
+    def test_shipped_privapp_capability_map_passes(self):
+        self.assertTrue(self.overlay_xmls, "expected at least one privapp-permissions overlay XML")
+        fails = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(self.cap_map), self.overlay_xmls
+        )
+        self.assertEqual([], fails)
+
+    def test_unlisted_overlay_permission_fails(self):
+        xml = """<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+  <privapp-permissions package="com.vos.actuator">
+    <permission name="android.permission.UNDOCUMENTED_SUPER_POWER" />
+  </privapp-permissions>
+</permissions>
+"""
+        overlays = dict(self.overlay_xmls)
+        overlays["image/overlays/fake/etc/permissions/privapp-permissions-fake.xml"] = xml
+        fails = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(self.cap_map), overlays
+        )
+        self.assertTrue(any("UNDOCUMENTED_SUPER_POWER" in f for f in fails), fails)
+
+    def test_session_package_in_privapp_xml_fails(self):
+        xml = """<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+  <privapp-permissions package="com.vos.session">
+    <permission name="android.permission.MEDIA_CONTENT_CONTROL" />
+  </privapp-permissions>
+</permissions>
+"""
+        overlays = dict(self.overlay_xmls)
+        overlays["image/overlays/fake/etc/permissions/privapp-permissions-session.xml"] = xml
+        fails = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(self.cap_map), overlays
+        )
+        self.assertTrue(any("com.vos.session" in f for f in fails), fails)
+
+    def test_missing_test_file_or_empty_test_refs_fails(self):
+        bad = json.loads(json.dumps(self.cap_map))
+        bad["permissions"]["android.permission.MODIFY_AUDIO_ROUTING"]["test_refs"] = [
+            "actuator/src/test/java/com/vos/actuator/DoesNotExistTest.java"
+        ]
+        fails = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(bad), self.overlay_xmls
+        )
+        self.assertTrue(any("DoesNotExistTest.java" in f for f in fails), fails)
+
+        bad2 = json.loads(json.dumps(self.cap_map))
+        bad2["permissions"]["android.permission.DEVICE_POWER"]["test_refs"] = []
+        fails2 = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(bad2), self.overlay_xmls
+        )
+        self.assertTrue(any("has no test_refs" in f for f in fails2), fails2)
+
+    def test_stale_or_missing_capability_entry_fails(self):
+        missing = json.loads(json.dumps(self.cap_map))
+        missing["permissions"].pop("android.permission.DEVICE_POWER")
+        fails = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(missing), self.overlay_xmls
+        )
+        self.assertTrue(any("DEVICE_POWER" in f and "no entry" in f for f in fails), fails)
+
+        stale = json.loads(json.dumps(self.cap_map))
+        stale["permissions"]["android.permission.STALE_PERM"] = {
+            "capability": "stale.cap",
+            "tier": "P",
+            "granted_in": [],
+            "test_refs": ["ci/tests/test_policy_check.py"],
+        }
+        fails2 = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(stale), self.overlay_xmls
+        )
+        self.assertTrue(any("STALE_PERM" in f and "stale" in f for f in fails2), fails2)
+
+    def test_path_traversal_and_non_test_ref_fails(self):
+        for bad_ref in ("/etc/hostname", "../../../../etc/passwd", "README.md"):
+            bad = json.loads(json.dumps(self.cap_map))
+            bad["permissions"]["android.permission.DEVICE_POWER"]["test_refs"] = [bad_ref]
+            fails = pc.check_privapp_allowlist(
+                self.root, self.priv_list, json.dumps(bad), self.overlay_xmls
+            )
+            self.assertTrue(any("escapes repo, or is not a test file" in f for f in fails), (bad_ref, fails))
+
+    def test_arbitrary_or_empty_package_in_privapp_xml_fails(self):
+        for pkg in ("", "com.evil.app"):
+            xml = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                f'<permissions><privapp-permissions package="{pkg}">'
+                '<permission name="android.permission.DEVICE_POWER" />'
+                '</privapp-permissions></permissions>\n'
+            )
+            overlays = dict(self.overlay_xmls)
+            rel = "image/overlays/fake/etc/permissions/privapp-permissions-evil.xml"
+            overlays[rel] = xml
+            cap = json.loads(json.dumps(self.cap_map))
+            cap["permissions"]["android.permission.DEVICE_POWER"]["granted_in"] = [rel]
+            fails = pc.check_privapp_allowlist(self.root, self.priv_list, json.dumps(cap), overlays)
+            self.assertTrue(any(("empty package" if not pkg else "disallowed package") in f for f in fails), (pkg, fails))
+
+    def test_malformed_capability_map_types_fail_cleanly(self):
+        bad = json.loads(json.dumps(self.cap_map))
+        bad["permissions"]["android.permission.DEVICE_POWER"]["capability"] = 5
+        bad["permissions"]["android.permission.DEVICE_POWER"]["tier"] = 123
+        bad["permissions"]["android.permission.DEVICE_POWER"]["granted_in"] = ["a", 7]
+        fails = pc.check_privapp_allowlist(self.root, self.priv_list, json.dumps(bad), self.overlay_xmls)
+        self.assertTrue(any("string capability" in f for f in fails), fails)
+        self.assertTrue(any("invalid tier" in f for f in fails), fails)
+        self.assertTrue(any("granted_in must be a list of strings" in f for f in fails), fails)
+
+    def test_duplicate_json_key_duplicate_xml_grant_and_bad_xml_root_fail(self):
+        dup_json = '{"permissions":{"a":{},"a":{}}}'
+        fails_dup = pc.check_privapp_allowlist(self.root, ["a"], dup_json, {})
+        self.assertTrue(any("duplicate JSON key" in f for f in fails_dup), fails_dup)
+
+        dup_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<permissions><privapp-permissions package="com.vos.actuator">'
+            '<permission name="android.permission.DEVICE_POWER" />'
+            '<permission name="android.permission.DEVICE_POWER" />'
+            '</privapp-permissions></permissions>\n'
+        )
+        fails_xml = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(self.cap_map), {"image/dup.xml": dup_xml}
+        )
+        self.assertTrue(any("duplicate permission" in f for f in fails_xml), fails_xml)
+
+        bad_root = '<wrong-root><privapp-permissions package="com.vos.actuator" /></wrong-root>'
+        fails_root = pc.check_privapp_allowlist(
+            self.root, self.priv_list, json.dumps(self.cap_map), {"image/bad.xml": bad_root}
+        )
+        self.assertTrue(any("expected <permissions>" in f for f in fails_root), fails_root)
 
 
 class RetiredNames(unittest.TestCase):

@@ -48,6 +48,20 @@
       "cost_tier": 1
     },
     {
+      "id": "actuator:offline_grammar_extended",
+      "kind": "offline_grammar",
+      "where": "on_device_actuator",
+      "variant": "extended",
+      "cost_tier": 0
+    },
+    {
+      "id": "actuator:offline_grammar_strict",
+      "kind": "offline_grammar",
+      "where": "on_device_actuator",
+      "variant": "strict",
+      "cost_tier": 0
+    },
+    {
       "id": "debug:echo",
       "kind": "realtime_voice",
       "where": "on_device_session",
@@ -65,6 +79,10 @@
   "policy": {
     "chat_voice": [
       "xai:grok-voice-3.0"
+    ],
+    "offline_grammar": [
+      "actuator:offline_grammar_extended",
+      "actuator:offline_grammar_strict"
     ],
     "compact": [
       "xai:grok-4.20-0309-non-reasoning"

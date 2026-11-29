@@ -104,23 +104,96 @@ public final class ModelPolicy {
     }
 
     /**
+     * Outcome of selecting a backend for a task class (M1-MODEL-01, decision 11): records the
+     * selected entry, the policy's primary entry, whether a debug override was selected, any
+     * higher-priority candidates skipped because their key/model was unavailable, whether policy
+     * fallback occurred, and a concise notice text when fallback or total unavailability happened.
+     */
+    public static final class PickOutcome {
+        public final String taskClass;
+        public final Entry selected;
+        public final String primaryId;
+        public final boolean overrideUsed;
+        public final boolean fallbackUsed;
+        public final List<String> skippedIds;
+        public final String notice;
+
+        PickOutcome(String taskClass, Entry selected, String primaryId, boolean overrideUsed,
+                boolean fallbackUsed, List<String> skippedIds, String notice) {
+            this.taskClass = taskClass;
+            this.selected = selected;
+            this.primaryId = primaryId;
+            this.overrideUsed = overrideUsed;
+            this.fallbackUsed = fallbackUsed;
+            this.skippedIds = Collections.unmodifiableList(new ArrayList<>(skippedIds));
+            this.notice = notice;
+        }
+    }
+
+    /**
      * The first available entry for {@code taskClass}, or null. {@code override} (debug builds only,
      * may be null) is tried first; debug-only entries are skipped unless {@code debugBuild}, and an
      * entry the class may not use ({@link #allowed}) is never returned, the override included.
      */
     public Entry pick(String taskClass, String override, boolean debugBuild, Predicate<Entry> available) {
-        List<String> order = new ArrayList<>();
-        if (debugBuild && override != null && registry.containsKey(override)) {
-            order.add(override);
-        }
-        order.addAll(candidates(taskClass));
-        for (String id : order) {
+        return pickWithFallback(taskClass, override, debugBuild, available).selected;
+    }
+
+    /**
+     * Like {@link #pick}, plus fallback metadata and a concise notice text whenever a
+     * higher-priority policy candidate was unavailable and VOS fell back to a later entry (or
+     * found none). A debug override is tracked separately via {@link PickOutcome#overrideUsed} and
+     * never misreported as the policy primary.
+     */
+    public PickOutcome pickWithFallback(
+            String taskClass, String override, boolean debugBuild, Predicate<Entry> available) {
+        String primaryId = null;
+        for (String id : candidates(taskClass)) {
             Entry e = registry.get(id);
-            if (allowed(taskClass, e) && (!e.debugOnly || debugBuild) && available.test(e)) {
-                return e;
+            if (e != null && allowed(taskClass, e) && (!e.debugOnly || debugBuild)) {
+                primaryId = e.id;
+                break;
             }
         }
-        return null;
+        List<String> skipped = new ArrayList<>();
+        String triedOverride = null;
+        if (debugBuild && override != null && registry.containsKey(override)) {
+            Entry ov = registry.get(override);
+            if (ov != null && allowed(taskClass, ov)) {
+                triedOverride = ov.id;
+                if (available.test(ov)) {
+                    return new PickOutcome(taskClass, ov, primaryId, true, false, skipped, null);
+                }
+                skipped.add(ov.id);
+            }
+        }
+        boolean primarySkipped = false;
+        for (String id : candidates(taskClass)) {
+            if (id.equals(triedOverride)) {
+                if (id.equals(primaryId)) {
+                    primarySkipped = true;
+                }
+                continue;
+            }
+            Entry e = registry.get(id);
+            if (e == null || !allowed(taskClass, e) || (e.debugOnly && !debugBuild)) {
+                continue;
+            }
+            if (available.test(e)) {
+                boolean fallback = primarySkipped;
+                String notice = fallback
+                        ? "Primary " + taskClass + " model (" + primaryId + ") is unavailable; using "
+                                + e.id + " instead."
+                        : null;
+                return new PickOutcome(taskClass, e, primaryId, false, fallback, skipped, notice);
+            }
+            if (e.id.equals(primaryId)) {
+                primarySkipped = true;
+            }
+            skipped.add(e.id);
+        }
+        String notice = "No model is available for " + taskClass + "; check your API key or model policy.";
+        return new PickOutcome(taskClass, null, primaryId, false, false, skipped, notice);
     }
 
     private static <T> Iterable<T> iterable(java.util.Iterator<T> it) {

@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -436,6 +437,180 @@ def check_model_policy(text, actuator_classes):
     return fails
 
 
+# ---------------------------------------------------------------------------------------------
+# Privileged-permission allowlist audit (M4-PRIV-01, #183)
+# ---------------------------------------------------------------------------------------------
+
+# Only the actuator (and the S-01/S-03 hello spike) may appear in a privapp-permissions allowlist.
+ALLOWED_PRIVAPP_PACKAGES = frozenset({PACKAGES["actuator"], "com.vos.hello"})
+
+
+def _loads_no_duplicate_keys(text):
+    """JSON parser that raises ValueError on duplicate object keys."""
+    def _pairs(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+    return json.loads(text, object_pairs_hook=_pairs)
+
+
+def _is_repo_test_path(root, ref):
+    """True only when ref is a relative path inside root pointing to an existing test/eval file."""
+    if not isinstance(ref, str) or not ref or Path(ref).is_absolute():
+        return False
+    root_resolved = Path(root).resolve()
+    candidate = (root_resolved / ref).resolve()
+    try:
+        rel = candidate.relative_to(root_resolved)
+    except ValueError:
+        return False
+    if not candidate.is_file():
+        return False
+    parts = rel.parts
+    if not parts:
+        return False
+    if parts[0] == "eval" or parts[:2] == ("ci", "tests"):
+        return True
+    return len(parts) >= 4 and parts[1] == "src" and parts[2] in ("test", "androidTest")
+
+
+def parse_privapp_xml(xml_text):
+    """Returns (entries, errors) for an Android privapp-permissions XML file.
+
+    entries: [(package, [permission_name, ...])]
+    """
+    doc = ET.fromstring(xml_text)
+    errors = []
+    if doc.tag != "permissions":
+        return [], [f"expected <permissions> root element, found <{doc.tag}>"]
+    entries = []
+    for child in list(doc):
+        if child.tag != "privapp-permissions":
+            errors.append(f"unexpected element <{child.tag}> under <permissions>")
+            continue
+        pkg = (child.attrib.get("package") or "").strip()
+        perms = []
+        seen_perms = set()
+        for perm_el in list(child):
+            if perm_el.tag != "permission":
+                errors.append(f"unexpected element <{perm_el.tag}> inside <privapp-permissions package={pkg!r}>")
+                continue
+            name = (perm_el.attrib.get("name") or "").strip()
+            if not name:
+                errors.append(f"empty permission name inside <privapp-permissions package={pkg!r}>")
+                continue
+            if name in seen_perms:
+                errors.append(f"duplicate permission {name} for package {pkg!r}")
+                continue
+            seen_perms.add(name)
+            perms.append(name)
+        entries.append((pkg, perms))
+    return entries, errors
+
+
+def collect_privapp_overlay_xmls(root):
+    """Scans image/ for every XML file declaring <privapp-permissions>."""
+    root = Path(root)
+    image_dir = root / "image"
+    out = {}
+    if not image_dir.is_dir():
+        return out
+    for p in sorted(image_dir.rglob("*.xml")):
+        text = p.read_text(encoding="utf-8")
+        if "privapp-permissions" in p.name or "<privapp-permissions" in text:
+            out[str(p.relative_to(root))] = text
+    return out
+
+
+def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
+    """M4-PRIV-01 (#183): Every privileged permission maps to a documented, test-covered capability.
+
+    - priv_list: list of permission names from ci/privileged-permissions.txt.
+    - capability_map_text: JSON text of ci/privapp-capability-map.json.
+    - overlay_xmls: {rel_path: xml_text} for privapp-permissions XML files under image/.
+    """
+    root = Path(root)
+    fails = []
+    try:
+        cap_root = _loads_no_duplicate_keys(capability_map_text)
+        if not isinstance(cap_root, dict) or not isinstance(cap_root.get("permissions"), dict):
+            raise TypeError("permissions must be an object")
+        cap_map = cap_root["permissions"]
+    except (ValueError, KeyError, TypeError) as e:
+        return [f"privapp allowlist: unreadable capability map ({e})"]
+
+    priv_set = set(priv_list)
+    actual_grants = {}  # perm -> set of rel_paths granting it
+    for rel_path, xml_text in sorted(overlay_xmls.items()):
+        try:
+            blocks, xml_errors = parse_privapp_xml(xml_text)
+        except ET.ParseError as e:
+            fails.append(f"privapp allowlist: malformed XML in {rel_path}: {e}")
+            continue
+        for err in xml_errors:
+            fails.append(f"privapp allowlist: {rel_path}: {err}")
+        for pkg, perms in blocks:
+            if not pkg:
+                fails.append(f"privapp allowlist: {rel_path} has <privapp-permissions> with empty package")
+            elif pkg == PACKAGES["session"]:
+                fails.append(f"privapp allowlist: {rel_path} grants privileged permissions to {pkg}")
+            elif pkg not in ALLOWED_PRIVAPP_PACKAGES:
+                fails.append(
+                    f"privapp allowlist: {rel_path} grants privileged permissions to disallowed package {pkg!r}"
+                )
+            for perm in perms:
+                actual_grants.setdefault(perm, set()).add(rel_path)
+                if perm not in priv_set:
+                    fails.append(
+                        f"privapp allowlist: {rel_path} grants {perm}, which is missing from "
+                        "ci/privileged-permissions.txt"
+                    )
+
+    for perm in sorted(priv_set):
+        meta = cap_map.get(perm)
+        if not isinstance(meta, dict):
+            fails.append(f"privapp allowlist: {perm} has no entry in ci/privapp-capability-map.json")
+            continue
+        raw_cap = meta.get("capability")
+        capability = raw_cap.strip() if isinstance(raw_cap, str) else ""
+        if not capability:
+            fails.append(f"privapp allowlist: {perm} is missing a string capability name")
+        raw_tier = meta.get("tier")
+        tier = raw_tier.strip() if isinstance(raw_tier, str) else ""
+        if tier not in ("P", "F", "S"):
+            fails.append(f"privapp allowlist: {perm} has invalid tier {raw_tier!r}")
+        test_refs = meta.get("test_refs")
+        if not isinstance(test_refs, list) or not test_refs:
+            fails.append(f"privapp allowlist: {perm} ({capability}) has no test_refs")
+        else:
+            for ref in test_refs:
+                if not _is_repo_test_path(root, ref):
+                    fails.append(
+                        f"privapp allowlist: {perm} test_ref {ref!r} is missing, escapes repo, or is not a test file"
+                    )
+        raw_grants = meta.get("granted_in")
+        if not isinstance(raw_grants, list) or not all(isinstance(g, str) for g in raw_grants):
+            fails.append(f"privapp allowlist: {perm} granted_in must be a list of strings")
+            continue
+        if len(raw_grants) != len(set(raw_grants)):
+            fails.append(f"privapp allowlist: {perm} has duplicate entries in granted_in")
+        declared_grants = sorted(set(raw_grants))
+        found_grants = sorted(actual_grants.get(perm, set()))
+        if declared_grants != found_grants:
+            fails.append(
+                f"privapp allowlist: {perm} granted_in mismatch: map has {declared_grants}, "
+                f"overlays have {found_grants}"
+            )
+
+    for extra in sorted(set(cap_map) - priv_set):
+        fails.append(f"privapp allowlist: stale capability map entry {extra} not in ci/privileged-permissions.txt")
+
+    return fails
+
+
 def retired_patterns(names):
     pats = []
     for n in names:
@@ -683,6 +858,15 @@ def main(argv=None):
     fails += check_model_policy(model_policy.read_text(encoding="utf-8"),
                                 set(read_list(ci / "actuator-model-classes.txt")))
     print(f"checked {model_policy.relative_to(root)}: actuator task classes bind on-device actuator models only")
+
+    priv_list = read_list(ci / "privileged-permissions.txt")
+    cap_map_path = ci / "privapp-capability-map.json"
+    overlay_xmls = collect_privapp_overlay_xmls(root)
+    fails += check_privapp_allowlist(
+        root, priv_list, cap_map_path.read_text(encoding="utf-8"), overlay_xmls
+    )
+    print(f"checked {cap_map_path.relative_to(root)}: {len(priv_list)} privileged permissions mapped to tests "
+          f"across {len(overlay_xmls)} overlay allowlist(s)")
 
     files = repo_files(root)
     texts = retired_scan_texts(root, files)
