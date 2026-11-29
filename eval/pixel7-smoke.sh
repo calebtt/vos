@@ -32,7 +32,11 @@ echo "==> Building debug APKs and androidTest APK"
     ./gradlew :actuator:assembleDebug :session:assembleDebug :actuator:assembleDebugAndroidTest
 )
 
-echo "==> Installing actuator-debug.apk, session-debug.apk, and AuthProbe androidTest APK"
+echo "==> Installing session-debug.apk, actuator-debug.apk (two-pass mutual signature grant), and AuthProbe androidTest APK"
+# session defines com.vos.permission.ACTUATOR and actuator defines com.vos.permission.SESSION;
+# installing session first, then actuator, then refreshing session ensures both mutual signature
+# permissions resolve cleanly on a wiped/fresh device.
+adb_cmd install -r "$ROOT/session/build/outputs/apk/debug/session-debug.apk"
 adb_cmd install -r "$ROOT/actuator/build/outputs/apk/debug/actuator-debug.apk"
 adb_cmd install -r "$ROOT/session/build/outputs/apk/debug/session-debug.apk"
 adb_cmd install -r "$ROOT/actuator/build/outputs/apk/androidTest/debug/actuator-debug-androidTest.apk"
