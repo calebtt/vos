@@ -4,7 +4,6 @@ import android.app.Application;
 import android.app.KeyguardManager;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.os.SystemClock;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy;
 import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
@@ -17,6 +16,7 @@ import com.vos.actuator.memory.OwnerMemory;
 import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.mode.ModeController;
 import com.vos.actuator.screen.ScreenControl;
+import com.vos.actuator.sensors.TypedDataQueryEngine;
 import com.vos.actuator.sessionguard.UnlockPresenceLease;
 import com.vos.actuator.teach.SkillLibrary;
 import com.vos.actuator.timer.AlarmScheduler;
@@ -178,6 +178,7 @@ public final class ActuatorApp extends Application {
     private LockedCommandGate lockedCommandGate;
     private WakeRoutePolicy wakeRoutePolicy;
     private Scratchpad scratchpad;
+    private TypedDataQueryEngine typedDataQueryEngine;
     private VtbRuntimeBridge vtbRuntimeBridge;
     private SkillLibrary skillLibrary;
     private ScreenReaderCoexistencePolicy screenReaderPolicy;
@@ -338,23 +339,9 @@ public final class ActuatorApp extends Application {
                     workLog(),
                     takeoverController(),
                     thermalGuard(),
-                    () -> readThermalReading(getSystemService(PowerManager.class)));
+                    new AndroidThermalReader(this));
         }
         return uiAgentBridge;
-    }
-
-    static UiAgentBridge.ThermalReading readThermalReading(PowerManager pm) {
-        if (pm == null) {
-            return new UiAgentBridge.ThermalReading(Float.NaN, ThermalGuard.Status.NONE);
-        }
-        try {
-            float rawHeadroom = pm.getThermalHeadroom(30);
-            float headroom = (Float.isFinite(rawHeadroom) && rawHeadroom >= 0f) ? rawHeadroom : Float.NaN;
-            return new UiAgentBridge.ThermalReading(
-                    headroom, ThermalGuard.Status.fromPlatform(pm.getCurrentThermalStatus()));
-        } catch (RuntimeException e) {
-            return new UiAgentBridge.ThermalReading(Float.NaN, ThermalGuard.Status.NONE);
-        }
     }
 
     /** Undo journal for reversible volume, DND, and brightness changes (M2-UNDO-01 #155). */
@@ -471,6 +458,16 @@ public final class ActuatorApp extends Application {
         return scratchpad;
     }
 
+    /** Actuator-local typed data query engine (M5-QUERY-01 #110). */
+    public synchronized TypedDataQueryEngine typedDataQueryEngine() {
+        if (typedDataQueryEngine == null) {
+            typedDataQueryEngine = new TypedDataQueryEngine(
+                    new AndroidTypedDataQueryPlatform(this),
+                    line -> audit.record(line));
+        }
+        return typedDataQueryEngine;
+    }
+
     /** VOS Tool Bus (VTB v0) runtime bridge (M5-VTB-01..08, M5-TEAM-01). */
     public synchronized VtbRuntimeBridge vtbRuntimeBridge() {
         if (vtbRuntimeBridge == null) {
@@ -541,7 +538,7 @@ public final class ActuatorApp extends Application {
                     audit::writable,
                     lockedCommandGate())
                     .withExtendedModules(new M2ToolBridge.ExtendedModules(
-                            scratchpad(), null, null, vtbRuntimeBridge()));
+                            scratchpad(), typedDataQueryEngine(), null, vtbRuntimeBridge()));
         }
         return m2ToolBridge;
     }
