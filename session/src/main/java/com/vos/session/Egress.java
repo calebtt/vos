@@ -163,6 +163,10 @@ public final class Egress {
         return log;
     }
 
+    public EgressAllowlist allowlist() {
+        return allowlist;
+    }
+
     /**
      * Opens a WebSocket through the allowlist. Every byte sent (through the returned socket or the one
      * handed to {@code listener}'s callbacks, which are the same counting socket) and received is

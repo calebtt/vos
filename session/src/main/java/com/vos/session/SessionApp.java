@@ -8,6 +8,12 @@ import com.vos.ipc.Grant;
 import com.vos.ipc.GrantTable;
 import com.vos.ipc.Ipc;
 import com.vos.ipc.JsonlAudit;
+import com.vos.session.eval.EvalGateEvaluator;
+import com.vos.session.planning.PlanClarifier;
+import com.vos.session.privacy.CloudMinimizer;
+import com.vos.session.privacy.VendorRetentionCatalog;
+import com.vos.session.transparency.DataFlowPageGenerator;
+import com.vos.session.transparency.DataFlowRoute;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -303,6 +309,43 @@ public final class SessionApp extends Application {
 
     Egress egress() {
         return egress;
+    }
+
+    /** Documented routes matching {@link Egress#HOSTS_V0} for M6-DATA-01 data-flow generation. */
+    static final List<DataFlowRoute> DEFAULT_DATA_FLOW_ROUTES = List.of(
+            new DataFlowRoute(
+                    "api.x.ai",
+                    List.of("chat_voice", "chat_text", "compact", "ui_step"),
+                    "Owner voice/text turns, compacted conversation summaries, and redacted UI step observations.",
+                    "Use Quiet/Paused mode or offline grammar for local-only commands without cloud egress."));
+
+    /**
+     * Builds the M6-DATA-01 per-vendor data-flow page directly from a live {@link EgressAllowlist}
+     * and {@link VendorRetentionCatalog#defaultCatalog()}. Pure JVM-testable.
+     */
+    static DataFlowPageGenerator buildDataFlowPage(EgressAllowlist allowlist) {
+        return DataFlowPageGenerator.fromAllowlist(
+                allowlist, VendorRetentionCatalog.defaultCatalog(), DEFAULT_DATA_FLOW_ROUTES);
+    }
+
+    /** Live owner-facing data-flow page backed by this session's actual {@link Egress} allowlist. */
+    public DataFlowPageGenerator dataFlowPageGenerator() {
+        return buildDataFlowPage(egress.allowlist());
+    }
+
+    /** M3-ASK-01 plan clarifier for ambiguous or high-risk requests. */
+    public PlanClarifier planClarifier() {
+        return new PlanClarifier(audit::record);
+    }
+
+    /** M3-PRIV-03 outbound cloud minimizer (strips EXIF and enforces screenshot/context caps). */
+    public CloudMinimizer cloudMinimizer() {
+        return new CloudMinimizer();
+    }
+
+    /** M3-GATE-01 evaluation gate evaluator for release telemetry checks. */
+    public EvalGateEvaluator evalGateEvaluator() {
+        return new EvalGateEvaluator();
     }
 
     /** Debug builds: seal keys pushed with run-as into the vault (KeyImport). Never logs a value. */
