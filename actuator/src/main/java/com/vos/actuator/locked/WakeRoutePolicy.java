@@ -195,11 +195,13 @@ public final class WakeRoutePolicy {
             }
             return refuse(WakeOutcome.REFUSED_BFU_WAIT_UNLOCK, input, directSummon, "before_first_unlock", null);
         }
-        if (input.deviceLocked() && !input.wakeLocked()) {
-            return refuse(WakeOutcome.REFUSED_LOCKED_OFF, input, directSummon, "wake_locked_off", null);
-        }
-        if (!input.deviceLocked() && !input.wakeWordAfterUnlock()) {
-            return refuse(WakeOutcome.REFUSED_WAKE_OFF, input, directSummon, "wake_word_after_unlock_off", null);
+        if (!directSummon) {
+            if (input.deviceLocked() && !input.wakeLocked()) {
+                return refuse(WakeOutcome.REFUSED_LOCKED_OFF, input, false, "wake_locked_off", null);
+            }
+            if (!input.deviceLocked() && !input.wakeWordAfterUnlock()) {
+                return refuse(WakeOutcome.REFUSED_WAKE_OFF, input, false, "wake_word_after_unlock_off", null);
+            }
         }
         return listen(input, directSummon);
     }

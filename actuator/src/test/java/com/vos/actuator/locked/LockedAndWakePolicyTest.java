@@ -257,6 +257,19 @@ public final class LockedAndWakePolicyTest {
         assertEquals("phone_mic", wakeOn.activeRouteLabel());
         assertNull(wakeOn.classicBtHelpText());
         assertNull(wakeOn.needsSetupCode());
+
+        // Explicit hardware/QS summon works after unlock even when passive wake-word toggles are off.
+        WakeDecision explicitUnlocked = wake.evaluate(
+                wakeInput("full", true, false, false, false, false, WakeMicSetting.PHONE_MIC, false, false), true);
+        assertEquals(WakeOutcome.LISTEN_PHONE_MIC, explicitUnlocked.outcome());
+        assertTrue(explicitUnlocked.micOpens());
+        assertEquals(Boolean.TRUE, explicitUnlocked.auditFields().get("direct_summon"));
+
+        WakeDecision explicitLocked = wake.evaluate(
+                wakeInput("full", true, false, true, false, false, WakeMicSetting.PHONE_MIC, false, false), true);
+        assertEquals(WakeOutcome.LISTEN_PHONE_MIC, explicitLocked.outcome());
+        assertTrue(explicitLocked.micOpens());
+        assertEquals(Boolean.TRUE, explicitLocked.auditFields().get("direct_summon"));
     }
 
     @Test
