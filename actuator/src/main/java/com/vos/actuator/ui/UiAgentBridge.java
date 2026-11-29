@@ -505,6 +505,10 @@ public final class UiAgentBridge {
             }
             case SET_TOGGLE -> {
                 UiNode n = snap.nodeById(action.elementId);
+                if (n != null && n.visible && n.checkable && !n.enabled) {
+                    yield auditAndReturn(turnId, actId, "DENIED", "disabled_toggle",
+                            "toggle node is disabled: " + action.elementId, null);
+                }
                 if (n == null || !n.visible || !n.enabled || !n.checkable) {
                     yield auditAndReturn(turnId, actId, "FAILED", "missing_toggle",
                             "toggle node not checkable/enabled: " + action.elementId, null);
@@ -594,6 +598,7 @@ public final class UiAgentBridge {
                 yield auditAndReturn(turnId, actId, ok ? "UNVERIFIED" : "FAILED", null,
                         ok ? "scrolled " + action.scrollToward : "scroll gesture failed", null);
             }
+            case ZOOM -> runZoom(turnId, action, snap, scope);
             case TAP_SEQ -> runTapSeq(turnId, action, snap, scope, origin);
             case ACT_SEQ -> runActSeq(turnId, action, snap, scope, origin);
             case NEEDS_USER -> auditAndReturn(turnId, actId, "NEEDS_USER", null, action.text, null);
@@ -706,13 +711,48 @@ public final class UiAgentBridge {
         return out.toString().trim();
     }
 
+    /**
+     * Runs an {@code act_seq} batch (#76 M3-TOOL-02, #101 M3-TOOL-03). Every sub-action is resolved
+     * and safety-checked on the original snapshot before step 0 runs, and a batch holding any
+     * commit-class tap is refused whole: the commit-class action is never batched and goes to the
+     * trusted path, so a vetoed batch executes zero actions. Batch sizes are logged per foreground
+     * app as {@code ui.act_seq}, never gated.
+     */
     private String runActSeq(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope, String origin) {
+        int[] executed = {0};
+        String res = runActSeqSteps(turnId, action, snap, scope, origin, executed);
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("event", "ui.act_seq");
+        line.put("turnId", turnId);
+        line.put("foreground_pkg", UiSafetyGate.BLOCKED_PACKAGES.contains(snap.foregroundPackage)
+                ? "[blocked]" : snap.foregroundPackage);
+        line.put("batch_size", action.batch.size());
+        line.put("executed", executed[0]);
+        try {
+            line.put("status", new JSONObject(res).optString("status"));
+        } catch (JSONException e) {
+            line.put("status", "");
+        }
+        audit.accept(line);
+        return res;
+    }
+
+    private String runActSeqSteps(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope,
+            String origin, int[] executed) {
         String actId = action.actId();
-        // Resolve every element-referencing sub-action's identity on the original snapshot up front.
+        boolean owner = ownerPresent.getAsBoolean();
+        boolean paused = pausedMode.getAsBoolean();
+        boolean writable = auditWritable.getAsBoolean();
+        // Resolve every element-referencing sub-action's identity on the original snapshot up front,
+        // and veto the whole batch before any step runs.
         List<NodeIdentity> identities = new ArrayList<>(action.batch.size());
         for (UiAction sub : action.batch) {
             if (sub.elementId != null) {
                 UiNode n = snap.nodeById(sub.elementId);
+                if (sub.kind == UiAction.Kind.SET_TOGGLE && n != null && n.visible && n.checkable && !n.enabled) {
+                    return auditAndReturn(turnId, actId, "DENIED", "disabled_toggle",
+                            "act_seq toggle node is disabled: " + sub.elementId, null);
+                }
                 if (n == null || !n.visible || !n.enabled) {
                     return auditAndReturn(turnId, actId, "FAILED", "missing_node",
                             "act_seq target missing on initial snapshot: " + sub.elementId, null);
@@ -720,6 +760,13 @@ public final class UiAgentBridge {
                 identities.add(NodeIdentity.of(n));
             } else {
                 identities.add(null);
+            }
+            UiSafetyGate.Veto v = batchCheck(sub, snap, scope, origin, owner, paused, writable);
+            for (int k = 0; v == null && k < sub.elementIds.size(); k++) {
+                v = batchCheck(UiAction.tap(sub.elementIds.get(k)), snap, scope, origin, owner, paused, writable);
+            }
+            if (v != null) {
+                return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
             }
         }
         String startSig = snap.signature.hash;
@@ -750,6 +797,7 @@ public final class UiAgentBridge {
                 return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
             }
             String subRes = runAction(turnId, sub, live, scope, origin);
+            executed[0] = done + 1;
             try {
                 String st = new JSONObject(subRes).optString("status");
                 if (!"VERIFIED".equals(st) && !"UNVERIFIED".equals(st)) {
@@ -762,6 +810,182 @@ public final class UiAgentBridge {
         }
         return auditAndReturn(turnId, actId, "UNVERIFIED", null,
                 "act_seq dispatched (" + done + ")", null);
+    }
+
+    /**
+     * The gate's veto for one batched step, except that a commit-class tap is always refused as
+     * {@code needs_confirmation} (never batched), even where the gate would pass it as confirmed.
+     * The gate's other vetoes ({@code owner_absent}, {@code scope_violation}, ...) stand as given.
+     */
+    private UiSafetyGate.Veto batchCheck(UiAction sub, ScreenSnapshot snap, TaskScope scope, String origin,
+            boolean owner, boolean paused, boolean writable) {
+        UiSafetyGate.Veto v = safetyGate.check(sub, snap, scope, origin, owner, paused, writable);
+        if (v != null && !"needs_confirmation".equals(v.reason())) {
+            return v;
+        }
+        UiSafetyGate.Veto commit = batchedCommitVeto(sub, snap);
+        return commit != null ? commit : v;
+    }
+
+    /**
+     * A commit-class tap inside a batch is refused even when it carries
+     * {@code confirmedByTrustedPath}: the confirmation path takes one action, never a batch.
+     */
+    private UiSafetyGate.Veto batchedCommitVeto(UiAction sub, ScreenSnapshot snap) {
+        if (sub.elementId == null) {
+            return null;
+        }
+        UiNode target = snap.nodeById(sub.elementId);
+        if (target == null) {
+            return null;
+        }
+        String targetPkg = target.windowPkg != null && !target.windowPkg.isEmpty()
+                ? target.windowPkg : snap.foregroundPackage;
+        if (!safetyGate.isCommitTap(sub, target, targetPkg)) {
+            return null;
+        }
+        return new UiSafetyGate.Veto("needs_confirmation", "ui.commit", sub.actId(),
+                "commit-class action \"" + sanitizeSingleLine(target.safeLabel())
+                        + "\" is never batched; send it alone through the trusted path");
+    }
+
+    /** Longest output edge of a {@code screen.zoom} crop (#101 M3-TOOL-03). */
+    static final int MAX_ZOOM_PX = 1024;
+    /** At most this many elements are listed for one zoom crop. */
+    static final int MAX_ZOOM_ELEMENTS = 64;
+
+    /**
+     * {@code screen.zoom} (#101 M3-TOOL-03): read-only. Resolves the crop (element bounds padded by
+     * {@link UiSafetyGate#ZOOM_ELEMENT_PAD_PX}, or a display box), refuses secure or blocked windows
+     * under it, masks every {@link ScreenSnapshot.MaskRect} and out-of-scope or unattributed window
+     * inside it, caps the output edge at {@link #MAX_ZOOM_PX}, and lists the in-scope, non-secret
+     * elements whose centers are not masked. Pixels themselves are never read here.
+     */
+    private String runZoom(String turnId, UiAction action, ScreenSnapshot snap, TaskScope scope) {
+        String actId = action.actId();
+        if (action.elementId != null) {
+            UiNode n = snap.nodeById(action.elementId);
+            if (n == null || !n.visible) {
+                return auditAndReturn(turnId, actId, "FAILED", "missing_node",
+                        "zoom target not visible: " + action.elementId, null);
+            }
+        }
+        UiRect crop = UiSafetyGate.zoomCrop(action, snap);
+        if (crop == null) {
+            return auditAndReturn(turnId, actId, "FAILED", "bad_args",
+                    "zoom region is empty or off-screen", null);
+        }
+        Set<String> inScope = new LinkedHashSet<>(scope.apps);
+        inScope.removeAll(UiSafetyGate.BLOCKED_PACKAGES);
+        List<UiRect> masked = new ArrayList<>();
+        if (snap.windows != null) {
+            for (ScreenSnapshot.WindowInfo w : snap.windows) {
+                if (w == null || w.bounds == null) {
+                    continue;
+                }
+                UiRect overlap = crop.intersect(w.bounds);
+                if (overlap.isEmpty()) {
+                    continue;
+                }
+                if (w.secure) {
+                    UiSafetyGate.Veto v = new UiSafetyGate.Veto("secure_pixels", "screen.zoom", actId,
+                            "cannot zoom on secure window");
+                    return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
+                }
+                if (w.pkg != null && UiSafetyGate.BLOCKED_PACKAGES.contains(w.pkg)) {
+                    UiSafetyGate.Veto v = new UiSafetyGate.Veto("blocked_area", "screen.zoom", actId,
+                            "zoom region covers blocked package " + w.pkg);
+                    return auditAndReturn(turnId, actId, "VETOED", v.reason(), v.detail(), v);
+                }
+                if (w.pkg == null || w.pkg.isEmpty() || !inScope.contains(w.pkg)) {
+                    masked.add(overlap);
+                }
+            }
+        }
+        for (ScreenSnapshot.MaskRect m : snap.masks) {
+            if (m == null || m.rect == null) {
+                continue;
+            }
+            UiRect overlap = crop.intersect(m.rect);
+            if (!overlap.isEmpty()) {
+                masked.add(overlap);
+            }
+        }
+
+        int cw = crop.width();
+        int ch = crop.height();
+        int maxEdge = Math.max(cw, ch);
+        double scale = maxEdge > MAX_ZOOM_PX ? (double) MAX_ZOOM_PX / maxEdge : 1.0;
+        int outW = Math.min(MAX_ZOOM_PX, Math.max(1, (int) Math.round(cw * scale)));
+        int outH = Math.min(MAX_ZOOM_PX, Math.max(1, (int) Math.round(ch * scale)));
+
+        try {
+            org.json.JSONArray maskJson = new org.json.JSONArray();
+            for (UiRect r : masked) {
+                maskJson.put(new org.json.JSONArray()
+                        .put(r.left - crop.left).put(r.top - crop.top)
+                        .put(r.right - crop.left).put(r.bottom - crop.top));
+            }
+            org.json.JSONArray elements = new org.json.JSONArray();
+            int listed = 0;
+            for (UiNode n : snap.nodes) {
+                if (listed >= MAX_ZOOM_ELEMENTS) {
+                    break;
+                }
+                if (!n.visible || n.password || n.bounds == null || n.bounds.isEmpty()
+                        || n.windowPkg == null || !inScope.contains(n.windowPkg)
+                        || nodeSecure(snap, n) || crop.intersect(n.bounds).isEmpty()) {
+                    continue;
+                }
+                int cx = n.bounds.centerX();
+                int cy = n.bounds.centerY();
+                boolean hidden = false;
+                for (UiRect r : masked) {
+                    if (r.contains(cx, cy)) {
+                        hidden = true;
+                        break;
+                    }
+                }
+                if (hidden) {
+                    continue;
+                }
+                String label = shouldRedactFilledNode(turnId, n)
+                        ? "[vault_filled]" : sanitizeSingleLine(n.safeLabel());
+                elements.put(new JSONObject()
+                        .put("id", n.id)
+                        .put("role", n.role)
+                        .put("label", label)
+                        .put("box", new org.json.JSONArray()
+                                .put(n.bounds.left - crop.left).put(n.bounds.top - crop.top)
+                                .put(n.bounds.right - crop.left).put(n.bounds.bottom - crop.top)));
+                listed++;
+            }
+
+            Map<String, Object> line = new LinkedHashMap<>();
+            line.put("event", "ui.zoom");
+            line.put("turnId", turnId);
+            line.put("foreground_pkg", snap.foregroundPackage);
+            line.put("screen_sig", snap.signature.hash);
+            line.put("crop_w", cw);
+            line.put("crop_h", ch);
+            line.put("masked_count", masked.size());
+            line.put("elements_in_crop", listed);
+            audit.accept(line);
+
+            JSONObject res = new JSONObject(auditAndReturn(turnId, actId, "VERIFIED", null,
+                    "zoom " + cw + "x" + ch + " -> " + outW + "x" + outH, null));
+            res.put("crop", new JSONObject()
+                    .put("x1", crop.left).put("y1", crop.top)
+                    .put("x2", crop.right).put("y2", crop.bottom)
+                    .put("out_w", outW).put("out_h", outH)
+                    .put("scale", scale));
+            res.put("masked_rects", maskJson);
+            res.put("elements", elements);
+            res.put("screen_sig", snap.signature.hash);
+            return res.toString();
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static UiAction rebindElementId(UiAction sub, String newId) {
@@ -1152,7 +1376,7 @@ public final class UiAgentBridge {
         if (taskId == null) {
             return;
         }
-        if ("VETOED".equals(status) || "NEEDS_USER".equals(status)) {
+        if ("VETOED".equals(status) || "DENIED".equals(status) || "NEEDS_USER".equals(status)) {
             String why = reason == null || reason.isBlank() ? status : reason;
             workLog.statusNote(taskId, "Vetoed " + actId + ": " + why);
             return;

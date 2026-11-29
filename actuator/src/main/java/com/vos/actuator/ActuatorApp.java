@@ -2,9 +2,11 @@ package com.vos.actuator;
 
 import android.app.Application;
 import android.app.KeyguardManager;
+import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy;
 import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
 import com.vos.actuator.comms.NotificationReader;
@@ -274,6 +276,7 @@ public final class ActuatorApp extends Application {
     private PlaybackCaptureRingBuffer playbackCaptureRingBuffer;
     private OtaChannelPolicy otaChannelPolicy;
     private M2ToolBridge m2ToolBridge;
+    private OfflinePlaneDispatcher offlinePlaneDispatcher;
     private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
     /** Typed chat (decision 21): the actuator-owned typed turns and the chat thread. */
@@ -630,6 +633,63 @@ public final class ActuatorApp extends Application {
                             scratchpad(), typedDataQueryEngine(), null, vtbRuntimeBridge()));
         }
         return m2ToolBridge;
+    }
+
+    /**
+     * OfflinePlane command dispatcher (M1-OFF-01 #137): airplane-mode stop/pause/media/volume/time/
+     * timer/wifi, run entirely inside the actuator with no network and no session.
+     */
+    public synchronized OfflinePlaneDispatcher offlinePlaneDispatcher() {
+        if (offlinePlaneDispatcher == null) {
+            if (settingsPlatform == null) {
+                settingsPlatform = new AndroidSettingsPlatform(this);
+            }
+            Handler main = new Handler(Looper.getMainLooper());
+            offlinePlaneDispatcher = new OfflinePlaneDispatcher(
+                    fastTools(),
+                    timerScheduler(),
+                    settingsPlatform,
+                    modeController(),
+                    () -> {
+                        TurnService.stopForModeChange("offline_stop");
+                        main.post(() -> {
+                            TypedChat chat;
+                            synchronized (ActuatorApp.this) {
+                                chat = typedChat;
+                            }
+                            if (chat != null) {
+                                chat.stop("offline_stop");
+                            }
+                        });
+                    },
+                    audit::writable,
+                    line -> audit.record(line))
+                    .withWifiControl(new OfflinePlaneDispatcher.WifiControl() {
+                        @Override
+                        public Boolean isWifiEnabled() {
+                            // Settings.Global is world-readable; no ACCESS_WIFI_STATE needed.
+                            try {
+                                return Settings.Global.getInt(getContentResolver(), Settings.Global.WIFI_ON) != 0;
+                            } catch (Settings.SettingNotFoundException | RuntimeException e) {
+                                return null;
+                            }
+                        }
+
+                        @Override
+                        public boolean requestWifi(boolean on) {
+                            // No permission in the fixed manifest flips wifi directly: show the
+                            // system wifi panel so the owner makes the change (UNVERIFIED until seen).
+                            try {
+                                startActivity(new Intent(Settings.Panel.ACTION_WIFI)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                                return true;
+                            } catch (RuntimeException e) {
+                                return false;
+                            }
+                        }
+                    });
+        }
+        return offlinePlaneDispatcher;
     }
 
     /** Guards ActuatorService: only the session package, signed with this app's cert (§5.3). */

@@ -137,6 +137,7 @@ public final class UiActionCodec {
             case "tap_point" -> new UiAction.Builder(UiAction.Kind.TAP_POINT)
                     .imageId(reqString(o, "image_id"))
                     .coords(new double[]{o.getDouble("x"), o.getDouble("y")});
+            case "zoom" -> parseZoom(o);
             case "fill_vault" -> new UiAction.Builder(UiAction.Kind.FILL_VAULT)
                     .elementId(reqString(o, "id"))
                     .vaultRef(reqString(o, "ref"))
@@ -217,6 +218,62 @@ public final class UiActionCodec {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /**
+     * {@code zoom}: exactly one of {@code "id"} or a box, given as {@code "box": [x1,y1,x2,y2]} or as
+     * the four fields {@code x1,y1,x2,y2}. A box must be four finite numbers with {@code x2 > x1}
+     * and {@code y2 > y1}.
+     */
+    private static UiAction.Builder parseZoom(JSONObject o) throws JSONException {
+        String id = o.isNull("id") ? "" : o.optString("id", "").trim();
+        boolean hasFields = o.has("x1") || o.has("y1") || o.has("x2") || o.has("y2");
+        boolean hasBox = (o.has("box") && !o.isNull("box")) || hasFields;
+        if (!id.isEmpty() && hasBox) {
+            throw new IllegalArgumentException("zoom takes either 'id' or 'box', not both");
+        }
+        if (!id.isEmpty()) {
+            return new UiAction.Builder(UiAction.Kind.ZOOM).elementId(id);
+        }
+        if (!hasBox) {
+            throw new IllegalArgumentException("zoom requires 'id' or 'box'");
+        }
+        double[] c = new double[4];
+        if (o.has("box") && !o.isNull("box")) {
+            if (hasFields) {
+                throw new IllegalArgumentException("zoom takes either 'box' or x1/y1/x2/y2, not both");
+            }
+            JSONArray arr = o.optJSONArray("box");
+            if (arr == null || arr.length() != 4) {
+                throw new IllegalArgumentException("zoom box must be [x1,y1,x2,y2]");
+            }
+            for (int i = 0; i < 4; i++) {
+                c[i] = finiteNumber(arr.get(i), "box[" + i + "]");
+            }
+        } else {
+            String[] keys = {"x1", "y1", "x2", "y2"};
+            for (int i = 0; i < 4; i++) {
+                if (!o.has(keys[i]) || o.isNull(keys[i])) {
+                    throw new IllegalArgumentException("zoom box missing " + keys[i]);
+                }
+                c[i] = finiteNumber(o.get(keys[i]), keys[i]);
+            }
+        }
+        if (!(c[2] > c[0]) || !(c[3] > c[1])) {
+            throw new IllegalArgumentException("zoom box must have x2 > x1 and y2 > y1");
+        }
+        return new UiAction.Builder(UiAction.Kind.ZOOM).coords(c);
+    }
+
+    private static double finiteNumber(Object v, String what) {
+        if (!(v instanceof Number n)) {
+            throw new IllegalArgumentException("zoom " + what + " must be a number");
+        }
+        double d = n.doubleValue();
+        if (Double.isNaN(d) || Double.isInfinite(d)) {
+            throw new IllegalArgumentException("zoom " + what + " must be finite");
+        }
+        return d;
     }
 
     private static String reqString(JSONObject o, String key) throws JSONException {
