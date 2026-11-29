@@ -9,6 +9,8 @@ import com.vos.actuator.mode.AgentMode;
 import com.vos.actuator.sensors.TypedDataQueryEngine;
 import com.vos.actuator.timer.TimerScheduler;
 import com.vos.actuator.ui.UiAgentBridge;
+import com.vos.ipc.AgentMsg;
+import com.vos.ipc.AgentTeamBus;
 import com.vos.ipc.AndroidGuardPlatform;
 import com.vos.vtb.VtbCallerIdentity;
 import java.io.File;
@@ -19,6 +21,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONObject;
 
 /**
  * Headless-safe zero-dependency instrumentation probe that exercises the actuator's real Android
@@ -52,6 +55,8 @@ public final class ActuatorAdapterProbe {
         passed += runCheck("revert_scheduler_main_looper", ActuatorAdapterProbe::checkRevertScheduler, out, failures);
         passed += runCheck("vtb_caller_resolver", () -> checkVtbCallerResolver(ctx), out, failures);
         passed += runCheck("alarm_and_bootcheck_dispatch", () -> checkAlarmAndBootCheck(ctx), out, failures);
+        passed += runCheck("offline_plane_dispatcher", () -> checkOfflinePlaneDispatcher(ctx), out, failures);
+        passed += runCheck("actuator_team_runtime", () -> checkActuatorTeamRuntime(), out, failures);
 
         boolean allPass = failures.isEmpty();
         out.putString("passed", String.valueOf(passed));
@@ -106,7 +111,8 @@ public final class ActuatorAdapterProbe {
         require(app.screenReaderPolicy() != null, "screenReaderPolicy null");
         require(app.playbackCaptureRingBuffer() != null, "playbackCaptureRingBuffer null");
         require(app.otaChannelPolicy() != null, "otaChannelPolicy null");
-        return "all 16 runtime singletons instantiated";
+        require(app.offlinePlaneDispatcher() != null, "offlinePlaneDispatcher null");
+        return "all 17 runtime singletons instantiated";
     }
 
     private static String checkThermalReader(Context ctx) {
@@ -249,5 +255,83 @@ public final class ActuatorAdapterProbe {
             //noinspection ResultOfMethodCallIgnored
             tmpFile.delete();
         }
+    }
+
+    private static String checkOfflinePlaneDispatcher(Context ctx) {
+        ActuatorApp app = (ActuatorApp) ctx.getApplicationContext();
+        OfflinePlaneDispatcher live = app.offlinePlaneDispatcher();
+        require(live != null, "ActuatorApp.offlinePlaneDispatcher() null");
+
+        // Exercise read-only time on the live ActuatorApp dispatcher (writes one offline.dispatch audit line, 0 network).
+        OfflinePlaneDispatcher.DispatchResult timeRes = live.dispatchFinalText("time", 0.95);
+        require(timeRes.status() == OfflinePlaneDispatcher.Status.VERIFIED,
+                "live offline time failed: " + timeRes);
+
+        // Exercise stop + explicit STRICT and EXTENDED variants on an isolated instance backed by real FastTools.
+        List<Map<String, Object>> offlineAudit = new ArrayList<>();
+        AtomicInteger stopCount = new AtomicInteger(0);
+        OfflinePlaneDispatcher isolated = new OfflinePlaneDispatcher(
+                app.fastTools(), null, null, app.modeController(),
+                stopCount::incrementAndGet, () -> true, offlineAudit::add);
+        OfflinePlaneDispatcher.DispatchResult stopRes = isolated.dispatchFinalText("stop", 0.9);
+        require(stopRes.status() == OfflinePlaneDispatcher.Status.VERIFIED && stopCount.get() == 1,
+                "offline stop failed: " + stopRes);
+        isolated.setVariant(OfflinePlaneDispatcher.Variant.EXTENDED);
+        require(isolated.dispatchFinalText("what time is it", 0.95).status()
+                        == OfflinePlaneDispatcher.Status.VERIFIED,
+                "EXTENDED variant must accept 'what time is it'");
+        isolated.setVariant(OfflinePlaneDispatcher.Variant.STRICT);
+        require(isolated.dispatchFinalText("what time is it", 0.95).status()
+                        == OfflinePlaneDispatcher.Status.UNMATCHED,
+                "STRICT variant must reject extended phrasing");
+        require(isolated.dispatchFinalText("time", 0.95).status()
+                        == OfflinePlaneDispatcher.Status.VERIFIED,
+                "STRICT variant must accept exact 'time'");
+        return "liveTime=VERIFIED stop=VERIFIED variants=STRICT+EXTENDED";
+    }
+
+    private static String checkActuatorTeamRuntime() throws Exception {
+        List<Map<String, Object>> teamAudit = new ArrayList<>();
+        ActuatorTeamRuntime rt = new ActuatorTeamRuntime(
+                teamAudit::add, () -> System.nanoTime() / 1_000_000L, null);
+        AtomicInteger opCalls = new AtomicInteger(0);
+        AtomicInteger opCancels = new AtomicInteger(0);
+        AtomicInteger annCalls = new AtomicInteger(0);
+        rt.register(AgentMsg.Role.OPERATOR, new AgentTeamBus.RoleHandler() {
+            @Override
+            public AgentMsg onMessage(AgentMsg msg) {
+                opCalls.incrementAndGet();
+                return null;
+            }
+
+            @Override
+            public void onCancel(String goalId, String turnId, String reason) {
+                opCancels.incrementAndGet();
+            }
+        });
+        rt.register(AgentMsg.Role.ANNOUNCER, msg -> {
+            annCalls.incrementAndGet();
+            return null;
+        });
+
+        // Irreversible comms.send from CONDUCTOR -> OPERATOR must reroute to ANNOUNCER.
+        AgentTeamBus.DispatchResult rerouted = rt.deliver(new AgentMsg(
+                AgentMsg.Role.CONDUCTOR, AgentMsg.Role.OPERATOR, "g-probe", "t-probe",
+                AgentMsg.Kind.GOAL, new JSONObject("{\"act_class\":\"comms.send\",\"actId\":\"a1\"}"),
+                "role:conductor"));
+        require(rerouted.outcome == AgentTeamBus.Outcome.REROUTED_TO_ANNOUNCER,
+                "expected reroute to announcer, got " + rerouted.outcome);
+        require(opCalls.get() == 0 && annCalls.get() == 1, "operator must not run irreversible act");
+
+        // Cancel fans out synchronously to OPERATOR in <100 ms and blocks late acts.
+        AgentTeamBus.CancelReport rep = rt.cancelTurn("t-probe", "probe_stop");
+        require(rep != null && !rep.refused && opCancels.get() == 1 && rep.actuatorStopMs < 100,
+                "cancelTurn failed: " + rep);
+        AgentTeamBus.DispatchResult late = rt.deliver(new AgentMsg(
+                AgentMsg.Role.CONDUCTOR, AgentMsg.Role.OPERATOR, "g-probe", "t-probe",
+                AgentMsg.Kind.GOAL, new JSONObject("{\"act_class\":\"reversible\"}"), "role:conductor"));
+        require(late.refused() && AgentTeamBus.VERDICT_TURN_CANCELLED.equals(late.verdict),
+                "late act after cancel must be refused");
+        return "reroute=ANNOUNCER cancelMs=" + rep.actuatorStopMs + " lateAct=REFUSED";
     }
 }
