@@ -841,7 +841,9 @@ public final class UiAgentBridge {
         }
         String targetPkg = target.windowPkg != null && !target.windowPkg.isEmpty()
                 ? target.windowPkg : snap.foregroundPackage;
-        if (!safetyGate.isCommitTap(sub, target, targetPkg)) {
+        // The snapshot-aware overload, so an unlabeled icon/image commit button found by the gate's
+        // local on-device OCR (CommitButtonClassifier) is refused inside a batch too.
+        if (!safetyGate.isCommitTap(sub, snap, target, targetPkg)) {
             return null;
         }
         return new UiSafetyGate.Veto("needs_confirmation", "ui.commit", sub.actId(),
