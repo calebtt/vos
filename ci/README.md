@@ -18,7 +18,7 @@
 | Signing: release cert ≠ debug cert; actuator and session release share one signer | `apksigner verify --print-certs` | — |
 | gitleaks clean on the repo and on the APK strings | `gitleaks dir` over a temp copy of tracked + untracked-not-ignored files, and over the dumped release APK strings (temp dir, never the repo); CI also runs `gitleaks git` over full history | — |
 
-**Retired names.** Taken from the plan (the "Replaces" row and the §7 archive line name the old projects) plus those projects' old application ids. Docs (`docs/`, `research/`) are outside the scan scope because the plan names the old projects there. Add any other old name to `retired-names.txt`.
+**Retired names.** Taken from the plan (the "Replaces" row and the §7 archive line name the old projects) plus those projects' old application ids. Docs (`docs/`) are outside the scan scope because the plan names the old projects there. Add any other old name to `retired-names.txt`.
 
 **ML Kit.** All of `com.google.mlkit` is denied for now (its artifacts pull Play services). S-23 compares a bundled ML Kit model with PP-OCR; if it picks ML Kit, the rule needs a plan change first.
 
