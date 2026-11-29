@@ -337,7 +337,7 @@ public final class TreeBlindnessAnalyzer {
             "webview", "surface", "surfaceview", "textureview", "canvas", "map", "mapview",
             "flutter", "gl", "player", "video");
     private static final Set<String> BACKDROP_ID_TOKENS = Set.of(
-            "scrim", "backdrop", "wallpaper", "background", "drag_layer", "draglayer");
+            "scrim", "backdrop", "wallpaper", "drag_layer", "draglayer");
 
     private boolean isPassiveBackdropSibling(
             UiNode container,

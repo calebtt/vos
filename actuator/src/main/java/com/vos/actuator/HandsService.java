@@ -22,6 +22,10 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.ImageView;
 import com.vos.actuator.worklog.TakeoverController;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -43,6 +47,22 @@ public final class HandsService extends AccessibilityService {
     private final AtomicInteger observedTouchEvents = new AtomicInteger(0);
     private long touchDownEventTimeMs = -1L;
     private boolean touchEscalatedForGesture;
+    /** Single-thread off-looper worker for InputDevice.getDevice() lookups on ACTION_DOWN. */
+    private final ExecutorService touchPresenceExecutor = newTouchPresenceExecutor();
+
+    private static ExecutorService newTouchPresenceExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1, 1, 30L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(16),
+                r -> {
+                    Thread t = new Thread(r, "vos-touch-presence");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     /** Minimum interval between paced takeScreenshot calls (S-10 #20 rate-limit guard). */
     static final long DEFAULT_SCREENSHOT_COOLDOWN_MS = 1_000L;
@@ -221,14 +241,24 @@ public final class HandsService extends AccessibilityService {
         if (action == MotionEvent.ACTION_DOWN) {
             touchDownEventTimeMs = event.getEventTime();
             touchEscalatedForGesture = false;
-            try {
-                InputDevice dev = event.getDevice();
-                String desc = dev == null ? "" : dev.getDescriptor();
-                boolean virtual = dev != null && dev.isVirtual();
-                ((ActuatorApp) getApplication()).ownerPresence()
-                        .onTouchEvent(event.getDeviceId(), desc, virtual, "a11y_observed");
-            } catch (RuntimeException e) {
-                Log.w(TAG, "S-09 OwnerPresence touch forwarding failed: " + e.getClass().getSimpleName());
+            final int deviceId = event.getDeviceId();
+            final ActuatorApp app = (ActuatorApp) getApplication();
+            if (!touchPresenceExecutor.isShutdown()) {
+                try {
+                    touchPresenceExecutor.execute(() -> {
+                        try {
+                            InputDevice dev = InputDevice.getDevice(deviceId);
+                            String desc = dev == null ? "" : dev.getDescriptor();
+                            boolean virtual = dev != null && dev.isVirtual();
+                            app.ownerPresence().onTouchEvent(deviceId, desc, virtual, "a11y_observed");
+                        } catch (RuntimeException e) {
+                            Log.w(TAG, "S-09 OwnerPresence touch forwarding failed: "
+                                    + e.getClass().getSimpleName());
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "S-09 OwnerPresence touch dispatch rejected: " + e.getClass().getSimpleName());
+                }
             }
             return;
         }
@@ -359,6 +389,7 @@ public final class HandsService extends AccessibilityService {
         if (connected == this) { // a quick rebind may already have connected a new instance
             connected = null;
         }
+        touchPresenceExecutor.shutdownNow();
         remove();
         super.onDestroy();
     }
