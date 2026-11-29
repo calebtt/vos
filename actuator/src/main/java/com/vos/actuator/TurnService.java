@@ -79,6 +79,16 @@ public final class TurnService extends Service {
         return s != null && s.turn != null;
     }
 
+    /** Whether {@code turnId} is the currently open voice turn (for UI/tool authorization). */
+    static boolean isOpen(String turnId) {
+        if (turnId == null) {
+            return false;
+        }
+        TurnService s = live;
+        VoiceTurn t = s == null ? null : s.turn;
+        return t != null && t.turnId.equals(turnId);
+    }
+
     /** From ActuatorService (a Binder thread): the session's backend is ready. */
     static void sessionReady(String turnId) {
         MAIN.post(() -> {

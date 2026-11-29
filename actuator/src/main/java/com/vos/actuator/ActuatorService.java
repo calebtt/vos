@@ -75,6 +75,18 @@ public final class ActuatorService extends Service {
             guard.require(Binder.getCallingUid(), Grant.SESSION_CORE);
             ((ActuatorApp) getApplication()).typedChat().reply(turnId, text);
         }
+
+        @Override
+        public String observeScreen(String turnId, String scopeJson) {
+            guard.require(Binder.getCallingUid(), Grant.SESSION_CORE);
+            return ((ActuatorApp) getApplication()).uiAgentBridge().observe(turnId, scopeJson);
+        }
+
+        @Override
+        public String executeUiAction(String turnId, String actionJson, String scopeJson) {
+            guard.require(Binder.getCallingUid(), Grant.SESSION_CORE);
+            return ((ActuatorApp) getApplication()).uiAgentBridge().execute(turnId, actionJson, scopeJson);
+        }
     };
 
     /** A reason from the session is data for the audit line: printable and short. */

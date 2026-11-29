@@ -53,6 +53,13 @@
       "where": "on_device_session",
       "debug_only": true,
       "cost_tier": 0
+    },
+    {
+      "id": "debug:scripted_ui",
+      "kind": "ui_step",
+      "where": "on_device_session",
+      "debug_only": true,
+      "cost_tier": 0
     }
   ],
   "policy": {
@@ -63,6 +70,9 @@
       "xai:grok-4.20-0309-non-reasoning"
     ],
     "chat_text": [
+      "xai:grok-4.20-0309-non-reasoning"
+    ],
+    "ui_step": [
       "xai:grok-4.20-0309-non-reasoning"
     ]
   }

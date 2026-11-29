@@ -17,7 +17,7 @@ import java.util.function.Consumer;
  * The session's link to ActuatorService, bound while turns need it (§5.3: protocol handshake and
  * death watch through PeerLink). Calls made before the link is up are queued and sent in order.
  */
-final class ActuatorLink implements TypedTurns.Actuator {
+final class ActuatorLink implements TypedTurns.Actuator, UiStepRunner.Actuator {
     private final PeerLink link;
     private final Queue<Consumer<IVosActuator>> pending = new ArrayDeque<>();
     private IVosActuator actuator;
@@ -94,6 +94,28 @@ final class ActuatorLink implements TypedTurns.Actuator {
             return ready.get(2, TimeUnit.SECONDS).callTool(turnId, name, argsJson);
         } catch (Exception e) {
             return "{\"status\":\"FAILED\",\"detail\":\"the actuator could not be reached\"}";
+        }
+    }
+
+    @Override
+    public String observeScreen(String turnId, String scopeJson) {
+        CompletableFuture<IVosActuator> ready = new CompletableFuture<>();
+        send(ready::complete);
+        try {
+            return ready.get(2, TimeUnit.SECONDS).observeScreen(turnId, scopeJson);
+        } catch (Exception e) {
+            return "{\"status\":\"FAILED\",\"reason\":\"ipc_unreachable\",\"detail\":\"the actuator could not be reached\"}";
+        }
+    }
+
+    @Override
+    public String executeUiAction(String turnId, String actionJson, String scopeJson) {
+        CompletableFuture<IVosActuator> ready = new CompletableFuture<>();
+        send(ready::complete);
+        try {
+            return ready.get(2, TimeUnit.SECONDS).executeUiAction(turnId, actionJson, scopeJson);
+        } catch (Exception e) {
+            return "{\"status\":\"FAILED\",\"reason\":\"ipc_unreachable\",\"detail\":\"the actuator could not be reached\"}";
         }
     }
 

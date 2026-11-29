@@ -123,6 +123,24 @@ public final class HandsService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event == null) {
+            return;
+        }
+        com.vos.actuator.ui.ScreenSettler settler = ((ActuatorApp) getApplication()).screenSettler();
+        String pkg = event.getPackageName() == null ? "" : event.getPackageName().toString();
+        long now = SystemClock.uptimeMillis();
+        int type = event.getEventType();
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            settler.onWindowStateChanged(pkg, now);
+        } else if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            // Ignore background SystemUI status-bar ticks (clock/signal/battery) so they do not
+            // bump treeGeneration or starve quiescence while another app is in the foreground.
+            if ("com.android.systemui".equals(pkg)) {
+                return;
+            }
+            String region = event.getClassName() == null ? pkg : pkg + ":" + event.getClassName();
+            settler.onContentChanged(pkg, region, now);
+        }
     }
 
     @Override

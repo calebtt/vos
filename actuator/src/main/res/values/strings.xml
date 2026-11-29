@@ -27,4 +27,21 @@
     <string name="typed_channel">VOS answering</string>
     <string name="typed_answering">VOS is answering your message</string>
     <string name="role_notice_text">The assist gesture and the headset button go to another app or to nothing. Tap, then choose VOS under Digital assistant app.</string>
+    <string name="vault_label">VOS Vault</string>
+    <string name="vault_open_button">Vault</string>
+    <string name="vault_header">Owner Vault (Encrypted, Offline)</string>
+    <string name="vault_subtitle">Stored in actuator CE storage with Android Keystore AES-256-GCM. Secrets never leave the actuator or enter model prompts.</string>
+    <string name="vault_id_hint">Entry ID (e.g. github)</string>
+    <string name="vault_label_hint">Label (e.g. GitHub Account)</string>
+    <string name="vault_pkg_hint">Bound Android package (optional for profiles)</string>
+    <string name="vault_domain_hint">Bound domain (e.g. github.com)</string>
+    <string name="vault_user_hint">Username or email</string>
+    <string name="vault_pass_hint">Password (redacted, blind-fill only)</string>
+    <string name="vault_totp_hint">TOTP Base32 secret (optional)</string>
+    <string name="vault_require_biometric">Require biometric/catastrophic confirmation</string>
+    <string name="vault_save">Save to Vault</string>
+    <string name="vault_saved_ok">Saved encrypted entry.</string>
+    <string name="vault_saved_header">Saved Handles (values hidden)</string>
+    <string name="vault_empty">No vault entries yet.</string>
+    <string name="vault_delete">Delete</string>
 </resources>

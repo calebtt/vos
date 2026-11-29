@@ -1,6 +1,7 @@
 package com.vos.actuator;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -42,6 +43,14 @@ public final class ChatActivity extends Activity implements TypedChat.Listener {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(pad, pad, pad, pad);
         root.setFitsSystemWindows(true);
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setGravity(Gravity.END);
+        Button vaultButton = new Button(this);
+        vaultButton.setText(R.string.vault_open_button);
+        vaultButton.setFilterTouchesWhenObscured(true);
+        vaultButton.setOnClickListener(v -> startActivity(new Intent(this, VaultActivity.class)));
+        topBar.addView(vaultButton);
+        root.addView(topBar);
         scroll = new ScrollView(this);
         thread = new LinearLayout(this);
         thread.setOrientation(LinearLayout.VERTICAL);

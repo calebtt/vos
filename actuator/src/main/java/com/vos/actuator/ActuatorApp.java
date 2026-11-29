@@ -1,12 +1,22 @@
 package com.vos.actuator;
 
 import android.app.Application;
+import android.app.KeyguardManager;
+import android.os.SystemClock;
+import com.vos.actuator.ui.AppMemory;
+import com.vos.actuator.ui.ScreenSettler;
+import com.vos.actuator.ui.UiAgentBridge;
+import com.vos.actuator.ui.UiSafetyGate;
+import com.vos.actuator.vault.ActuatorKeystoreKeys;
+import com.vos.actuator.vault.AesGcmVaultSealer;
+import com.vos.actuator.vault.OwnerVault;
 import com.vos.ipc.AndroidGuardPlatform;
 import com.vos.ipc.BinderGuard;
 import com.vos.ipc.Grant;
 import com.vos.ipc.GrantTable;
 import com.vos.ipc.Ipc;
 import com.vos.ipc.JsonlAudit;
+import java.io.File;
 
 /** Actuator process: AudioPlane, Hands, Shell, Oracles, Audit live here (§3.1). M0 has no planes yet. */
 public final class ActuatorApp extends Application {
@@ -70,6 +80,11 @@ public final class ActuatorApp extends Application {
     }
 
     private TypedChat typedChat;
+    private OwnerVault ownerVault;
+    private AppMemory appMemory;
+    private AndroidScreenPlatform screenPlatform;
+    private UiAgentBridge uiAgentBridge;
+    private final ScreenSettler screenSettler = new ScreenSettler(SystemClock.uptimeMillis());
 
     /** Typed chat (decision 21): the actuator-owned typed turns and the chat thread. */
     synchronized TypedChat typedChat() {
@@ -77,6 +92,75 @@ public final class ActuatorApp extends Application {
             typedChat = new TypedChat(this);
         }
         return typedChat;
+    }
+
+    /** Encrypted actuator-owned vault for logins, TOTP, and personal info (no network). */
+    public synchronized OwnerVault ownerVault() {
+        if (ownerVault == null) {
+            ownerVault = new OwnerVault(
+                    new File(getFilesDir(), "vault"),
+                    new AesGcmVaultSealer(ActuatorKeystoreKeys::vaultWrapper),
+                    line -> audit.record(line),
+                    audit::writable,
+                    System::currentTimeMillis);
+        }
+        return ownerVault;
+    }
+
+    /** Per-app memory and actuator-verified routes (decisions 24 & 44). */
+    public synchronized AppMemory appMemory() {
+        if (appMemory == null) {
+            appMemory = new AppMemory(new File(getFilesDir(), "app_memory/memory.json"));
+        }
+        return appMemory;
+    }
+
+    /** Event-driven {@code screen.settled} / {@code screen.loading} quiescence tracker (decision 28). */
+    public ScreenSettler screenSettler() {
+        return screenSettler;
+    }
+
+    /** Live Android Accessibility bridge for UI observation and execution. */
+    synchronized AndroidScreenPlatform screenPlatform() {
+        if (screenPlatform == null) {
+            screenPlatform = new AndroidScreenPlatform(this, UiSafetyGate.DEFAULT_SENSITIVE_PACKAGES);
+        }
+        return screenPlatform;
+    }
+
+    /** Actuator-side bridge backing {@code IVosActuator.observeScreen} and {@code executeUiAction}. */
+    synchronized UiAgentBridge uiAgentBridge() {
+        if (uiAgentBridge == null) {
+            uiAgentBridge = new UiAgentBridge(
+                    screenPlatform(),
+                    screenSettler,
+                    new UiSafetyGate(UiSafetyGate.DEFAULT_SENSITIVE_PACKAGES),
+                    ownerVault(),
+                    appMemory(),
+                    turnId -> typedChat().isOpen(turnId) || TurnService.isOpen(turnId),
+                    () -> "paused".equals(ownerSettings.get("agent_mode")),
+                    () -> {
+                        // TODO(§5.7): replace with verified headset-ACL / physical-panel touch <=60 s
+                        // presence source once OwnerPresence lands; fail closed when KeyguardManager is null.
+                        KeyguardManager km = getSystemService(KeyguardManager.class);
+                        return km != null && !km.isKeyguardLocked();
+                    },
+                    audit::writable,
+                    line -> audit.record(line),
+                    new UiAgentBridge.ActingHook() {
+                        @Override
+                        public void started(String turnId) {
+                            indicator.actingStarted(turnId);
+                        }
+
+                        @Override
+                        public void ended(String turnId) {
+                            indicator.actingEnded(turnId);
+                        }
+                    },
+                    SystemClock::uptimeMillis);
+        }
+        return uiAgentBridge;
     }
 
     /** Guards ActuatorService: only the session package, signed with this app's cert (§5.3). */

@@ -126,6 +126,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Owner Vault manager (FLAG_SECURE, non-exported; reachable only from ChatActivity). -->
+        <activity
+            android:name=".VaultActivity"
+            android:exported="false"
+            android:label="@string/vault_label"
+            android:windowSoftInputMode="adjustResize" />
+
         <receiver
             android:name=".ChatNotification$Reply"
             android:exported="false" />
