@@ -21,17 +21,37 @@ import java.util.regex.Pattern;
  * <p>Audit lines never carry the owner's label (the scheduler's own rule): only whether one is set and its
  * length. Ids failing the timer id grammar are recorded as {@code invalid}. A throw from the audit sink
  * propagates to the scheduler, which records {@code timer.deliver_failed}.
+ *
+ * <p>After the audit line, the fire is handed to an {@link AlertSink} (the owner-visible local alert, see
+ * {@link AndroidTimerAlert}). A sink that throws is audited as {@code timer.alert_failed} and never undoes
+ * the delivery.
  */
 final class TimerFireAudit implements TimerScheduler.FireHandler {
     static final String EVENT = "timer.delivered";
     private static final Pattern AUDIT_ID = Pattern.compile("[A-Za-z0-9_.:-]{1,64}");
 
+    static final String ALERT_FAILED_EVENT = "timer.alert_failed";
+
+    /** Presents a delivered fire to the owner (notification, tone). Called after the audit line. */
+    interface AlertSink {
+        void alert(TimerEntry entry, TimerScheduler.Delivery delivery, boolean silentIfQuiet);
+    }
+
+    /** The sink for the 2-arg constructor: audit only, no presentation. */
+    static final AlertSink NO_ALERT = (entry, delivery, silentIfQuiet) -> { };
+
     private final Consumer<Map<String, Object>> audit;
     private final Supplier<AgentMode> mode;
+    private final AlertSink alert;
 
     TimerFireAudit(Consumer<Map<String, Object>> audit, Supplier<AgentMode> mode) {
+        this(audit, mode, NO_ALERT);
+    }
+
+    TimerFireAudit(Consumer<Map<String, Object>> audit, Supplier<AgentMode> mode, AlertSink alert) {
         this.audit = Objects.requireNonNull(audit, "audit");
         this.mode = mode == null ? () -> AgentMode.FULL : mode;
+        this.alert = alert == null ? NO_ALERT : alert;
     }
 
     @Override
@@ -45,7 +65,19 @@ final class TimerFireAudit implements TimerScheduler.FireHandler {
         } catch (RuntimeException e) {
             m = null;
         }
-        audit.accept(deliveredLine(entry, delivery, overdue, m));
+        Map<String, Object> line = deliveredLine(entry, delivery, overdue, m);
+        audit.accept(line);
+        try {
+            alert.alert(entry, delivery, Boolean.TRUE.equals(line.get("silent_if_quiet")));
+        } catch (RuntimeException e) {
+            Map<String, Object> failed = new LinkedHashMap<>();
+            failed.put("event", ALERT_FAILED_EVENT);
+            failed.put("audit_class", "timer");
+            failed.put("id", line.get("id"));
+            failed.put("delivery", line.get("delivery"));
+            failed.put("error", e.getClass().getSimpleName());
+            audit.accept(failed);
+        }
     }
 
     /** The {@code timer.delivered} line; pure so it is JVM-testable. */

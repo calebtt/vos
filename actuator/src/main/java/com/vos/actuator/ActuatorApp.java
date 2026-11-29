@@ -505,10 +505,14 @@ public final class ActuatorApp extends Application {
 
     private TimerFireAudit timerFireHandler;
 
-    /** Delivers timer fires as {@code timer.delivered} audit lines under the live agent mode (#58). */
+    /**
+     * Delivers timer fires as {@code timer.delivered} audit lines under the live agent mode, plus the owner's
+     * local notification (and, in Full, a brief alarm tone) via {@link AndroidTimerAlert} (#58).
+     */
     synchronized TimerScheduler.FireHandler timerFireHandler() {
         if (timerFireHandler == null) {
-            timerFireHandler = new TimerFireAudit(line -> audit.record(line), () -> modeController.mode());
+            timerFireHandler = new TimerFireAudit(line -> audit.record(line), () -> modeController.mode(),
+                    new AndroidTimerAlert(this, line -> audit.record(line)));
         }
         return timerFireHandler;
     }

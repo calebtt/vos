@@ -419,7 +419,7 @@ final class UiStepRunner {
     }
 
     private HonestBarrierDetector.BarrierResult checkBarrier(String turnId, JSONObject obs) {
-        String pkg = obs.optString("foreground_package", "");
+        String pkg = UiObservationSanitizer.foregroundPackage(obs);
         String title = obs.optString("page_title", "");
         String obsText = obs.optString("observation_text", "");
         boolean hasPassword = obs.optBoolean("has_password_field", false);

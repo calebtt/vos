@@ -13,6 +13,8 @@ final class NotificationIds {
     static final int TYPED_TURN = 3;
     /** {@link ChatNotification}: VOS's typed reply, with a direct reply. */
     static final int CHAT = 4;
+    /** {@link AndroidTimerAlert}: a ringing or missed owner timer/alarm, tagged by timer id so each stands alone. */
+    static final int TIMER = 5;
 
     private NotificationIds() {
     }

@@ -81,10 +81,15 @@ public class TimerFireAndMultiWindowTest {
         final TimerScheduler.FireHandler handler;
 
         Rig() throws Exception {
+            this(null);
+        }
+
+        Rig(TimerFireAudit.AlertSink sink) throws Exception {
             File dir = Files.createTempDirectory("vos-timer-fire").toFile();
             scheduler = new TimerScheduler(new File(dir, "timers/schedule.json"), clock, alarms, () -> true,
                     audits::add);
-            fireAudit = new TimerFireAudit(audits::add, () -> mode);
+            fireAudit = sink == null ? new TimerFireAudit(audits::add, () -> mode)
+                    : new TimerFireAudit(audits::add, () -> mode, sink);
             handler = (e, d, o) -> {
                 fired.add(new Fired(e, d, o));
                 fireAudit.fire(e, d, o);
@@ -258,6 +263,184 @@ public class TimerFireAndMultiWindowTest {
             throw new IllegalStateException("handler");
         }));
         assertEquals(1, rig.events("timer.deliver_failed").size());
+    }
+
+    // ---------------------------------------------------------------- Seam A: owner alert (AndroidTimerAlert)
+
+    private static final class Alerted {
+        final TimerEntry entry;
+        final TimerScheduler.Delivery delivery;
+        final boolean silent;
+
+        Alerted(TimerEntry entry, TimerScheduler.Delivery delivery, boolean silent) {
+            this.entry = entry;
+            this.delivery = delivery;
+            this.silent = silent;
+        }
+    }
+
+    @Test
+    public void alertSinkGetsEveryFireAfterAuditWithSilentFlagMatchingTheAuditLine() throws Exception {
+        List<Alerted> alerts = new ArrayList<>();
+        List<Integer> auditSizeAtAlert = new ArrayList<>();
+        Rig[] holder = new Rig[1];
+        Rig rig = new Rig((e, d, silent) -> {
+            auditSizeAtAlert.add(holder[0].events(TimerFireAudit.EVENT).size());
+            alerts.add(new Alerted(e, d, silent));
+        });
+        holder[0] = rig;
+
+        TimerScheduler.Result full = rig.scheduler.setTimer(1_000L, "Pasta for Sam");
+        rig.clock.advance(1_000L);
+        assertTrue(BootCheck.dispatchTimerFire(rig.scheduler, full.id, AgentMode.FULL, rig.handler));
+
+        rig.mode = AgentMode.QUIET;
+        TimerScheduler.Result quiet = rig.scheduler.setTimer(1_000L, "");
+        rig.clock.advance(1_000L);
+        assertTrue(BootCheck.dispatchTimerFire(rig.scheduler, quiet.id, AgentMode.QUIET, rig.handler));
+
+        TimerScheduler.Result wake = rig.scheduler.setInternalWakeup(rig.clock.wall + 1_000L, "wake_role", "g-1");
+        rig.clock.advance(1_000L);
+        assertTrue(BootCheck.dispatchTimerFire(rig.scheduler, wake.id, AgentMode.QUIET, rig.handler));
+
+        assertEquals(3, alerts.size());
+        assertEquals("audit line is written before the alert", List.of(1, 2, 3), auditSizeAtAlert);
+        List<Map<String, Object>> delivered = rig.events(TimerFireAudit.EVENT);
+        for (int i = 0; i < alerts.size(); i++) {
+            assertEquals(delivered.get(i).get("silent_if_quiet"), alerts.get(i).silent);
+            assertEquals(delivered.get(i).get("delivery"), alerts.get(i).delivery.name());
+        }
+        assertEquals(TimerScheduler.Delivery.RING, alerts.get(0).delivery);
+        assertFalse(alerts.get(0).silent);
+        assertEquals("Pasta for Sam", alerts.get(0).entry.label);
+        assertEquals(TimerScheduler.Delivery.RING_PLAIN, alerts.get(1).delivery);
+        assertTrue(alerts.get(1).silent);
+        assertEquals(TimerScheduler.Delivery.WAKE, alerts.get(2).delivery);
+
+        // AndroidTimerAlert's decisions for exactly these fires.
+        assertTrue(AndroidTimerAlert.shouldNotify(alerts.get(0).entry, alerts.get(0).delivery));
+        assertTrue(AndroidTimerAlert.shouldPlayTone(alerts.get(0).delivery, alerts.get(0).silent));
+        assertTrue(AndroidTimerAlert.shouldNotify(alerts.get(1).entry, alerts.get(1).delivery));
+        assertFalse(AndroidTimerAlert.shouldPlayTone(alerts.get(1).delivery, alerts.get(1).silent));
+        assertFalse(AndroidTimerAlert.shouldNotify(alerts.get(2).entry, alerts.get(2).delivery));
+        assertFalse(AndroidTimerAlert.shouldPlayTone(alerts.get(2).delivery, alerts.get(2).silent));
+    }
+
+    @Test
+    public void throwingAlertSinkIsAuditedWithoutUndoingTheDelivery() throws Exception {
+        Rig rig = new Rig((e, d, silent) -> {
+            throw new SecurityException("no POST_NOTIFICATIONS for Pasta");
+        });
+        TimerScheduler.Result r = rig.scheduler.setTimer(1_000L, "Pasta for Sam");
+        rig.clock.advance(1_000L);
+        assertTrue(BootCheck.dispatchTimerFire(rig.scheduler, r.id, AgentMode.FULL, rig.handler));
+
+        assertEquals(1, rig.events(TimerFireAudit.EVENT).size());
+        List<Map<String, Object>> failed = rig.events(TimerFireAudit.ALERT_FAILED_EVENT);
+        assertEquals(1, failed.size());
+        assertEquals(r.id, failed.get(0).get("id"));
+        assertEquals("RING", failed.get(0).get("delivery"));
+        assertEquals("SecurityException", failed.get(0).get("error"));
+        assertTrue("the scheduler still sees a clean delivery", rig.events("timer.deliver_failed").isEmpty());
+        for (Map<String, Object> m : rig.audits) {
+            assertFalse(m.toString(), m.toString().contains("Pasta"));
+        }
+    }
+
+    @Test
+    public void nullAlertSinkAndTwoArgConstructorAreAuditOnly() throws Exception {
+        List<Map<String, Object>> lines = new ArrayList<>();
+        Rig rig = new Rig();
+        TimerScheduler.Result r = rig.scheduler.setTimer(1_000L, "");
+        rig.clock.advance(1_000L);
+        assertTrue(BootCheck.dispatchTimerFire(rig.scheduler, r.id, AgentMode.FULL,
+                new TimerFireAudit(lines::add, () -> AgentMode.FULL, null)));
+        assertEquals(1, lines.size());
+        assertEquals(TimerFireAudit.EVENT, lines.get(0).get("event"));
+        TimerFireAudit.NO_ALERT.alert(null, null, true); // no-op, never throws
+    }
+
+    @Test
+    public void androidTimerAlertNotifiesOnlyOwnerVisibleDeliveriesAndTonesOnlyFullRing() throws Exception {
+        Rig rig = new Rig();
+        TimerEntry timer = rig.scheduler.get(rig.scheduler.setTimer(60_000L, "Tea").id);
+        for (TimerScheduler.Delivery d : TimerScheduler.Delivery.values()) {
+            boolean visible = d == TimerScheduler.Delivery.RING || d == TimerScheduler.Delivery.RING_PLAIN
+                    || d == TimerScheduler.Delivery.MISSED;
+            assertEquals(d.name(), visible, AndroidTimerAlert.shouldNotify(timer, d));
+            assertFalse("silent never makes a sound: " + d, AndroidTimerAlert.shouldPlayTone(d, true));
+            assertEquals(d.name(), d == TimerScheduler.Delivery.RING, AndroidTimerAlert.shouldPlayTone(d, false));
+        }
+        assertFalse(AndroidTimerAlert.shouldNotify(null, TimerScheduler.Delivery.RING));
+        assertFalse(AndroidTimerAlert.shouldNotify(timer, null));
+        assertFalse(AndroidTimerAlert.shouldPlayTone(null, false));
+
+        // Silent-if-quiet follows mode for RING, and is always true for the plain / missed deliveries.
+        for (AgentMode m : AgentMode.values()) {
+            for (TimerScheduler.Delivery d : List.of(TimerScheduler.Delivery.RING_PLAIN,
+                    TimerScheduler.Delivery.MISSED)) {
+                assertFalse(AndroidTimerAlert.shouldPlayTone(d, TimerFireAudit.silentIfQuiet(d, m)));
+            }
+            assertEquals(m == AgentMode.FULL, AndroidTimerAlert.shouldPlayTone(TimerScheduler.Delivery.RING,
+                    TimerFireAudit.silentIfQuiet(TimerScheduler.Delivery.RING, m)));
+        }
+        assertEquals("vos_timers", AndroidTimerAlert.CHANNEL);
+    }
+
+    @Test
+    public void androidTimerAlertTitlesAndTextsForTimersAlarmsAndMissed() throws Exception {
+        Rig rig = new Rig();
+        TimerEntry labeled = rig.scheduler.get(rig.scheduler.setTimer(60_000L, "Pasta for Sam").id);
+        TimerEntry plain = rig.scheduler.get(rig.scheduler.setTimer(60_000L, "").id);
+        TimerEntry alarm = rig.scheduler.get(rig.scheduler.setAlarm(rig.clock.wall + 3_600_000L, "").id);
+        assertEquals(TimerEntry.Kind.OWNER_ALARM, alarm.kind);
+
+        assertEquals("Timer done", AndroidTimerAlert.notificationTitle(labeled, TimerScheduler.Delivery.RING));
+        assertEquals("Timer done", AndroidTimerAlert.notificationTitle(plain, TimerScheduler.Delivery.RING_PLAIN));
+        assertEquals("Missed timer", AndroidTimerAlert.notificationTitle(plain, TimerScheduler.Delivery.MISSED));
+        assertEquals("Alarm", AndroidTimerAlert.notificationTitle(alarm, TimerScheduler.Delivery.RING));
+        assertEquals("Missed alarm", AndroidTimerAlert.notificationTitle(alarm, TimerScheduler.Delivery.MISSED));
+
+        // The owner's own label is shown locally to the owner.
+        assertEquals("Pasta for Sam", AndroidTimerAlert.notificationText(labeled, TimerScheduler.Delivery.RING));
+        assertEquals("Pasta for Sam", AndroidTimerAlert.notificationText(labeled, TimerScheduler.Delivery.MISSED));
+        assertEquals("Your timer is up.", AndroidTimerAlert.notificationText(plain, TimerScheduler.Delivery.RING));
+        assertEquals("Your alarm is ringing.", AndroidTimerAlert.notificationText(alarm, TimerScheduler.Delivery.RING));
+        assertTrue(AndroidTimerAlert.notificationText(plain, TimerScheduler.Delivery.MISSED).contains("phone was off"));
+        assertTrue(AndroidTimerAlert.notificationText(alarm, TimerScheduler.Delivery.MISSED).contains("alarm"));
+        assertEquals("Timer done", AndroidTimerAlert.notificationTitle(null, TimerScheduler.Delivery.RING));
+        assertEquals("Your timer is up.", AndroidTimerAlert.notificationText(null, TimerScheduler.Delivery.RING));
+    }
+
+    @Test
+    public void androidTimerAlertLabelIsSanitizedForTheNotificationAndNeverAudited() throws Exception {
+        assertEquals("", AndroidTimerAlert.safeLabel(null));
+        assertEquals("", AndroidTimerAlert.safeLabel(" \t\n "));
+        assertEquals("Pasta for Sam", AndroidTimerAlert.safeLabel("  Pasta\n\tfor \u0000Sam\u200e  "));
+        assertEquals("Tea \uD83C\uDF75", AndroidTimerAlert.safeLabel("Tea \uD83C\uDF75"));
+        String longLabel = "x".repeat(200);
+        String cut = AndroidTimerAlert.safeLabel(longLabel);
+        assertEquals(TimerEntry.MAX_LABEL, cut.codePointCount(0, cut.length()));
+        assertTrue(cut.endsWith("…"));
+        assertEquals("y".repeat(TimerEntry.MAX_LABEL), AndroidTimerAlert.safeLabel("y".repeat(TimerEntry.MAX_LABEL)));
+
+        Rig rig = new Rig();
+        TimerEntry e = rig.scheduler.get(rig.scheduler.setTimer(60_000L, "Pasta for Sam").id);
+        assertEquals("Pasta for Sam", AndroidTimerAlert.notificationText(e, TimerScheduler.Delivery.RING));
+        for (boolean posted : new boolean[] {true, false}) {
+            Map<String, Object> line = AndroidTimerAlert.alertAuditLine(e, TimerScheduler.Delivery.RING, posted, !posted);
+            assertEquals(AndroidTimerAlert.EVENT, line.get("event"));
+            assertEquals("timer", line.get("audit_class"));
+            assertEquals(e.id, line.get("id"));
+            assertEquals("RING", line.get("delivery"));
+            assertEquals(posted, line.get("notification_posted"));
+            assertEquals(!posted, line.get("tone_played"));
+            assertFalse(line.toString(), line.toString().contains("Pasta"));
+            assertFalse(line.toString(), line.toString().contains("Sam"));
+        }
+        Map<String, Object> bad = AndroidTimerAlert.alertAuditLine(null, null, false, false);
+        assertEquals("invalid", bad.get("id"));
+        assertEquals("unknown", bad.get("delivery"));
     }
 
     // ---------------------------------------------------------------- Seam B: windows

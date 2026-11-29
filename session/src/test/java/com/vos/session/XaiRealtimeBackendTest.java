@@ -18,6 +18,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import okhttp3.Response;
@@ -70,6 +71,21 @@ public class XaiRealtimeBackendTest {
     @After
     public void tearDown() throws IOException {
         server.shutdown();
+    }
+
+    /**
+     * Polls {@code cond} every 5 ms until it holds or {@code timeoutMs} passes; returns whether it held.
+     * Used instead of fixed sleeps wherever the test waits for an observable event rather than for time.
+     */
+    private static boolean awaitUntil(BooleanSupplier cond, long timeoutMs) throws InterruptedException {
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        while (!cond.getAsBoolean()) {
+            if (System.nanoTime() - deadline > 0) {
+                return false;
+            }
+            Thread.sleep(5);
+        }
+        return true;
     }
 
     private final List<String> toolCalls = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -763,19 +779,27 @@ public class XaiRealtimeBackendTest {
 
         // The egress line is written when the socket closes; wait until the full JSONL line is flushed.
         File log = new File(egressDir, "requests.jsonl");
-        List<String> egressLines = List.of();
-        for (int i = 0; i < 100; i++) {
-            if (log.isFile()) {
-                byte[] raw = Files.readAllBytes(log.toPath());
-                if (raw.length > 0 && raw[raw.length - 1] == '\n') {
-                    egressLines = Files.readAllLines(log.toPath());
-                    if (!egressLines.isEmpty()) {
-                        break;
-                    }
+        List<List<String>> found = new ArrayList<>();
+        awaitUntil(() -> {
+            try {
+                if (!log.isFile()) {
+                    return false;
                 }
+                byte[] raw = Files.readAllBytes(log.toPath());
+                if (raw.length == 0 || raw[raw.length - 1] != '\n') {
+                    return false;
+                }
+                List<String> lines = Files.readAllLines(log.toPath());
+                if (lines.isEmpty()) {
+                    return false;
+                }
+                found.add(lines);
+                return true;
+            } catch (IOException e) {
+                return false;
             }
-            Thread.sleep(20);
-        }
+        }, 2_000);
+        List<String> egressLines = found.isEmpty() ? List.of() : found.get(0);
         assertTrue("expected egress requests.jsonl line after socket close", !egressLines.isEmpty());
         JSONObject line = new JSONObject(egressLines.get(0));
         assertEquals("ws", line.getString("kind"));
@@ -1204,7 +1228,7 @@ public class XaiRealtimeBackendTest {
         Mic mic = new Mic();
         new Thread(() -> {
             try {
-                Thread.sleep(300);
+                awaitUntil(() -> appends.get() >= 3, 5_000); // mid-session: the vendor has heard the mic
             } catch (InterruptedException ignored) {
                 // test
             }
@@ -1250,6 +1274,18 @@ public class XaiRealtimeBackendTest {
     private final List<JSONObject> notesSeen = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** When the scripted vendor sent its barge-in (the owner talking over the reply), nanoTime in ms. */
     private volatile long bargeAtMs;
+    /** How many heard notes the scripted vendor has answered (added or refused), counted after the send. */
+    private final AtomicInteger notesAnswered = new AtomicInteger();
+
+    /** Script side: waits (bounded) until the session's heard note has reached the vendor. */
+    private void awaitNoteSeen() throws InterruptedException {
+        awaitUntil(() -> vendorLog.contains("got conversation.item.create note"), 5_000);
+    }
+
+    /** Script side: waits (bounded) until the vendor has answered {@code n} heard notes. */
+    private void awaitNotesAnswered(int n) throws InterruptedException {
+        awaitUntil(() -> notesAnswered.get() >= n, 5_000);
+    }
 
     private interface Script {
         void run(WebSocket ws) throws Exception;
@@ -1332,6 +1368,7 @@ public class XaiRealtimeBackendTest {
                             : answer == NoteAnswer.REFUSED ? xaiError("invalid_event") : null;
                     if (reply != null && answerDelayMs == 0) {
                         ws.send(reply);
+                        notesAnswered.incrementAndGet();
                     } else if (reply != null) {
                         new Thread(() -> {
                             try {
@@ -1340,6 +1377,7 @@ public class XaiRealtimeBackendTest {
                                 // test
                             }
                             ws.send(reply);
+                            notesAnswered.incrementAndGet();
                         }).start();
                     }
                 }
@@ -1411,9 +1449,9 @@ public class XaiRealtimeBackendTest {
             }
             ws.send(transcriptDone("r1", story));
             ws.send(done("r1", "completed")); // generated whole before the owner cuts in
-            Thread.sleep(1300);
+            Thread.sleep(1300); // wall clock: how much of the reply is heard
             barge(ws);
-            Thread.sleep(300);
+            awaitNotesAnswered(1); // the note is in and answered: no fixed wait
             answer(ws);
         }, false);
         Mic mic = new Mic();
@@ -1456,7 +1494,7 @@ public class XaiRealtimeBackendTest {
             ws.send(delta("r1", lateTail));
             ws.send(transcriptDone("r1", story));
             send(ws, "done r1", done("r1", "cancelled"));
-            Thread.sleep(300);
+            awaitNotesAnswered(1); // the note is in and answered: no fixed wait
             answer(ws);
         }, false);
         Mic mic = new Mic();
@@ -1519,7 +1557,7 @@ public class XaiRealtimeBackendTest {
             ws.send(done("r1", "completed"));
             Thread.sleep(800);
             barge(ws);
-            Thread.sleep(300);
+            awaitNotesAnswered(1); // the note is in and answered: no fixed wait
             answer(ws);
         }, true);
         Mic mic = new Mic();
@@ -1583,7 +1621,7 @@ public class XaiRealtimeBackendTest {
             ws.send(done("r1", "completed"));
             Thread.sleep(800);
             barge(ws); // the note goes out and is confirmed at once (conversation.item.added)
-            Thread.sleep(300);
+            awaitNotesAnswered(1);
             ws.send(xaiError("invalid_audio")); // then an unrelated error
         }, NoteAnswer.ADDED, 0);
         Mic mic = new Mic();
@@ -1605,7 +1643,8 @@ public class XaiRealtimeBackendTest {
             ws.send(done("r1", "completed"));
             Thread.sleep(800);
             barge(ws); // no answer to the note at all
-            Thread.sleep(600);
+            awaitNoteSeen();
+            Thread.sleep(2 * noteAckMs); // wall clock: past the unconfirmed-note cap
             ws.send(xaiError("invalid_audio")); // well past the cap: not the note's
         }, NoteAnswer.NONE, 0);
         Mic mic = new Mic();
@@ -1622,7 +1661,7 @@ public class XaiRealtimeBackendTest {
                 seededNote("The owner interrupted your last reply after: \"two\"."));
         context = rc;
         enqueueScripted(ws -> {
-            Thread.sleep(500); // both seeded notes were refused by now, one error each, in order
+            awaitNotesAnswered(2); // both seeded notes were refused by now, one error each, in order
             ws.send(xaiError("invalid_audio"));
         }, NoteAnswer.REFUSED, 150);
         Mic mic = new Mic();
@@ -1649,9 +1688,9 @@ public class XaiRealtimeBackendTest {
             ws.send("{\"type\":\"response.output_audio_transcript.delta\",\"delta\":" + JSONObject.quote(story) + "}");
             ws.send("{\"type\":\"response.output_audio_transcript.done\",\"transcript\":" + JSONObject.quote(story) + "}");
             ws.send("{\"type\":\"response.done\",\"response\":{\"status\":\"completed\"}}"); // no id
-            Thread.sleep(1300);
+            Thread.sleep(1300); // wall clock: how much of the reply is heard
             barge(ws);
-            Thread.sleep(300);
+            awaitNotesAnswered(1); // the note is in and answered: no fixed wait
             answer(ws);
         }, NoteAnswer.ADDED, 0);
         Mic mic = new Mic();
@@ -1682,7 +1721,7 @@ public class XaiRealtimeBackendTest {
             barge(ws);
             Thread.sleep(150);
             send(ws, "speech_stopped", STOPPED); // before the cut reply's done: the note goes now
-            Thread.sleep(200);
+            awaitNotesAnswered(1);
             ws.send("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"transcript\":\"wait\"}");
             ws.send(transcriptDone("r1", story));
             send(ws, "done r1", done("r1", "cancelled"));
@@ -1751,7 +1790,7 @@ public class XaiRealtimeBackendTest {
             ws.send(delta("r2", filled(3200, 0x22))); // r2's audio only after the cut: never played
             ws.send(transcriptDone("r2", "x01 x02 x03"));
             ws.send(done("r2", "cancelled"));
-            Thread.sleep(200);
+            awaitNotesAnswered(1);
             send(ws, "speech_stopped", STOPPED);
             ws.send(created("r3"));
             ws.send(delta("r3", filled(3200, 0x33)));
@@ -1785,7 +1824,7 @@ public class XaiRealtimeBackendTest {
             ws.send(done("r2", "completed"));
             Thread.sleep(800);
             barge(ws);
-            Thread.sleep(200);
+            awaitNotesAnswered(1);
             ws.send(STOPPED);
             ws.send(created("r3"));
             ws.send(delta("r3", filled(3200, 0x33)));
