@@ -363,7 +363,7 @@ public final class UiAgentBridge {
             }
             try {
                 String out = runAction(turnId, action, snap, scope, origin);
-                if (acts && isDispatchedOutcome(out)) {
+                if (acts && isDispatchedOutcome(action, out)) {
                     putBounded(pendingTransitionTurns, turnId, Boolean.TRUE);
                 }
                 return out;
@@ -375,13 +375,22 @@ public final class UiAgentBridge {
         }
     }
 
-    private static boolean isDispatchedOutcome(String resultJson) {
+    private static boolean isDispatchedOutcome(UiAction action, String resultJson) {
         if (resultJson == null || resultJson.isEmpty()) {
             return false;
         }
         try {
-            String status = new JSONObject(resultJson).optString("status", "");
-            return "VERIFIED".equals(status) || "UNVERIFIED".equals(status);
+            JSONObject obj = new JSONObject(resultJson);
+            String status = obj.optString("status", "");
+            if (!"VERIFIED".equals(status) && !"UNVERIFIED".equals(status)) {
+                return false;
+            }
+            // A SET_TOGGLE that is already in the requested state returns VERIFIED without dispatching a tap.
+            if (action.kind == UiAction.Kind.SET_TOGGLE && "VERIFIED".equals(status)
+                    && obj.optString("detail", "").startsWith("toggle already ")) {
+                return false;
+            }
+            return true;
         } catch (JSONException e) {
             return false;
         }

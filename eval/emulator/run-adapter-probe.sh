@@ -30,6 +30,7 @@ TEST_APK="$ROOT/actuator/build/outputs/apk/androidTest/debug/actuator-debug-andr
 a11y_before="$(adb shell settings get secure enabled_accessibility_services | tr -d '\r')"
 a11y_on_before="$(adb shell settings get secure accessibility_enabled | tr -d '\r')"
 shortcut_before="$(adb shell settings get secure accessibility_shortcut_target_service | tr -d '\r')"
+binder_pid=""
 
 restore_setting() {
     local key="$1" val="$2"
@@ -41,6 +42,11 @@ restore_setting() {
 }
 
 cleanup() {
+    if [[ -n "$binder_pid" ]]; then
+        kill "$binder_pid" >/dev/null 2>&1 || true
+        wait "$binder_pid" >/dev/null 2>&1 || true
+        binder_pid=""
+    fi
     restore_setting enabled_accessibility_services "$a11y_before"
     restore_setting accessibility_enabled "$a11y_on_before"
     restore_setting accessibility_shortcut_target_service "$shortcut_before"
@@ -70,6 +76,7 @@ binder_pid=$!
 
 probe_out="$(adb shell am instrument -w -r -e probe adapters com.vos.actuator.test/com.vos.eval.auth.AuthProbe)"
 wait "$binder_pid" || true
+binder_pid=""
 printf '%s\n' "$probe_out"
 
 grep -q 'INSTRUMENTATION_RESULT: pass=true' <<<"$probe_out" \

@@ -840,9 +840,9 @@ public final class ActuatorAdapterProbe {
                                                 samples++;
                                             }
                                         }
-                                        require(greenHits == 0,
-                                                "FLAG_SECURE green pixels leaked into takeScreenshot: "
-                                                        + greenHits + "/" + samples);
+                                        require(greenHits == 0 && blackHits == samples,
+                                                "FLAG_SECURE interior not fully redacted: greenHits=" + greenHits
+                                                        + " blackHits=" + blackHits + "/" + samples);
                                         outcome[0] = "ok=true redacted_black=" + blackHits + "/" + samples
                                                 + " greenLeaks=0 (" + w + "x" + h + ")";
                                     } catch (Throwable t) {
@@ -863,7 +863,13 @@ public final class ActuatorAdapterProbe {
 
                                 @Override
                                 public void onFailure(int errorCode) {
-                                    outcome[0] = "ok=false refused_err=" + errorCode;
+                                    if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                                        outcome[0] = "ok=false refused_secure_window=" + errorCode;
+                                    } else {
+                                        err[0] = new AssertionError(
+                                                "FLAG_SECURE takeScreenshot failed unexpectedly: errorCode="
+                                                        + errorCode);
+                                    }
                                     latch.countDown();
                                 }
                             });
