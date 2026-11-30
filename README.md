@@ -10,13 +10,13 @@ VOS is an AI-operated Android session layer on GrapheneOS, with the Pixel 7 (`pa
 
 ## Status
 
-- **JVM & static policy gates (CI on every push/PR):** `989` JVM unit tests passing across `:ipc` (74), `:vtb-sdk` (60), `:actuator` (639), and `:session` (216), plus `policyCheck` (APK permission/component/dependency/model-policy/retired-name checks) and `gitleaks`.
-- **Live Android 15 emulator verification (`vos_emu_lane_api35`):** 12/12 non-daytime end-to-end eval suites passing (`eval/pixel7-smoke.sh`, `M1-AUTH-01`, `M1-AUD-02`, `M1-KEY-01`, `M1-MODEL-02`, `M1-IND-01`, `M1-CHAT-01`, `M1-CTX-01`, `S-08` turn pipes, `fast-tools`, `M2-AUDIT-01`, and `eval/m3/ui-vault-smoke.sh`).
+- **JVM & static policy gates (CI on every push/PR):** `1,200+` JVM unit tests passing across `:ipc`, `:vtb-sdk`, `:actuator`, and `:session`, plus `policyCheck` (APK permission/component/dependency/model-policy/privapp-map/retired-name checks), `policyCheckTests` (91 tests), pinned ShellCheck (`ci/fetch-shellcheck.sh`), and pinned `gitleaks` (`ci/fetch-gitleaks.sh`).
+- **Live Android 15 emulator verification (`vos_emu_lane_api35`):** 12/12 non-daytime end-to-end eval suites passing (`eval/pixel7-smoke.sh`, `M1-AUTH-01`, `M1-AUD-02`, `M1-KEY-01`, `M1-MODEL-02`, `M1-IND-01`, `M1-CHAT-01`, `M1-CTX-01`, `S-08` turn pipes, `fast-tools`, `M2-AUDIT-01`, `eval/m3/ui-vault-smoke.sh`) plus the one-command `ActuatorAdapterProbe` + S-11 runner (`eval/emulator/run-adapter-probe.sh`: live cross-UID `CONDUCTOR` `DELIVERED(veto)`, S-09/S-10 rate-limit & `FLAG_SECURE` probes, multi-app `TreeBlindnessAnalyzer` + `STALE_TREE` verification).
 - **Implemented & wired into live runtime seams (M1–M6):**
-  - **M1–M2 (`:actuator`, `:session`, `:ipc`):** Bidirectional Binder auth (`BinderGuard`), hash-chained JSONL audit (`AuditFile`/`AuditChain`), `AudioPlane` (focus/announce/app-assist stop/wake route/AEC guards), `RoleWatch` + `AssistantRoleGuard`, `ModeController` (Full/Quiet/Paused), `OwnerPresence`, `ScreenControl` + main-looper `AndroidRevertScheduler`, `UndoJournal`, `TimerScheduler` (DE storage + `AndroidAlarmScheduler`), `OwnerMemory`, `NotificationReader`/`NotificationReplier`, `TypedChat`, `ContextBudget` compaction, and 34 synced model-callable tools in `session/src/main/res/raw/fast_tools.json` (`mode_set` strictly excluded).
-  - **M3 (`:actuator`, `:session`, `eval/m3/`):** `UiAgentBridge` + `AndroidScreenPlatform` + `UiSafetyGate` + `OwnerVault` (Keystore AES-GCM + blind TOTP/password fill), `FlowTaintEngine`, `WorkLog`, `TakeoverController`, `ThermalGuard` + `AndroidThermalReader`, `AppMemory`, `SkillLibrary`/`DemonstrationRecorder` (teach by demonstration), `UiStepRunner` with `UiObservationSanitizer` (`CloudMinimizer` + `HighRiskRedactor`), `HonestBarrierDetector`, `StepBudgetTracker`, bounded stuck-signal escalation (`M3-ESC-01`), and desktop `M3-IMG-01` compression sweep harness (`eval/m3/img_compression_sweep.py`).
-  - **M4–M6:** `LockedCommandGate`, `WakeRoutePolicy`, `UnlockPresenceLease`, `PlaybackCaptureRingBuffer`, `OtaChannelPolicy`, `TypedDataQueryEngine` + `AndroidTypedDataQueryPlatform`, `CameraLookController`, VTB v0 (`:vtb-sdk` + `VtbRuntimeBridge` + `AndroidVtbCallerResolver`), `ScreenReaderCoexistencePolicy`, `DataFlowPageGenerator` (generated from `EgressAllowlist.hosts()`), `FleetAuditVerifier`, and the Tier P VOS Image builder (`image/build.sh`).
-- **Remaining:** On-device hardware, radio/BT/audio-HAL, GrapheneOS Tier P flash/relock, daytime live-mic, and post-M4 Tier F acceptance runs (tracked with `status:needs-hardware` and `status:implemented-jvm` on GitHub issues).
+  - **M1–M2 (`:actuator`, `:session`, `:ipc`):** Bidirectional Binder auth (`BinderGuard`), hash-chained JSONL audit (`AuditFile`/`AuditChain`), `AudioPlane` (focus/announce/app-assist stop/wake route/AEC guards), `RoleWatch` + `AssistantRoleGuard`, `ModeController` (Full/Quiet/Paused), `OwnerPresence` (with off-looper panel touch forwarding), `ScreenControl` + main-looper `AndroidRevertScheduler`, `UndoJournal`, `TimerScheduler` (DE storage + `AndroidAlarmScheduler`), `OwnerMemory`, `NotificationReader`/`NotificationReplier`, `TypedChat`, `ContextBudget` compaction, live `SessionConductorWiring`, live `TurnTimingEvaluator` pause/cut-in telemetry in `XaiRealtimeBackend`, and 34 synced model-callable tools in `session/src/main/res/raw/fast_tools.json` (`mode_set` strictly excluded).
+  - **M3 (`:actuator`, `:session`, `eval/m3/`):** `UiAgentBridge` + `AndroidScreenPlatform` + `UiSafetyGate` + `OwnerVault` (Keystore AES-GCM + blind TOTP/password fill), live `TreeBlindnessAnalyzer` (including post-action `STALE_TREE` transition detection) and `HandsService` S-10 screenshot cooldown pacer, `FlowTaintEngine`, `WorkLog`, `TakeoverController`, `ThermalGuard` + `AndroidThermalReader`, `AppMemory`, `SkillLibrary`/`DemonstrationRecorder` (teach by demonstration), `AppInteropLadder`, `MapLookAroundPlanner`, `ColdUiAndHybridEvaluator`, `ScreenReaderSmokeEvaluator`, `UiStepRunner` with `UiObservationSanitizer` (`CloudMinimizer` + `HighRiskRedactor`), `HonestBarrierDetector`, `StepBudgetTracker`, bounded stuck-signal escalation (`M3-ESC-01`), and desktop `M3-IMG-01` compression sweep harness (`eval/m3/img_compression_sweep.py`).
+  - **M4–M6:** `LockedCommandGate`, `WakeRoutePolicy`, `UnlockPresenceLease`, `PlaybackCaptureRingBuffer`, `OtaChannelPolicy`, `TypedDataQueryEngine` + `AndroidTypedDataQueryPlatform`, `CameraLookController`, VTB v0 (`:vtb-sdk` + `VtbRuntimeBridge` + `AndroidVtbCallerResolver`), `ScreenReaderCoexistencePolicy`, `DataFlowPageGenerator` (generated from `EgressAllowlist.hosts()`), `FleetAuditVerifier`, M4 Tier P Shell Contract (`eval/m4/shell_contract_p.py`) and Signature Task (`eval/m4/signature_tasks.py`) evaluators, and the Tier P VOS Image builder (`image/build.sh`).
+- **Remaining:** On-device hardware, radio/BT/audio-HAL, GrapheneOS Tier P flash/relock, daytime live-mic, and post-M4 Tier F acceptance runs (tracked with `status:needs-hardware` on GitHub issues; see [docs/runbooks/HARDWARE-BRINGUP.md](docs/runbooks/HARDWARE-BRINGUP.md)).
 
 ## Layout
 
@@ -36,6 +36,7 @@ Needs JDK 21 and an Android SDK with `platforms;android-35` and `build-tools;35.
 
 ```bash
 ci/fetch-gitleaks.sh        # optional locally: pinned, checksum-verified gitleaks into .tools/
+ci/fetch-shellcheck.sh      # optional locally: pinned, checksum-verified ShellCheck into .tools/
 ./gradlew check :actuator:assembleRelease :session:assembleRelease
 ```
 
@@ -50,6 +51,7 @@ export ANDROID_SERIAL=emulator-5584
 
 # Run core smoke & acceptance suites (works on emulator or USB-attached Pixel 7):
 eval/pixel7-smoke.sh
+eval/emulator/run-adapter-probe.sh
 eval/m1/auth-01.sh
 eval/m2/audit-01.sh --device
 eval/m3/ui-vault-smoke.sh
@@ -64,6 +66,7 @@ eval/m3/ui-vault-smoke.sh
 - [docs/DEVICES.md](docs/DEVICES.md) — device enrollment (M0-06).
 - [docs/spikes/](docs/spikes/) — spike report templates (S-01, S-02, S-03, S-07, S-08, S-27a).
 - [docs/runbooks/DAY0.md](docs/runbooks/DAY0.md) — Day 0 setup runbook.
+- [docs/runbooks/HARDWARE-BRINGUP.md](docs/runbooks/HARDWARE-BRINGUP.md) — Pixel 7 / 8a Day-1 hardware bring-up runbook.
 
 ## License
 
