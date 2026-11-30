@@ -38,6 +38,13 @@ android {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
         }
+        // Tier P VOS Image priv-app build (TARGET-PLAN §4.4, M4-PRIV-01): identical to release
+        // except it merges actuator/src/tierP/AndroidManifest.xml requesting the exact Tier P
+        // signature|privileged allowlist. Never sideloaded as Tier S.
+        create("tierP") {
+            initWith(getByName("release"))
+            matchingFallbacks += listOf("release")
+        }
     }
 
     sourceSets["androidTest"].java.srcDir(rootProject.file("eval/m1/auth-probe/java"))

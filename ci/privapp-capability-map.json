@@ -42,11 +42,9 @@
     },
     "android.permission.CAPTURE_MEDIA_OUTPUT": {
       "capability": "audio.media_capture",
-      "description": "Media output loopback capture for owner-authorized playback inspection",
+      "description": "Reserved media output loopback capture (not in TARGET-PLAN §4.1/§5.2; kept off vos-tier-p unless explicitly added to plan)",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/audio/AudioGuardsTest.java"
       ]
@@ -65,14 +63,12 @@
       ]
     },
     "android.permission.CALL_AUDIO_INTERCEPTION": {
-      "capability": "audio.call_interception",
-      "description": "Actuator-owned call audio routing for duplex call assistance",
-      "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "capability": "audio.call_interception_denied",
+      "description": "Explicitly denied for actuator and session (TARGET-PLAN §4.1 call-content non-goal; ci/actuator-denied-permissions.txt)",
+      "tier": "F",
+      "granted_in": [],
       "test_refs": [
-        "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java"
+        "ci/tests/test_policy_check.py"
       ]
     },
     "android.permission.MEDIA_CONTENT_CONTROL": {
@@ -141,18 +137,16 @@
     },
     "android.permission.EXECUTE_APP_FUNCTIONS": {
       "capability": "tools.app_functions",
-      "description": "Invoke verified Android AppFunctions on behalf of an open owner turn",
+      "description": "Spike-gated (S-13, TARGET-PLAN §3.5/§6) Android AppFunctions invocation; kept off vos-tier-p until S-13 passes on GrapheneOS",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
       ]
     },
     "android.permission.ACCESS_COMPUTER_CONTROL": {
       "capability": "ui.computer_control",
-      "description": "Tier F computer-control API under UiSafetyGate and TaskScope",
+      "description": "Spike-gated (S-29) computer-control API under UiSafetyGate and TaskScope",
       "tier": "F",
       "granted_in": [],
       "test_refs": [
@@ -161,11 +155,9 @@
     },
     "android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING": {
       "capability": "ui.observed_touch",
-      "description": "Non-consuming touchscreen observation (S-09 #19) for TakeoverController and OwnerPresence Leg (b)",
-      "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "description": "Non-consuming touchscreen observation (S-09 #19); signature-only (0x00000002) on Android 15 so not grantable via Tier P privapp allowlist (planned Tier S/P fallback, not yet wired in HandsService: TYPE_ACCESSIBILITY_OVERLAY + FLAG_WATCH_OUTSIDE_TOUCH)",
+      "tier": "F",
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/HandsAndWave15WiringTest.java",
         "actuator/src/test/java/com/vos/actuator/worklog/TakeoverControllerTest.java"
@@ -173,33 +165,27 @@
     },
     "android.permission.CREATE_VIRTUAL_DEVICE": {
       "capability": "virtual_device.session",
-      "description": "Isolated virtual audio/display probe guard on VOS image",
+      "description": "Spike-gated (S-30, TARGET-PLAN §4.1) isolated virtual audio/display probe guard; internal protectionLevel in SDK 35",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/sessionguard/VirtualAudioProbePolicyTest.java"
       ]
     },
     "android.permission.READ_FRAME_BUFFER": {
       "capability": "screen.frame_read",
-      "description": "Actuator-local masked screenshot capture with FLAG_SECURE enforcement",
-      "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "description": "Tier F patch F5 (TARGET-PLAN §4.1): signature-only masked screenshot capture with FLAG_SECURE enforcement",
+      "tier": "F",
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/ui/UiSafetyGateAndMemoryTest.java"
       ]
     },
     "android.permission.INJECT_EVENTS": {
       "capability": "ui.event_inject",
-      "description": "Actuator gesture injection under UiSafetyGate and takeover halt",
-      "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "description": "Tier F patch F7 (TARGET-PLAN §4.1): signature-only actuator gesture injection under UiSafetyGate and takeover halt",
+      "tier": "F",
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/ui/UiAgentBridgeTest.java",
         "actuator/src/test/java/com/vos/actuator/worklog/TakeoverControllerTest.java"
@@ -207,7 +193,7 @@
     },
     "android.permission.CAPTURE_SECURE_VIDEO_OUTPUT": {
       "capability": "screen.secure_pixels_guard",
-      "description": "Never granted to session; reserved for Tier F secure-pixel mask enforcement audit",
+      "description": "Never granted to actuator or session (TARGET-PLAN §4.1); reserved for secure-pixel mask enforcement audit",
       "tier": "F",
       "granted_in": [],
       "test_refs": [
@@ -216,30 +202,26 @@
     },
     "android.permission.DEVICE_POWER": {
       "capability": "screen.power",
-      "description": "Actuator screen wake, sleep, and keep-awake control",
-      "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "description": "Signature-only (0x04000002) screen wake/sleep; Tier S/P uses wake activity + a11y lock (S-36)",
+      "tier": "F",
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/screen/ScreenControlTest.java"
       ]
     },
     "android.permission.MANAGE_ACTIVITY_TASKS": {
       "capability": "window.task_attribution",
-      "description": "Window and task attribution across multi-window surfaces",
-      "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "description": "Signature-only (0x02000002) window and task attribution across multi-window surfaces",
+      "tier": "F",
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/TimerFireAndMultiWindowTest.java"
       ]
     },
     "android.permission.INTERACT_ACROSS_USERS_FULL": {
       "capability": "users.cross_profile_guard",
-      "description": "Never granted to session; reserved for owner/work profile boundary checks",
-      "tier": "P",
+      "description": "Signature-only; never granted to session, reserved for owner/work profile boundary checks",
+      "tier": "F",
       "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/trust/OriginGateTest.java"
@@ -247,11 +229,9 @@
     },
     "android.permission.PACKAGE_USAGE_STATS": {
       "capability": "query.package_stats",
-      "description": "Actuator-local typed package inventory and foreground attribution",
+      "description": "Session-denied backstop; not in TARGET-PLAN §4.1/§5.2 and unused by actuator (kept off vos-tier-p)",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/AndroidThermalAndQueryAdapterTest.java"
       ]
@@ -259,7 +239,7 @@
     "android.permission.BIND_DEVICE_ADMIN": {
       "capability": "admin.policy_denied",
       "description": "Session-denied backstop; VOS does not require DeviceAdmin in Tier S/P",
-      "tier": "P",
+      "tier": "F",
       "granted_in": [],
       "test_refs": [
         "ci/tests/test_policy_check.py"
@@ -267,11 +247,9 @@
     },
     "com.vos.permission.BIND_VTB_PROVIDER": {
       "capability": "vtb.provider_bind",
-      "description": "Actuator-only binding to external VOS Tool Bus providers under signature check",
+      "description": "Planned actuator-defined signature|privileged permission for external VTB providers (M5, TARGET-PLAN §3.4/§5.3; not yet declared in any manifest and not a platform privapp grant)",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
       ]
