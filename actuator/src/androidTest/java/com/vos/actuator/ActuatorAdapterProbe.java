@@ -1,11 +1,20 @@
 package com.vos.actuator;
 
+import android.accessibilityservice.AccessibilityService;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.hardware.HardwareBuffer;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.DisplayCutout;
@@ -77,6 +86,8 @@ public final class ActuatorAdapterProbe {
         passed += runCheck("tree_blindness_live", () -> checkTreeBlindnessLive(ctx), out, failures);
         passed += runCheck("s09_observed_touch_api35", ActuatorAdapterProbe::checkObservedTouchApi35, out, failures);
         passed += runCheck("s10_take_screenshot_rate_limit_api35", ActuatorAdapterProbe::checkTakeScreenshotApi35, out, failures);
+        passed += runCheck("s10_flag_secure_api35", () -> checkFlagSecureScreenshotApi35(ctx), out, failures);
+        passed += runCheck("tree_blindness_multi_app_api35", () -> checkTreeBlindnessMultiApp(ctx), out, failures);
 
         boolean allPass = failures.isEmpty();
         out.putString("passed", String.valueOf(passed));
@@ -753,5 +764,164 @@ public final class ActuatorAdapterProbe {
             return null;
         }
         return holder[0];
+    }
+
+    /**
+     * S-10 (#20): launches an androidTest-only FLAG_SECURE activity drawing solid green (#00FF00),
+     * takes a live AccessibilityService screenshot after the cooldown window, and verifies zero
+     * secure pixels leaked (either refused or redacted to black in the interior grid).
+     */
+    private static String checkFlagSecureScreenshotApi35(Context ctx) throws Exception {
+        HandsService hs = HandsService.connected();
+        if (hs == null) {
+            return "hands_not_connected (enable HandsService to probe S-10 FLAG_SECURE)";
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return "api_below_30";
+        }
+        FlagSecureProbeActivity.resetLatch();
+        Intent launch = new Intent()
+                .setComponent(new ComponentName(
+                        ctx.getPackageName() + ".test", FlagSecureProbeActivity.class.getName()))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        ctx.startActivity(launch);
+        try {
+            boolean focused = FlagSecureProbeActivity.awaitFocused(5_000L);
+            require(focused, "FlagSecureProbeActivity did not gain window focus within 5 s");
+            // Wait past Android 15's 1000 ms takeScreenshot cooldown from Check 14 and let frame commit.
+            Thread.sleep(1_150L);
+
+            CountDownLatch latch = new CountDownLatch(1);
+            final String[] outcome = new String[1];
+            final Throwable[] err = new Throwable[1];
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    hs.takeScreenshot(Display.DEFAULT_DISPLAY, hs.getMainExecutor(),
+                            new AccessibilityService.TakeScreenshotCallback() {
+                                @Override
+                                public void onSuccess(AccessibilityService.ScreenshotResult screenshot) {
+                                    HardwareBuffer buf = screenshot == null ? null : screenshot.getHardwareBuffer();
+                                    Bitmap hw = null;
+                                    Bitmap sw = null;
+                                    try {
+                                        require(buf != null, "null HardwareBuffer on FLAG_SECURE screenshot");
+                                        int w = buf.getWidth();
+                                        int h = buf.getHeight();
+                                        hw = Bitmap.wrapHardwareBuffer(buf, screenshot.getColorSpace());
+                                        require(hw != null, "wrapHardwareBuffer returned null");
+                                        sw = hw.copy(Bitmap.Config.ARGB_8888, false);
+                                        require(sw != null, "Bitmap.copy(ARGB_8888) returned null");
+                                        int greenHits = 0;
+                                        int blackHits = 0;
+                                        int samples = 0;
+                                        for (int gx = 1; gx <= 5; gx++) {
+                                            int x = (w * (10 + gx * 15)) / 100;
+                                            for (int gy = 1; gy <= 5; gy++) {
+                                                int y = (h * (10 + gy * 15)) / 100;
+                                                int px = sw.getPixel(x, y);
+                                                int r = Color.red(px);
+                                                int g = Color.green(px);
+                                                int b = Color.blue(px);
+                                                if (g > 180 && r < 60 && b < 60) {
+                                                    greenHits++;
+                                                }
+                                                if (r == 0 && g == 0 && b == 0) {
+                                                    blackHits++;
+                                                }
+                                                samples++;
+                                            }
+                                        }
+                                        require(greenHits == 0,
+                                                "FLAG_SECURE green pixels leaked into takeScreenshot: "
+                                                        + greenHits + "/" + samples);
+                                        outcome[0] = "ok=true redacted_black=" + blackHits + "/" + samples
+                                                + " greenLeaks=0 (" + w + "x" + h + ")";
+                                    } catch (Throwable t) {
+                                        err[0] = t;
+                                    } finally {
+                                        if (sw != null) {
+                                            sw.recycle();
+                                        }
+                                        if (hw != null) {
+                                            hw.recycle();
+                                        }
+                                        if (buf != null) {
+                                            buf.close();
+                                        }
+                                        latch.countDown();
+                                    }
+                                }
+
+                                @Override
+                                public void onFailure(int errorCode) {
+                                    outcome[0] = "ok=false refused_err=" + errorCode;
+                                    latch.countDown();
+                                }
+                            });
+                } catch (Throwable t) {
+                    err[0] = t;
+                    latch.countDown();
+                }
+            });
+            require(latch.await(5, TimeUnit.SECONDS), "FLAG_SECURE takeScreenshot timed out");
+            if (err[0] != null) {
+                if (err[0] instanceof AssertionError ae) {
+                    throw ae;
+                }
+                throw new AssertionError("FLAG_SECURE screenshot check failed: " + err[0], err[0]);
+            }
+            return outcome[0];
+        } finally {
+            FlagSecureProbeActivity.finishActive();
+            Thread.sleep(200L);
+        }
+    }
+
+    /**
+     * S-UI-TREE (#224): launches live Android Settings, verifies TreeBlindnessAnalyzer classifies it
+     * as READABLE, verifies analyzeTransition detects STALE_TREE when treeGen does not advance, and
+     * returns Home cleanly.
+     */
+    private static String checkTreeBlindnessMultiApp(Context ctx) throws Exception {
+        HandsService hs = HandsService.connected();
+        if (hs == null) {
+            return "hands_not_connected (enable HandsService for multi-app blindness probe)";
+        }
+        ActuatorApp app = (ActuatorApp) ctx.getApplicationContext();
+        Intent settings = new Intent(Settings.ACTION_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        ctx.startActivity(settings);
+        try {
+            ScreenSnapshot settingsSnap = null;
+            long deadline = SystemClock.uptimeMillis() + 5_000L;
+            while (SystemClock.uptimeMillis() < deadline) {
+                ScreenSnapshot snap = app.screenPlatform().capture();
+                if (snap != null && "com.android.settings".equals(snap.foregroundPackage)
+                        && !snap.nodes.isEmpty()) {
+                    settingsSnap = snap;
+                    break;
+                }
+                Thread.sleep(150L);
+            }
+            require(settingsSnap != null, "Settings did not appear in live accessibility tree within 5 s");
+
+            TreeBlindnessAnalyzer probe = new TreeBlindnessAnalyzer(e -> { });
+            TreeBlindnessAnalyzer.Classification live = probe.analyze(settingsSnap, false);
+            require(!live.blind() && live.cause() == TreeBlindnessAnalyzer.Cause.READABLE,
+                    "expected Settings to be READABLE, got " + live);
+
+            // Re-analyzing the exact same treeGen across an expected transition must flag STALE_TREE.
+            TreeBlindnessAnalyzer.Classification stale = probe.analyzeTransition(settingsSnap);
+            require(stale.blind() && stale.cause() == TreeBlindnessAnalyzer.Cause.STALE_TREE,
+                    "expected STALE_TREE on unchanged treeGen=" + settingsSnap.treeGen + ", got " + stale);
+
+            return "settings=" + live.cause().token()
+                    + "(vis=" + live.visibleNodes() + ",int=" + live.interactiveNodes() + ")"
+                    + " staleTransition=" + stale.cause().token();
+        } finally {
+            new Handler(Looper.getMainLooper()).post(
+                    () -> hs.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME));
+            Thread.sleep(250L);
+        }
     }
 }

@@ -64,4 +64,53 @@ public class SessionConductorWiringTest {
         assertTrue(rep.allTaskRecordsHaveTimestamps());
         assertTrue(rep.passesSmokeGate());
     }
+
+    @Test
+    public void turnTimingTrackerCapturesEndOfTurnMidSentencePausesAndFalseCutIns() {
+        List<Map<String, Object>> audit = new ArrayList<>();
+        TurnTimingEvaluator eval = new TurnTimingEvaluator(audit::add);
+        XaiRealtimeBackend.TurnTimingTracker tracker =
+                new XaiRealtimeBackend.TurnTimingTracker(eval, "turn-live");
+        TurnDetection standard = new TurnDetection("standard", 600, 300);
+        TurnDetection longPat = new TurnDetection("long", 1_200, 300);
+
+        // 1. Standard patience false cut-in: owner stops at 1000, vendor creates at 1400, audio at 1700,
+        //    owner resumes talking at 2100 (400 ms after first audio) while reply is cut.
+        tracker.onSpeechStopped(1_000L);
+        tracker.onResponseCreated(1_400L);
+        tracker.onFirstAudio(1_700L, standard);
+        tracker.onSpeechStarted(2_100L, true);
+
+        // 2. Long patience with 900 ms mid-sentence pause (vendor waited -> no cut-in):
+        //    owner stops at 3000, resumes at 3900 (900 ms pause), finishes at 5000,
+        //    vendor creates at 5900, first audio at 6200, completes normally before next turn at 6600.
+        tracker.onSpeechStopped(3_000L);
+        tracker.onSpeechStarted(3_900L, false);
+        tracker.onSpeechStopped(5_000L);
+        tracker.onResponseCreated(5_900L);
+        tracker.onFirstAudio(6_200L, longPat);
+        tracker.onResponseDone();
+        tracker.onSpeechStarted(6_600L, false);
+        TurnTimingEvaluator.UtteranceTrial trial2 = tracker.lastEmitted();
+        assertEquals(900L, trial2.midSentencePauseMs());
+        assertEquals(900L, trial2.endOfTurnLatencyMs());
+        assertEquals(1_200L, trial2.firstAudioLatencyMs());
+        assertFalse(trial2.falseCutIn());
+
+        // 3. Final utterance flushed at turn teardown
+        tracker.onSpeechStopped(8_000L);
+        tracker.onResponseCreated(8_500L);
+        tracker.onFirstAudio(8_800L, longPat);
+        tracker.flush();
+
+        TurnTimingEvaluator.Report rep = eval.report();
+        assertEquals(3, rep.totalTrials());
+        assertTrue(rep.allTaskRecordsHaveTimestamps());
+        assertTrue(rep.passesSmokeGate());
+        // Trial 1 (standard) had 1 false cut-in; trials 2-3 (long) had 0 false cut-ins.
+        assertEquals(1, audit.stream().filter(m -> Boolean.TRUE.equals(m.get("falseCutIn"))).count());
+        assertEquals(0, rep.perPatience().stream()
+                .filter(p -> p.patience() == TurnTimingEvaluator.PatienceLevel.LONG)
+                .findFirst().orElseThrow().falseCutInCount());
+    }
 }
