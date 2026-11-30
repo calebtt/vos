@@ -186,6 +186,8 @@ public final class UiAgentBridge {
     private final Map<String, ObservedEpoch> lastObserved = new LinkedHashMap<>();
     /** Per-turn taint engine, pinned to that turn's {@link TaskScope} and evicted with it. */
     private final Map<String, FlowTaintEngine> flowEngines = new LinkedHashMap<>();
+    /** Turns whose last executed UI-mutating action expects a treeGen transition on next observe. */
+    private final Map<String, Boolean> pendingTransitionTurns = new LinkedHashMap<>();
     private final List<FilledTarget> filledTargets = new ArrayList<>();
 
     public UiAgentBridge(UiLoopController.Platform platform, ScreenSettler settler,
@@ -268,9 +270,14 @@ public final class UiAgentBridge {
             boolean suppress = blockedSurface || allowed.isEmpty();
             observeIntoFlow(turnId, scope, snap, blockedSurface);
             recordObservationEntry(snap, blockedSurface);
+            boolean afterTransition = pendingTransitionTurns.remove(turnId) != null;
             TreeBlindnessAnalyzer blindness = treeBlindnessAnalyzer;
             if (!suppress && blindness != null) {
-                blindness.analyze(snap, false);
+                if (afterTransition) {
+                    blindness.analyzeTransition(snap);
+                } else {
+                    blindness.analyze(snap, false);
+                }
             }
 
             AppMemory.LookupResult hints = (appMemory == null || suppress)
@@ -355,12 +362,37 @@ public final class UiAgentBridge {
                 actingHook.started(turnId);
             }
             try {
-                return runAction(turnId, action, snap, scope, origin);
+                String out = runAction(turnId, action, snap, scope, origin);
+                if (acts && isDispatchedOutcome(action, out)) {
+                    putBounded(pendingTransitionTurns, turnId, Boolean.TRUE);
+                }
+                return out;
             } finally {
                 if (acts && actingHook != null) {
                     actingHook.ended(turnId);
                 }
             }
+        }
+    }
+
+    private static boolean isDispatchedOutcome(UiAction action, String resultJson) {
+        if (resultJson == null || resultJson.isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject obj = new JSONObject(resultJson);
+            String status = obj.optString("status", "");
+            if (!"VERIFIED".equals(status) && !"UNVERIFIED".equals(status)) {
+                return false;
+            }
+            // A SET_TOGGLE that is already in the requested state returns VERIFIED without dispatching a tap.
+            if (action.kind == UiAction.Kind.SET_TOGGLE && "VERIFIED".equals(status)
+                    && obj.optString("detail", "").startsWith("toggle already ")) {
+                return false;
+            }
+            return true;
+        } catch (JSONException e) {
+            return false;
         }
     }
 
@@ -1133,6 +1165,9 @@ public final class UiAgentBridge {
         }
         if (kept != flowEngines) {
             flowEngines.remove(turnId);
+        }
+        if (kept != pendingTransitionTurns) {
+            pendingTransitionTurns.remove(turnId);
         }
     }
 

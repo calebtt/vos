@@ -7,6 +7,7 @@ import static org.junit.Assert.assertTrue;
 import com.vos.actuator.vault.OwnerVault;
 import com.vos.actuator.vault.VaultEntry;
 import com.vos.actuator.vault.VaultSealer;
+import com.vos.actuator.vision.TreeBlindnessAnalyzer;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -516,5 +517,63 @@ public class UiAgentBridgeTest {
         assertEquals(1, plat.taps);
         assertFalse(okRes.getString("detail").contains("\n"));
         assertFalse(okRes.getString("detail").contains("</screen_data>"));
+    }
+
+    @Test
+    public void postActionObserveInvokesAnalyzeTransitionForStaleTreeDetection() throws Exception {
+        FakePlatform plat = new FakePlatform();
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(10).captureEpoch(1).capturedUptimeMs(1000)
+                .foregroundPackage("com.example.app")
+                .addWindow(new ScreenSnapshot.WindowInfo(1, "com.example.app", "application",
+                        new UiRect(0, 0, 1080, 2400), false, 1))
+                .addNode(UiNode.builder("e1", new UiRect(100, 500, 500, 620))
+                        .windowPkg("com.example.app").role("button").text("Next").clickable(true).build())
+                .build();
+
+        List<Map<String, Object>> blindnessAudit = new ArrayList<>();
+        TreeBlindnessAnalyzer analyzer = new TreeBlindnessAnalyzer(blindnessAudit::add);
+        UiAgentBridge bridge = new UiAgentBridge(
+                plat, new ScreenSettler(0L), new UiSafetyGate(), null, null,
+                t -> true, () -> false, () -> true, () -> true,
+                line -> { }, null, () -> 1000L)
+                .withTreeBlindnessAnalyzer(analyzer);
+
+        String scope = "{\"apps\":[\"com.example.app\"]}";
+        // 1) Initial observe records READABLE (treeGen=10)
+        bridge.observe("t-stale", scope);
+        assertEquals(0, analyzer.report().blindScreens());
+
+        // 2) Second observe without an intervening action still uses analyze() (not STALE_TREE)
+        bridge.observe("t-stale", scope);
+        assertEquals(0, analyzer.report().blindScreens());
+
+        // 3) Vetoed action (out-of-scope) must NOT arm pendingTransitionTurns
+        JSONObject vetoed = new JSONObject(bridge.execute(
+                "t-stale", "{\"action\":\"open_app\",\"pkg\":\"com.other.app\"}", scope));
+        assertEquals("VETOED", vetoed.getString("status"));
+        bridge.observe("t-stale", scope);
+        assertEquals(0, analyzer.report().blindScreens());
+
+        // 4) Dispatched tap followed by observe with unchanged treeGen=10 -> STALE_TREE!
+        JSONObject tapped = new JSONObject(bridge.execute("t-stale", "{\"action\":\"tap\",\"id\":\"e1\"}", scope));
+        assertEquals("UNVERIFIED", tapped.getString("status"));
+        bridge.observe("t-stale", scope);
+        TreeBlindnessAnalyzer.SummaryReport afterStale = analyzer.report();
+        assertEquals(1, afterStale.blindScreens());
+        assertEquals(1, afterStale.perApp().get(0).staleTreeCount());
+
+        // 5) Subsequent action + observe with advancing treeGen=11 -> READABLE
+        bridge.execute("t-stale", "{\"action\":\"tap\",\"id\":\"e1\"}", scope);
+        plat.snap = ScreenSnapshot.builder()
+                .treeGen(11).captureEpoch(2).capturedUptimeMs(1200)
+                .foregroundPackage("com.example.app")
+                .addWindow(new ScreenSnapshot.WindowInfo(1, "com.example.app", "application",
+                        new UiRect(0, 0, 1080, 2400), false, 1))
+                .addNode(UiNode.builder("e1", new UiRect(100, 500, 500, 620))
+                        .windowPkg("com.example.app").role("button").text("Done").clickable(true).build())
+                .build();
+        bridge.observe("t-stale", scope);
+        assertEquals(1, analyzer.report().blindScreens());
     }
 }

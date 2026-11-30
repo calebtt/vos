@@ -87,6 +87,143 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
      * speech_end_to_audio_ms=N", which the eval scripts match), then the settings in use.
      */
     /**
+     * Stateful M1-VOICE-01 (#82) turn-timing tracker for one voice session: captures monotonic
+     * {@code speechEndMs <= endOfTurnMs <= firstAudioMs}, measures owner mid-sentence pauses where
+     * the vendor waited without cutting in, and flags rapid barge-ins right after first audio as
+     * false cut-ins. Pure-JVM testable and thread-safe; a null {@code evaluator} is a no-op.
+     */
+    static final class TurnTimingTracker {
+        static final long MAX_MID_SENTENCE_PAUSE_MS = 5_000L;
+        static final long FALSE_CUT_IN_WINDOW_MS = 1_500L;
+
+        private static final class PendingTrial {
+            final String trialId;
+            final TurnTimingEvaluator.PatienceLevel patience;
+            final long midSentencePauseMs;
+            final long speechEndMs;
+            final long endOfTurnMs;
+            final long firstAudioMs;
+            boolean replyDone;
+
+            PendingTrial(String trialId, TurnTimingEvaluator.PatienceLevel patience,
+                    long midSentencePauseMs, long speechEndMs, long endOfTurnMs, long firstAudioMs) {
+                this.trialId = trialId;
+                this.patience = patience;
+                this.midSentencePauseMs = midSentencePauseMs;
+                this.speechEndMs = speechEndMs;
+                this.endOfTurnMs = endOfTurnMs;
+                this.firstAudioMs = firstAudioMs;
+            }
+        }
+
+        private final TurnTimingEvaluator evaluator;
+        private final String turnId;
+        private int seq;
+        private long lastSpeechEndedAt;
+        private long responseCreatedAt;
+        private long currentMidSentencePauseMs;
+        private boolean replyStartedSinceSpeechEnd;
+        private PendingTrial pending;
+        private volatile TurnTimingEvaluator.UtteranceTrial lastEmitted;
+
+        TurnTimingTracker(TurnTimingEvaluator evaluator, String turnId) {
+            this.evaluator = evaluator;
+            this.turnId = turnId;
+        }
+
+        void onSpeechStarted(long nowMs, boolean replyCut) {
+            TurnTimingEvaluator.UtteranceTrial toEmit = null;
+            synchronized (this) {
+                if (pending != null) {
+                    long sinceFirstAudio = nowMs - pending.firstAudioMs;
+                    boolean falseCutIn = (replyCut || !pending.replyDone)
+                            && sinceFirstAudio >= 0L
+                            && sinceFirstAudio <= FALSE_CUT_IN_WINDOW_MS;
+                    toEmit = toTrial(pending, falseCutIn);
+                    pending = null;
+                } else if (lastSpeechEndedAt > 0L && !replyStartedSinceSpeechEnd) {
+                    long gap = nowMs - lastSpeechEndedAt;
+                    if (gap >= 0L && gap <= MAX_MID_SENTENCE_PAUSE_MS) {
+                        currentMidSentencePauseMs = Math.max(currentMidSentencePauseMs, gap);
+                    }
+                }
+                lastSpeechEndedAt = 0L;
+                responseCreatedAt = 0L;
+            }
+            emitOutsideLock(toEmit);
+        }
+
+        synchronized void onSpeechStopped(long nowMs) {
+            lastSpeechEndedAt = nowMs;
+            responseCreatedAt = 0L;
+            replyStartedSinceSpeechEnd = false;
+        }
+
+        synchronized void onResponseCreated(long nowMs) {
+            if (lastSpeechEndedAt > 0L && responseCreatedAt == 0L) {
+                responseCreatedAt = Math.max(lastSpeechEndedAt, nowMs);
+            }
+        }
+
+        void onFirstAudio(long nowMs, TurnDetection td) {
+            TurnTimingEvaluator.UtteranceTrial toEmit = null;
+            synchronized (this) {
+                if (pending != null) {
+                    toEmit = toTrial(pending, false);
+                    pending = null;
+                }
+                if (lastSpeechEndedAt > 0L) {
+                    long speechEnd = lastSpeechEndedAt;
+                    long eot = responseCreatedAt > 0L ? Math.max(speechEnd, responseCreatedAt) : speechEnd;
+                    long fa = Math.max(eot, nowMs);
+                    String trialId = sanitizeTimingToken(
+                            "voice." + (turnId == null ? "turn" : turnId) + "." + (++seq));
+                    pending = new PendingTrial(
+                            trialId, patienceLevelOf(td), currentMidSentencePauseMs, speechEnd, eot, fa);
+                    currentMidSentencePauseMs = 0L;
+                    replyStartedSinceSpeechEnd = true;
+                }
+            }
+            emitOutsideLock(toEmit);
+        }
+
+        synchronized void onResponseDone() {
+            if (pending != null) {
+                pending.replyDone = true;
+            }
+        }
+
+        void flush() {
+            TurnTimingEvaluator.UtteranceTrial toEmit;
+            synchronized (this) {
+                toEmit = pending == null ? null : toTrial(pending, false);
+                pending = null;
+            }
+            emitOutsideLock(toEmit);
+        }
+
+        TurnTimingEvaluator.UtteranceTrial lastEmitted() {
+            return lastEmitted;
+        }
+
+        private static TurnTimingEvaluator.UtteranceTrial toTrial(PendingTrial t, boolean falseCutIn) {
+            return new TurnTimingEvaluator.UtteranceTrial(
+                    t.trialId, t.patience, t.midSentencePauseMs,
+                    t.speechEndMs, t.endOfTurnMs, t.firstAudioMs, falseCutIn);
+        }
+
+        private void emitOutsideLock(TurnTimingEvaluator.UtteranceTrial trial) {
+            if (trial == null) {
+                return;
+            }
+            lastEmitted = trial;
+            if (evaluator != null) {
+                evaluator.record(trial);
+            }
+        }
+    }
+
+    /**
      * Records a live M1-VOICE-01 first-audio timing observation into {@code evaluator} (if wired
      * and {@code speechEndedAt > 0}). Pure-JVM testable; never throws on malformed turn IDs.
      */
@@ -234,7 +371,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
         final Object idleLock = new Object();
         volatile boolean responseDone; // a completed (not cancelled) reply has all its audio queued
         volatile boolean firstAudioOfReply = true;
-        final java.util.concurrent.atomic.AtomicInteger timingSeq = new java.util.concurrent.atomic.AtomicInteger(0);
+        final TurnTimingTracker timingTracker;
         volatile long configuredAt;
         volatile long speechEndedAt;
         volatile long idleDeadline = Long.MAX_VALUE;
@@ -287,6 +424,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
             this.mic = mic;
             this.speaker = speaker;
             this.ready = ready;
+            this.timingTracker = new TurnTimingTracker(timing.timingEvaluator, turnId);
         }
 
         String run(String key) throws IOException {
@@ -372,6 +510,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
                 callsClosed = true;
                 endCallLocked();
             }
+            timingTracker.flush();
             synchronized (this) {
                 Log.i(TAG, "turn " + turnId + " over after_ms=" + (now() - openedAt) + " reason="
                         + (actuatorEnded ? "actuator" : endReason));
@@ -565,6 +704,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
             endCall(); // the reply is cut off: nothing more is generated for it (its late done ends nothing)
             int dropped = replyQueue.size();
             replyQueue.clear();
+            timingTracker.onSpeechStarted(now(), !cut.isEmpty() || dropped > 0);
             Log.i(TAG, "turn " + turnId + " speech started" + (dropped > 0 ? ", dropped " + dropped + " reply chunks" : ""));
             for (Reply r : cut) {
                 note(r, false); // its transcript is final already
@@ -778,6 +918,9 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
                     replyFor(responseId);
                 }
             }
+            if (!speaking) {
+                timingTracker.onResponseCreated(now());
+            }
             if (speaking) {
                 // Only our tool follow-up can open a response while the owner talks (the vendor's VAD
                 // opens one when speech stops). It answers what came before the new speech: drop it, and
@@ -801,8 +944,10 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
                 // turn still ends after the quiet time; reply audio stops this clock.
                 idleDeadline = now() + timing.idleMs;
             }
-            speechEndedAt = now();
+            long stoppedAt = now();
+            speechEndedAt = stoppedAt;
             firstAudioOfReply = true;
+            timingTracker.onSpeechStopped(stoppedAt);
             Log.i(TAG, speechEndLine(turnId, timing.turnDetection));
             for (Reply r : waitingNotes()) {
                 note(r, false); // no done for the cut reply yet: the note goes with the transcript so far
@@ -835,8 +980,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
                 long firstAudioAt = now();
                 Log.i(TAG, firstAudioLine(turnId, speechEndedAt > 0 ? firstAudioAt - speechEndedAt : -1,
                         timing.turnDetection));
-                recordTurnTiming(timing.timingEvaluator, turnId, timingSeq.incrementAndGet(),
-                        timing.turnDetection, speechEndedAt, firstAudioAt);
+                timingTracker.onFirstAudio(firstAudioAt, timing.turnDetection);
             }
             replyQueue.add(new Chunk(responseId, pcm, reply));
         }
@@ -952,6 +1096,7 @@ final class XaiRealtimeBackend implements SessionTurns.Backend {
             synchronized (idleLock) {
                 responseDone = true;
             }
+            timingTracker.onResponseDone();
         }
 
         /**
