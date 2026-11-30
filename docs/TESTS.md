@@ -112,7 +112,7 @@ Canonical registry of VOS acceptance tests and spikes (cited by `docs/TARGET-PLA
 | ID | Issue | Gate | Tier | Device | Sound | Vendor | Status | Runner / Test |
 |---|---|---|---|---|---|---|---|---|
 | M4-IMG-01..04 | #179–#182 | Must | T2 | hw | no | none | partial | `image/build.sh` desk-verified; flash/OTA/rollback need Phone B |
-| M4-PRIV-01 | #183 | Must | T0+T2 | hw | no | none | planned | Privapp allowlist ↔ capability map |
+| M4-PRIV-01 | #183 | Must | T0+T2 | hw | no | none | partial | CI-enforced `vos-tier-p` overlay ↔ `:actuator:assembleTierP` manifest parity (`ci/policy_check.py`); on-device `dumpsys package` audit waits on Phone B Tier P flash |
 | M4-AUD-01..10 | #187–#196 | Must | T1 (state) + T2 (HAL/duplex) | hw | yes | mock/live | planned | Focus policy, loopback, UID routing, AppAssistantDuplex (`S-27`–`S-33`) |
 | M4-WAKE-01/02 | #198–#199 | Must | T0 (AEC bench) + T1 (logic) + T2 (HW) | hw | yes | none | planned | Unlock/locked wake word + playback AEC (`S-14`, `S-34`) |
 | M4-LOCK-01 | #228 | Must | T1+T2 | emu_ok / hw | no (file pipe) | mock/live | planned | 9 locked-safe allowlist intents + ≥30 refused personal intents |

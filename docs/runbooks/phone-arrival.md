@@ -18,6 +18,15 @@ Every device step carries one mark:
 
 ## 0. Before it arrives (no phone)
 
+0.0 **Host gates pre-flight** [desk-verified]: verify pinned ShellCheck, full-history `gitleaks`, unit tests, `policyCheck` (including Tier P manifest ↔ overlay parity), and release + Tier P APKs:
+
+```bash
+ci/fetch-gitleaks.sh
+ci/fetch-shellcheck.sh
+.tools/shellcheck -S warning image/*.sh ci/*.sh eval/*.sh eval/m1/*.sh eval/m2/*.sh eval/m3/*.sh eval/m5/*.sh eval/emulator/*.sh spikes/probes/s07-variants.sh
+VOS_GITLEAKS=required ./gradlew check :actuator:assembleRelease :actuator:assembleTierP :session:assembleRelease
+```
+
 S-01 steps 1–3, as `docs/spikes/S-01.md` gives them.
 
 0.1 **Owner keys, once** [desk-verified: the build path ran with throwaway test keys only; `image/keys.sh` with the owner's passphrases has not run (S-01.md: "steps 1 and 4–8 wait for Caleb")]. `image/keys.sh` (prompts for two new passphrases; writes `<key-dir>/{avb.key,avb_pkmd.bin,ota.key,ota.crt}`). Store the passphrases in the password manager and copy `<key-dir>` to the offline USB stick before step 4.
@@ -143,6 +152,12 @@ S-03 step 2 names `/product/etc/permissions/privapp-permissions-vos.xml`; the S-
 
 3.7 [phone only] S-27a requires S-01 **passed** (its step 1), and S-01's pass includes the relock, so it runs after 3.5, on the owner-key image with Play absent. **Not runnable on arrival:** the repo has no injector priv-app (the S-01 hello APK has no code, so it cannot register the `AudioPolicy` of step 3) and no fixture recorder app (step 2); neither is in `spikes/probes/` or `image/overlays/`. Both have to be written and baked into a new image (which could double as step 8's changed overlay; not decided in the repo). Step 8 needs a classic BT headset with HFP active.
 
+### Tier P VOS Actuator promotion (`M4-IMG-01/02`, `M4-PRIV-01`)
+
+3.8 [phone only] Only **after** S-01 (3.1–3.6) passes with the locked owner key, build the Tier P actuator APK (`./gradlew :actuator:assembleTierP` with the owner release signing key configured) so its `<uses-permission>` set matches `image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml` bidirectionally (`ci/policy_check.py` enforces this to prevent silent non-grants and relocked `ro.control_privapp_permissions=enforce` boot loops), then repack with `image/build.sh` per `image/README.md`.
+- **Empirical API 35/36 S-09 note (#19):** `ACCESSIBILITY_MOTION_EVENT_OBSERVING` is `signature`-only (`0x00000002`, not `signature|privileged`) in Android 15 SDK and `setObservedMotionEventSources(SOURCE_TOUCHSCREEN)` is denied on Tier S (`denied:IllegalArgumentException`). Do not add it to a Tier P privapp allowlist (`ci/policy_check.py` forbids non-privileged platform permissions in Tier P overlays). The planned Tier S/P fallback in `docs/TARGET-PLAN.md` §6 S-09 (`TYPE_ACCESSIBILITY_OVERLAY + FLAG_WATCH_OUTSIDE_TOUCH`) is not yet wired in `HandsService`, so expect `observedTouchStatus=denied:*` on Tier S/P unless Tier F grants observed touch or Android 17 exposes a privileged/public path.
+- After Tier P boot, audit `adb shell dumpsys package com.vos.actuator`, verify Tier P audio/duplex capabilities (`M4-AUD-*`), run the 24 h soak (`M4-GOOG-01`) and fresh-flash setup (`M4-SET-01`), score `eval/m4/shell_contract_p.py` and `eval/m4/signature_tasks.py`, and log the Tier F decision (`M4-F-DECIDE`, `#202`) in `docs/DECISIONS.md`. Phone A (`akita`) waits until Phone B's Tier P soak passes.
+
 ## 4. Play removal for M1-NOGOOG-01 (#142)
 
 What is installed (S-01.md, 2026-10-18): sandboxed Play, `com.google.android.gms` and `com.android.vending`. The repo does not say how to remove it.
@@ -175,7 +190,46 @@ adb shell dumpsys package com.vos.session  | grep 'com.vos.permission.SESSION: g
 # both lines must print; a missing line: reinstall that app once and check again
 ```
 
-4.4 **The M1 suite**: the runners in eval/README.md's table, each with its own preconditions there. Mechanics proven on the emulator, still to be proven on the phone:
+4.4 **Tier S keyless smoke, UI/adapter probes, and release-signed pair check:**
+- **Keyless Tier S suite (silent, any hour):**
+  ```bash
+  eval/pixel7-smoke.sh            # two-pass mutual signature install + AuthProbe + dumpsys check
+  eval/m1/auth-01.sh              # M1-AUTH-01 bidirectional Binder auth & foreign-cert refusal
+  eval/m1/aud-02.sh --control     # M1-AUD-02 session cannot record; actuator control records
+  eval/m1/turn-pipes.sh           # S-08 file-pipe echo round trip & AudioPlane audit
+  eval/m2/audit-01.sh --device    # M2-AUDIT-01 hash-chain verification on live actuator audit
+  eval/m5/vtb-smoke.sh            # M5-VTB-01 cross-UID auth/pinning/binder pre-check (restarts actuator)
+  ```
+- **Live UI, vault, and adapter probes:** Enable **VOS** in Settings › Accessibility, then run `eval/m3/ui-vault-smoke.sh --no-build`. For the 16-check `ActuatorAdapterProbe`, `eval/emulator/run-adapter-probe.sh --no-build` works where shell holds `WRITE_SECURE_SETTINGS` (and fails loudly if denied); on a physical phone where shell cannot write secure settings, toggle VOS **off** in Settings › Accessibility, launch `adb shell am instrument -w -r -e probe adapters com.vos.actuator.test/com.vos.eval.auth.AuthProbe`, and toggle VOS back **on** immediately (prevents `am instrument` from dropping an already-bound `HandsService` into `Crashed services`). Expect `observedTouchStatus=denied:*` on Tier S, verify `s10_flag_secure_api35` (`redacted_black=25/25 greenLeaks=0` or `refused_secure_window=6`), and confirm `tree_blindness_live` on GrapheneOS's launcher.
+- **Release-signed pair cross-auth smoke** [phone only]: Every automated runner above uses debug builds. Before Tier P flashing, build a release-signed pair with your owner release signing config (`VOS_RELEASE_STORE_FILE` / `VOS_RELEASE_STORE_PASSWORD` / `VOS_RELEASE_KEY_ALIAS` / `VOS_RELEASE_KEY_PASSWORD` or ignored `keystore.properties` — without release signing configured, Gradle emits `*-release-unsigned.apk` instead), uninstall the debug pair, install the release pair (`session-release.apk`, `actuator-release.apk`, `session-release.apk` again), and confirm both mutual signature grants via `dumpsys package`:
+  ```bash
+  adb uninstall com.vos.actuator || true
+  adb uninstall com.vos.session || true
+  adb install session/build/outputs/apk/release/session-release.apk
+  adb install actuator/build/outputs/apk/release/actuator-release.apk
+  adb install -r session/build/outputs/apk/release/session-release.apk
+  adb shell dumpsys package com.vos.actuator | grep 'com.vos.permission.ACTUATOR: granted=true'
+  adb shell dumpsys package com.vos.session  | grep 'com.vos.permission.SESSION: granted=true'
+  ```
+  *(Reinstall the debug pair via `vos_install_apps` afterwards if continuing with debug eval runners.)*
+
+4.5 **Keyed & daytime live-audio M1 suite (08:00–22:00, `GROK_API_KEY` via `run-as` stdin):**
+Run `voice-roundtrip.sh` **first** to validate the pinned model IDs in `session/src/main/res/raw/model_policy.json` and the realtime WebSocket against the live xAI API:
+```bash
+eval/m1/voice-roundtrip.sh --speaker
+eval/m1/key-01.sh               # M1-KEY-01 key absent from actuator APK/data & logcat
+eval/m1/model-02.sh             # M1-MODEL-02 session egress allowlist & 0 actuator netstats
+eval/m1/fast-tools.sh --speaker
+eval/m1/chat.sh                 # M1-CHAT-01 typed chat, direct reply, stop tile
+eval/m1/context-budget.sh --typed
+eval/m1/indicator.sh            # M1-IND-01 overlay chip latency & stall teardown
+eval/m1/turn-pipes.sh --live-mic
+eval/m1/assistant.sh            # S-07 Digital assistant role & KEYCODE_ASSIST timing
+eval/m1/echo-barge.sh           # Speaker AEC baseline & false barge-in rate
+```
+Also verify **S-11 / M1-STOP-02 (#21, #139)** by hand: bind the accessibility volume-key shortcut to VOS, hold both volume keys for 3 s during an active session, and confirm `HandsService` detaches cleanly.
+
+Mechanics proven on the emulator, still to be proven on the phone:
 
 | Mechanic | Emulator (API 36 lane) | Phone B |
 |---|---|---|
