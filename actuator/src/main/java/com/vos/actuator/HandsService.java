@@ -139,10 +139,18 @@ public final class HandsService extends AccessibilityService {
         return connected;
     }
 
-    /** The active (focused) window's package, or null (shell_nav's oracle); a heads-up never has focus. */
+    /**
+     * The active (focused) window's package, or null (shell_nav's oracle); a heads-up never has focus.
+     * Note: {@code AccessibilityNodeInfo.recycle()} is deprecated since API 33 and a no-op on API 34+
+     * ({@code minSdk = 34}), so the returned node is intentionally left to GC.
+     */
     String activePackage() {
         android.view.accessibility.AccessibilityNodeInfo root = getRootInActiveWindow();
-        return root == null || root.getPackageName() == null ? null : root.getPackageName().toString();
+        if (root == null) {
+            return null;
+        }
+        CharSequence pkg = root.getPackageName();
+        return pkg == null ? null : pkg.toString();
     }
 
     @Override
