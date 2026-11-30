@@ -25,13 +25,13 @@ Concise hardware bring-up order once Phone B (Pixel 7, `panther`, primary 1.0 ta
    eval/m1/turn-pipes.sh           # S-08 file-pipe echo round trip & AudioPlane audit
    eval/m2/audit-01.sh --device    # M2-AUDIT-01 hash-chain verification on live actuator audit
    ```
-3. Enable **VOS** in Android Settings → Accessibility, then run live UI & adapter probes:
-   ```bash
-   eval/m3/ui-vault-smoke.sh --no-build
-   adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e probe adapters \
-     com.vos.actuator.test/com.vos.eval.auth.AuthProbe
-   ```
-   Confirm `pass=true`, `failed=0`, `sessionPeer=DELIVERED(veto)`, `s10_flag_secure_api35` reports `redacted_black=25/25 greenLeaks=0` (or `refused_secure_window=6`), `tree_blindness_live` records `cause=readable` on AOSP Launcher3, and `tree_blindness_multi_app_api35` reports `settings=readable` + `staleTransition=stale_tree`.
+3. Run live UI & adapter probes:
+   - Enable **VOS** in Android Settings → Accessibility and run the live UI/vault smoke suite:
+     ```bash
+     eval/m3/ui-vault-smoke.sh --no-build
+     ```
+   - Run the 16-check `ActuatorAdapterProbe` + S-11 shortcut check via `eval/emulator/run-adapter-probe.sh --no-build` (do **not** invoke raw `am instrument -e probe adapters` while `HandsService` is already enabled — `am instrument` restarts `com.vos.actuator` and drops an already-bound `HandsService` into `Crashed services`, causing `hands_not_connected` on Checks 13–16; `run-adapter-probe.sh` clears and re-binds `HandsService` live during instrumentation, or on a phone where shell cannot write secure settings, turn VOS off in Settings before starting `am instrument` and re-enable it immediately).
+   - Confirm `pass=true`, `failed=0`, `sessionPeer=DELIVERED(veto)`, `s10_flag_secure_api35` reports `redacted_black=25/25 greenLeaks=0` (or `refused_secure_window=6`), `tree_blindness_live` reports `cause=readable` on the foreground home/launcher window, and `tree_blindness_multi_app_api35` reports `settings=readable` + `staleTransition=stale_tree`.
 
 ## Phase 2 — Tier S Keyed & Daytime Live-Audio Runs (08:00–22:00)
 
@@ -58,7 +58,7 @@ Also verify **S-11 / M1-STOP-02 (#21, #139)** manually on Phone B: bind the acce
    ```bash
    image/keys.sh "$HOME/.vos-keys"
    ```
-2. **S-01 hello priv-app smoke image first:** Build a release-signed, non-debuggable `VosHello.apk` (from `spikes/probes/probe-s01-hello`; `image/build.sh` refuses debug-signed or debuggable APKs) and repack GrapheneOS's official signed full OTA with `image/build.sh` (verified against `image/pins/grapheneos-ota-panther.crt` or `akita.crt`):
+2. **S-01 hello priv-app smoke image first:** Build a release-signed, non-debuggable `VosHello.apk` (from `spikes/probes/probe-s01-hello`; `image/build.sh` refuses debug-signed or debuggable APKs) and repack GrapheneOS's official signed full OTA with `image/build.sh` (verified against `image/pins/grapheneos-ota-panther.crt` or `image/pins/grapheneos-ota-akita.crt`):
    ```bash
    image/build.sh --device panther \
      --ota <graphene-panther-ota.zip> \
