@@ -41,8 +41,11 @@ jobs:
         with:
           validate-wrappers: true
 
-      - name: Shell scripts (image builder, key script, CI helpers, M1 and M2 eval runners and their lib.sh, emulator-lane helpers)
-        run: shellcheck -S warning image/*.sh ci/*.sh eval/m1/*.sh eval/m2/*.sh eval/emulator/*.sh
+      - name: Install pinned shellcheck (sha256-verified)
+        run: ci/fetch-shellcheck.sh
+
+      - name: Shell scripts (image builder, key script, CI helpers, smoke & M1–M3 eval runners, emulator-lane helpers)
+        run: .tools/shellcheck -S warning image/*.sh ci/*.sh eval/*.sh eval/m1/*.sh eval/m2/*.sh eval/m3/*.sh eval/emulator/*.sh
 
       - name: Install pinned gitleaks (sha256-verified)
         run: ci/fetch-gitleaks.sh
