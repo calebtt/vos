@@ -4,7 +4,7 @@ Concise hardware bring-up order once Phone B (Pixel 7, `panther`, primary 1.0 ta
 
 > **House rules:**
 > - Export `ANDROID_SERIAL=<device-serial>` explicitly whenever both an emulator and a phone are attached so eval scripts never target the wrong device.
-> - Sound-producing and live-mic runners (`--speaker`, `--live-mic`, `m1/assistant.sh`, `m1/echo-barge.sh`) are **daytime only (08:00–22:00 local time)**.
+> - Sound-producing runners (`--speaker`, `m1/assistant.sh`, `m1/echo-barge.sh`) enforce **daytime only (08:00–22:00 local time)** via `vos_daytime_only`. `m1/turn-pipes.sh --live-mic` records ~3 s of the real mic while keeping the speaker on a file (silent).
 > - Never commit keystores, `GROK_API_KEY`, or `eval/runs/` output.
 
 ## Phase 1 — Tier S USB Pre-Flight (Silent, No Key Needed)
@@ -31,7 +31,7 @@ Concise hardware bring-up order once Phone B (Pixel 7, `panther`, primary 1.0 ta
    adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e probe adapters \
      com.vos.actuator.test/com.vos.eval.auth.AuthProbe
    ```
-   Confirm `pass=true`, `failed=0`, `sessionPeer=DELIVERED(veto)`, `s10_flag_secure_api35` reports `greenLeaks=0` (or refused), and `tree_blindness_live` / `tree_blindness_multi_app_api35` classify Launcher3 and Settings as `readable`.
+   Confirm `pass=true`, `failed=0`, `sessionPeer=DELIVERED(veto)`, `s10_flag_secure_api35` reports `redacted_black=25/25 greenLeaks=0` (or `refused_secure_window=6`), `tree_blindness_live` records `cause=readable` on AOSP Launcher3, and `tree_blindness_multi_app_api35` reports `settings=readable` + `staleTransition=stale_tree`.
 
 ## Phase 2 — Tier S Keyed & Daytime Live-Audio Runs (08:00–22:00)
 
@@ -58,16 +58,17 @@ Also verify **S-11 / M1-STOP-02 (#21, #139)** manually on Phone B: bind the acce
    ```bash
    image/keys.sh "$HOME/.vos-keys"
    ```
-2. Build a signed release APK pair (using your local release keystore env vars, never the debug key) and repack GrapheneOS's official signed full OTA with `image/build.sh` (verified against `image/pins/grapheneos-ota-panther.crt` or `akita.crt`):
+2. **S-01 hello priv-app smoke image first:** Build a release-signed, non-debuggable `VosHello.apk` (from `spikes/probes/probe-s01-hello`; `image/build.sh` refuses debug-signed or debuggable APKs) and repack GrapheneOS's official signed full OTA with `image/build.sh` (verified against `image/pins/grapheneos-ota-panther.crt` or `akita.crt`):
    ```bash
    image/build.sh --device panther \
      --ota <graphene-panther-ota.zip> \
      --overlay image/overlays/s01-hello \
-     --add priv-app/VosHello/VosHello.apk=<signed-release-apk> \
+     --add priv-app/VosHello/VosHello.apk=<signed-release-vos-hello.apk> \
      --keys "$HOME/.vos-keys"
    ```
-3. Flash Phone B, enroll `avb_pkmd.bin`, relock the bootloader (`M4-IMG-02`), and verify `ro.boot.verifiedbootstate=yellow`.
-4. **Empirical API 35/36 S-09 note (#19):** Non-consuming `AccessibilityServiceInfo.setObservedMotionEventSources(SOURCE_TOUCHSCREEN)` is denied to Tier S apps on Android 15 (`IllegalArgumentException` / hidden test-API). When promoting `com.vos.actuator` into the Tier P `/product/priv-app` overlay, grant `android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING` (already mapped in `ci/privapp-capability-map.json`) in the actuator privapp allowlist XML and verify live `observedTouchStatus=active` + `OwnerPresence` Leg (b) refresh.
+   *(The `image/overlays/s01-hello` allowlist scopes `com.vos.hello` only. Promoting release-signed `com.vos.actuator` into `/product/priv-app` uses a dedicated actuator privapp overlay allowlist matching `ci/privapp-capability-map.json`.)*
+3. Flash Phone B, enroll `avb_pkmd.bin`, and relock the bootloader (`M4-IMG-02`; **relocking wipes userdata**). Per `docs/spikes/S-01.md`, verify `ro.boot.verifiedbootstate=yellow`, `ro.boot.flash.locked=1`, and the matching owner AVB key ID on the yellow boot screen.
+4. **Empirical API 35/36 S-09 note (#19):** Non-consuming `AccessibilityServiceInfo.setObservedMotionEventSources(SOURCE_TOUCHSCREEN)` is denied to Tier S apps on Android 15 (`IllegalArgumentException` / hidden test-API). When promoting `com.vos.actuator` into the Tier P `/product/priv-app` overlay, grant `android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING` (already mapped in `ci/privapp-capability-map.json`) in the actuator privapp allowlist XML and verify live `observedTouchStatus=armed_observed_touchscreen` + `OwnerPresence` Leg (b) refresh.
 
 ## Phase 4 — M4 Hardware Acceptance & Tier F Decision (`M4-EXIT`, `M4-F-DECIDE`)
 
