@@ -436,17 +436,91 @@ class PrivappAllowlistRules(unittest.TestCase):
         self.assertEqual([], fails)
 
     def test_tier_p_actuator_overlay_grants_only_tier_p_permissions_to_actuator(self):
-        rel = "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+        rel = pc.TIER_P_ACTUATOR_OVERLAY_REL
         self.assertIn(rel, self.overlay_xmls)
         blocks, errors = pc.parse_privapp_xml(self.overlay_xmls[rel])
         self.assertEqual([], errors)
         self.assertEqual(["com.vos.actuator"], [pkg for pkg, _ in blocks])
-        granted = blocks[0][1]
-        self.assertIn("android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING", granted)
+        granted = set(blocks[0][1])
+        self.assertIn("android.permission.MODIFY_AUDIO_ROUTING", granted)
+        self.assertIn("android.permission.CAPTURE_AUDIO_OUTPUT", granted)
+        # Signature-only / Tier F / non-goal / spike-gated permissions must NEVER be in Tier P overlay.
+        for forbidden in (
+            "android.permission.CALL_AUDIO_INTERCEPTION",
+            "android.permission.INJECT_EVENTS",
+            "android.permission.READ_FRAME_BUFFER",
+            "android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING",
+            "android.permission.DEVICE_POWER",
+            "android.permission.MANAGE_ACTIVITY_TASKS",
+            "android.permission.CREATE_VIRTUAL_DEVICE",
+            "com.vos.permission.BIND_VTB_PROVIDER",
+        ):
+            self.assertNotIn(forbidden, granted, f"Tier P overlay must not include {forbidden}")
         for perm in granted:
             meta = self.cap_map["permissions"][perm]
             self.assertEqual("P", meta["tier"], f"Tier P overlay must not grant non-Tier-P {perm}")
             self.assertIn(rel, meta["granted_in"])
+
+    def test_denied_tier_f_and_signature_only_permissions_in_tier_p_overlay_fail(self):
+        rel = pc.TIER_P_ACTUATOR_OVERLAY_REL
+        bad_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<permissions><privapp-permissions package="com.vos.actuator">'
+            '<permission name="android.permission.CALL_AUDIO_INTERCEPTION" />'
+            '<permission name="android.permission.INJECT_EVENTS" />'
+            '<permission name="android.permission.MODIFY_AUDIO_ROUTING" />'
+            '</privapp-permissions></permissions>\n'
+        )
+        overlays = dict(self.overlay_xmls)
+        overlays[rel] = bad_xml
+        cap = json.loads(json.dumps(self.cap_map))
+        cap["permissions"]["android.permission.CALL_AUDIO_INTERCEPTION"]["granted_in"] = [rel]
+        cap["permissions"]["android.permission.INJECT_EVENTS"]["granted_in"] = [rel]
+        fails = pc.check_privapp_allowlist(
+            self.root,
+            self.priv_list,
+            json.dumps(cap),
+            overlays,
+            actuator_denied=["android.permission.INTERNET", "android.permission.CALL_AUDIO_INTERCEPTION"],
+            platform_levels={
+                "android.permission.INJECT_EVENTS": pc.PROTECTION_SIGNATURE,
+                "android.permission.MODIFY_AUDIO_ROUTING": pc.PROTECTION_SIGNATURE | pc.PROTECTION_FLAG_PRIVILEGED,
+            },
+        )
+        self.assertTrue(any("actuator-denied permission android.permission.CALL_AUDIO_INTERCEPTION" in f for f in fails), fails)
+        self.assertTrue(any("non-Tier-P permission android.permission.INJECT_EVENTS" in f for f in fails), fails)
+        self.assertTrue(any("non-privileged platform permission android.permission.INJECT_EVENTS" in f for f in fails), fails)
+
+    def test_tier_p_privapp_parity_checks_both_directions(self):
+        tier_s = {"uses_permissions": ["android.permission.RECORD_AUDIO", "com.vos.permission.ACTUATOR"]}
+        tier_p_ok = {
+            "uses_permissions": [
+                "android.permission.RECORD_AUDIO",
+                "com.vos.permission.ACTUATOR",
+                "android.permission.MODIFY_AUDIO_ROUTING",
+                "android.permission.CAPTURE_AUDIO_OUTPUT",
+            ]
+        }
+        overlay = ["android.permission.MODIFY_AUDIO_ROUTING", "android.permission.CAPTURE_AUDIO_OUTPUT"]
+        self.assertEqual([], pc.check_tier_p_privapp_parity(tier_s, tier_p_ok, overlay))
+
+        # Boot-loop direction: APK requests privileged perm missing from allowlist XML.
+        tier_p_extra = {
+            "uses_permissions": tier_p_ok["uses_permissions"] + ["android.permission.WRITE_SECURE_SETTINGS"]
+        }
+        fails_extra = pc.check_tier_p_privapp_parity(tier_s, tier_p_extra, overlay)
+        self.assertTrue(any("WRITE_SECURE_SETTINGS" in f and "missing from" in f for f in fails_extra), fails_extra)
+
+        # Silent dead-grant direction: XML allowlists perm that tierP APK never requests.
+        fails_dead = pc.check_tier_p_privapp_parity(
+            tier_s, tier_p_ok, overlay + ["android.permission.INSTALL_PACKAGES"]
+        )
+        self.assertTrue(any("INSTALL_PACKAGES" in f and "does not request" in f for f in fails_dead), fails_dead)
+
+        # Dropped Tier S permission direction.
+        tier_p_dropped = {"uses_permissions": ["android.permission.MODIFY_AUDIO_ROUTING", "android.permission.CAPTURE_AUDIO_OUTPUT"]}
+        fails_drop = pc.check_tier_p_privapp_parity(tier_s, tier_p_dropped, overlay)
+        self.assertTrue(any("dropped Tier S permission" in f for f in fails_drop), fails_drop)
 
     def test_unlisted_overlay_permission_fails(self):
         xml = """<?xml version="1.0" encoding="utf-8"?>
@@ -630,8 +704,19 @@ class Signing(unittest.TestCase):
 
     def test_distinct_release_cert_passes(self):
         d = {("actuator", "debug"): "aa" * 32, ("session", "debug"): "aa" * 32,
-             ("actuator", "release"): "bb" * 32, ("session", "release"): "bb" * 32}
+             ("actuator", "release"): "bb" * 32, ("actuator", "tierP"): "bb" * 32,
+             ("session", "release"): "bb" * 32}
         self.assertEqual([], pc.check_signers(d, require_signed_release=True)[0])
+
+    def test_tier_p_signer_must_match_release_and_not_debug(self):
+        base = {("actuator", "debug"): "aa" * 32, ("session", "debug"): "aa" * 32,
+                ("actuator", "release"): "bb" * 32, ("session", "release"): "bb" * 32}
+        d_diff = {**base, ("actuator", "tierP"): "cc" * 32}
+        self.assertTrue(any("tierP and release certs differ" in x for x in pc.check_signers(d_diff, True)[0]))
+        d_dbg = {**base, ("actuator", "tierP"): "aa" * 32}
+        self.assertTrue(any("tierP and debug APKs share signing cert" in x for x in pc.check_signers(d_dbg, True)[0]))
+        d_unsigned = {**base, ("actuator", "tierP"): None}
+        self.assertTrue(any("tierP APK is unsigned" in x for x in pc.check_signers(d_unsigned, True)[0]))
 
 
 GITLEAKS = pc.find_gitleaks(CI.parent)

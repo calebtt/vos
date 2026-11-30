@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tier P build-type manifest overlay for /product/priv-app/VosActuator (M4-PRIV-01, #183).
+     Merged onto actuator/src/main/AndroidManifest.xml ONLY for :actuator:assembleTierP.
+     Must match image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml
+     bidirectionally (enforced by ci/policy_check.py) so GrapheneOS ro.control_privapp_permissions=enforce
+     never boot-loops and no allowlisted permission goes unrequested. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_ROUTING" />
+    <uses-permission android:name="android.permission.CAPTURE_AUDIO_OUTPUT" />
+    <uses-permission android:name="android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT" />
+    <uses-permission android:name="android.permission.CAPTURE_MEDIA_OUTPUT" />
+    <uses-permission android:name="android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION" />
+    <uses-permission android:name="android.permission.MEDIA_CONTENT_CONTROL" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.PROVIDE_TRUST_AGENT" />
+    <uses-permission android:name="android.permission.EXECUTE_APP_FUNCTIONS" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+</manifest>

@@ -443,6 +443,8 @@ def check_model_policy(text, actuator_classes):
 
 # Only the actuator (and the S-01/S-03 hello spike) may appear in a privapp-permissions allowlist.
 ALLOWED_PRIVAPP_PACKAGES = frozenset({PACKAGES["actuator"], "com.vos.hello"})
+TIER_P_ACTUATOR_OVERLAY_REL = "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+TIER_P_OVERLAY_PREFIXES = ("image/overlays/vos-tier-p/", "image/overlays/s01-hello/")
 
 
 def _loads_no_duplicate_keys(text):
@@ -525,12 +527,16 @@ def collect_privapp_overlay_xmls(root):
     return out
 
 
-def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
+def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls,
+                            actuator_denied=(), platform_levels=None):
     """M4-PRIV-01 (#183): Every privileged permission maps to a documented, test-covered capability.
 
     - priv_list: list of permission names from ci/privileged-permissions.txt.
     - capability_map_text: JSON text of ci/privapp-capability-map.json.
     - overlay_xmls: {rel_path: xml_text} for privapp-permissions XML files under image/.
+    - actuator_denied: permissions from ci/actuator-denied-permissions.txt (never grantable in any overlay).
+    - platform_levels: optional {perm: protectionLevel} from android.jar; Tier P overlays must not grant
+      non-privileged (e.g. signature-only) platform permissions (TARGET-PLAN §4.1).
     """
     root = Path(root)
     fails = []
@@ -543,6 +549,7 @@ def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
         return [f"privapp allowlist: unreadable capability map ({e})"]
 
     priv_set = set(priv_list)
+    denied_set = set(actuator_denied)
     actual_grants = {}  # perm -> set of rel_paths granting it
     for rel_path, xml_text in sorted(overlay_xmls.items()):
         try:
@@ -552,6 +559,7 @@ def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
             continue
         for err in xml_errors:
             fails.append(f"privapp allowlist: {rel_path}: {err}")
+        is_tier_p_overlay = rel_path.startswith(TIER_P_OVERLAY_PREFIXES)
         for pkg, perms in blocks:
             if not pkg:
                 fails.append(f"privapp allowlist: {rel_path} has <privapp-permissions> with empty package")
@@ -563,11 +571,30 @@ def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
                 )
             for perm in perms:
                 actual_grants.setdefault(perm, set()).add(rel_path)
+                if perm in denied_set:
+                    fails.append(
+                        f"privapp allowlist: {rel_path} grants actuator-denied permission {perm}"
+                    )
                 if perm not in priv_set:
                     fails.append(
                         f"privapp allowlist: {rel_path} grants {perm}, which is missing from "
                         "ci/privileged-permissions.txt"
                     )
+                if is_tier_p_overlay:
+                    meta = cap_map.get(perm)
+                    if isinstance(meta, dict) and meta.get("tier") != "P":
+                        fails.append(
+                            f"privapp allowlist: Tier P overlay {rel_path} grants non-Tier-P permission "
+                            f"{perm} (tier={meta.get('tier')!r})"
+                        )
+                    if platform_levels is not None and perm in platform_levels:
+                        lvl = platform_levels[perm]
+                        if not is_signature_privileged(lvl):
+                            fails.append(
+                                f"privapp allowlist: Tier P overlay {rel_path} grants non-privileged "
+                                f"platform permission {perm} (protectionLevel 0x{lvl:08x}; "
+                                "signature-only permissions belong in Tier F)"
+                            )
 
     for perm in sorted(priv_set):
         meta = cap_map.get(perm)
@@ -608,6 +635,35 @@ def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls):
     for extra in sorted(set(cap_map) - priv_set):
         fails.append(f"privapp allowlist: stale capability map entry {extra} not in ci/privileged-permissions.txt")
 
+    return fails
+
+
+def check_tier_p_privapp_parity(tier_s_facts, tier_p_facts, tier_p_overlay_perms):
+    """Bidirectional parity between actuator tierP APK manifest and Tier P privapp allowlist XML.
+
+    Prevents both silent non-grants (allowlist entry never requested by the APK) and relocked
+    GrapheneOS boot loops under ro.control_privapp_permissions=enforce (APK requests a privileged
+    permission missing from the allowlist XML).
+    """
+    fails = []
+    tier_s = set(tier_s_facts["uses_permissions"])
+    tier_p = set(tier_p_facts["uses_permissions"])
+    overlay = set(tier_p_overlay_perms)
+
+    for dropped in sorted(tier_s - tier_p):
+        fails.append(f"actuator tierP: dropped Tier S permission {dropped}")
+
+    extra_in_apk = tier_p - tier_s
+    for perm in sorted(extra_in_apk - overlay):
+        fails.append(
+            f"actuator tierP: requests {perm}, which is missing from {TIER_P_ACTUATOR_OVERLAY_REL} "
+            "(would fail ro.control_privapp_permissions=enforce)"
+        )
+    for perm in sorted(overlay - extra_in_apk):
+        fails.append(
+            f"actuator tierP: {TIER_P_ACTUATOR_OVERLAY_REL} allowlists {perm}, "
+            "which actuator-tierP APK does not request"
+        )
     return fails
 
 
@@ -685,13 +741,15 @@ def signer_digest(apksigner, apk):
 
 
 def check_signers(digests, require_signed_release):
-    """digests: {(app, 'debug'|'release'): sha256 hex or None (unsigned)}."""
+    """digests: {(app, 'debug'|'release'|'tierP'): sha256 hex or None (unsigned)}."""
     fails, notes = [], []
     for app in APPS:
         if digests.get((app, "debug")) is None:
             fails.append(f"{app}: debug APK is not signed")
     rel = {app: digests.get((app, "release")) for app in APPS}
-    if all(v is None for v in rel.values()):
+    has_tier_p = ("actuator", "tierP") in digests
+    tier_p_digest = digests.get(("actuator", "tierP"))
+    if all(v is None for v in rel.values()) and (not has_tier_p or tier_p_digest is None):
         if require_signed_release:
             fails.append("release APKs are unsigned but --require-signed-release was given")
         else:
@@ -704,6 +762,13 @@ def check_signers(digests, require_signed_release):
             fails.append(f"{app}: release and debug APKs share signing cert {rel[app][:16]}…")
     if rel["actuator"] and rel["session"] and rel["actuator"] != rel["session"]:
         fails.append("actuator and session release certs differ; signature permissions need one signer")
+    if has_tier_p:
+        if tier_p_digest is None:
+            fails.append("actuator: tierP APK is unsigned while release APKs are signed")
+        elif tier_p_digest == digests.get(("actuator", "debug")):
+            fails.append(f"actuator: tierP and debug APKs share signing cert {tier_p_digest[:16]}…")
+        elif rel["actuator"] and tier_p_digest != rel["actuator"]:
+            fails.append("actuator tierP and release certs differ; Tier P must use the release signer")
     return fails, notes
 
 
@@ -818,12 +883,17 @@ def main(argv=None):
     fails, notes = [], []
     apk_text = {}
     digests = {}
+    actuator_facts = {}
+    priv_list = read_list(ci / "privileged-permissions.txt")
     for app in APPS:
-        for build_type in ("release", "debug"):
+        build_types = ("release", "tierP", "debug") if app == "actuator" else ("release", "debug")
+        for build_type in build_types:
             apk = find_apk(root, app, build_type)
             digests[(app, build_type)] = signer_digest(apksigner, apk)
             xml = aapt2_out(aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", str(apk))
             facts = manifest_facts(parse_xmltree(xml))
+            if app == "actuator":
+                actuator_facts[build_type] = facts
             dex = apk_dex_strings(apk)
             res = resource_strings(aapt2, apk)
             entries = apk_entries(apk)
@@ -833,15 +903,19 @@ def main(argv=None):
             if app == "session":
                 fails += check_no_privileged_permissions(app, facts, platform_levels)
                 fails += check_no_sensitive_components(app, facts)
+            elif build_type in ("release", "debug"):
+                # Tier S sideload builds of actuator request zero privileged permissions.
+                fails += check_no_privileged_permissions(f"{app} ({build_type})", facts, platform_levels)
+                fails += check_denied_permissions(f"{app} ({build_type})", facts, priv_list)
             fails += check_exported(app, facts, exported_allowlist(ci, app, build_type))
             prefixes = class_prefixes + (actuator_classes if app == "actuator" else [])
             fails += check_forbidden_in_apk(app, dex, res, entries, facts, prefixes, exceptions.get(app, frozenset()))
-            if build_type == "release":
-                fails += check_not_debuggable(app, facts)
-                apk_text[f"{app}-release/manifest.txt"] = xml
-                apk_text[f"{app}-release/dex-strings.txt"] = "\n".join(dex)
-                apk_text[f"{app}-release/resource-strings.txt"] = "\n".join(res)
-                apk_text[f"{app}-release/entries.txt"] = "\n".join(entries)
+            if build_type in ("release", "tierP"):
+                fails += check_not_debuggable(f"{app}-{build_type}", facts)
+                apk_text[f"{app}-{build_type}/manifest.txt"] = xml
+                apk_text[f"{app}-{build_type}/dex-strings.txt"] = "\n".join(dex)
+                apk_text[f"{app}-{build_type}/resource-strings.txt"] = "\n".join(res)
+                apk_text[f"{app}-{build_type}/entries.txt"] = "\n".join(entries)
             print(f"checked {apk.relative_to(root)}: {len(facts['uses_permissions'])} permissions, "
                   f"{sum(c['exported'] for c in facts['components'])} exported components, {len(dex)} dex strings")
 
@@ -859,14 +933,23 @@ def main(argv=None):
                                 set(read_list(ci / "actuator-model-classes.txt")))
     print(f"checked {model_policy.relative_to(root)}: actuator task classes bind on-device actuator models only")
 
-    priv_list = read_list(ci / "privileged-permissions.txt")
     cap_map_path = ci / "privapp-capability-map.json"
     overlay_xmls = collect_privapp_overlay_xmls(root)
     fails += check_privapp_allowlist(
-        root, priv_list, cap_map_path.read_text(encoding="utf-8"), overlay_xmls
+        root, priv_list, cap_map_path.read_text(encoding="utf-8"), overlay_xmls,
+        actuator_denied=denied["actuator"], platform_levels=platform_levels,
     )
+    if TIER_P_ACTUATOR_OVERLAY_REL not in overlay_xmls:
+        fails.append(f"privapp allowlist: missing Tier P actuator overlay {TIER_P_ACTUATOR_OVERLAY_REL}")
+    else:
+        tp_blocks, tp_errs = parse_privapp_xml(overlay_xmls[TIER_P_ACTUATOR_OVERLAY_REL])
+        if not tp_errs:
+            tp_perms = [p for pkg, perms in tp_blocks if pkg == PACKAGES["actuator"] for p in perms]
+            fails += check_tier_p_privapp_parity(
+                actuator_facts["release"], actuator_facts["tierP"], tp_perms
+            )
     print(f"checked {cap_map_path.relative_to(root)}: {len(priv_list)} privileged permissions mapped to tests "
-          f"across {len(overlay_xmls)} overlay allowlist(s)")
+          f"across {len(overlay_xmls)} overlay allowlist(s) + Tier P APK manifest parity")
 
     files = repo_files(root)
     texts = retired_scan_texts(root, files)

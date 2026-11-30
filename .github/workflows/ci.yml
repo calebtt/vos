@@ -57,7 +57,7 @@ jobs:
         run: ci/make-throwaway-release-key.sh "$RUNNER_TEMP/vos-ci-key" >> "$GITHUB_ENV"
 
       - name: Build, unit tests, lint, policy check and its negative tests
-        run: ./gradlew --no-daemon check :actuator:assembleRelease :session:assembleRelease
+        run: ./gradlew --no-daemon check :actuator:assembleRelease :actuator:assembleTierP :session:assembleRelease
 
       - name: Offline eval harness self-tests (aud-02, key-01, m2/audit-01)
         run: |

@@ -72,7 +72,7 @@ val policyCheck = tasks.register<Exec>("policyCheck") {
     group = "verification"
     description = "Static policy check of the built APKs (M0-02). See ci/README.md."
     dependsOn(
-        ":actuator:assembleRelease", ":session:assembleRelease",
+        ":actuator:assembleRelease", ":actuator:assembleTierP", ":session:assembleRelease",
         ":actuator:assembleDebug", ":session:assembleDebug",
         ":actuator:writePolicyDeps", ":session:writePolicyDeps", ":vtb-sdk:writePolicyDeps", ":ipc:writePolicyDeps",
     )
