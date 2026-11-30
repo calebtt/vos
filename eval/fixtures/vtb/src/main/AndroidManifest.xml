@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:allowBackup="false"
+        android:label="VOS VTB Fixture">
+        <service
+            android:name=".VtbFixtureService"
+            android:exported="true"
+            android:permission="com.vos.permission.ACTUATOR">
+            <meta-data
+                android:name="com.vos.vtb.tools"
+                android:resource="@raw/vtb_tools" />
+            <intent-filter>
+                <action android:name="com.vos.vtb.PROVIDER" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>
