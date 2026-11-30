@@ -37,6 +37,10 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- VTB v0 (§3.4 Discovery): installed tool provider services. -->
+        <intent>
+            <action android:name="com.vos.vtb.PROVIDER" />
+        </intent>
     </queries>
 
     <application

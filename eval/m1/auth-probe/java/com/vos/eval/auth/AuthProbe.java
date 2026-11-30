@@ -61,6 +61,11 @@ public final class AuthProbe extends Instrumentation {
             finish("true".equals(r.getString("pass")) ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r);
             return;
         }
+        if ("vtb".equals(args.getString("probe"))) { // VtbLiveProbe (M5-VTB-01 cross-APK fixture probe)
+            Bundle r = runReflectiveProbe("com.vos.actuator.VtbLiveProbe", ctx);
+            finish("true".equals(r.getString("pass")) ? Activity.RESULT_OK : Activity.RESULT_CANCELED, r);
+            return;
+        }
         String target = args.getString("target", "actuator");
         String expect = args.getString("expect", "ok");
         String via = args.getString("via", "link");

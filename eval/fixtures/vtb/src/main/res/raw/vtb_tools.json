@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "tools": [
+    {
+      "tool_id": "fixture.echo",
+      "description": "Read-only fixture echo returning remote UID and package identity",
+      "effect_class": "read",
+      "preferred_model_class": "fast_text",
+      "oracle_required": false
+    },
+    {
+      "tool_id": "fixture.note_write",
+      "description": "Reversible fixture write requiring oracle verification",
+      "effect_class": "reversible",
+      "preferred_model_class": "fast_text",
+      "oracle_required": true
+    }
+  ]
+}
