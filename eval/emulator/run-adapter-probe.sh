@@ -65,10 +65,18 @@ adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
 adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
 sleep 1
 
-# Clear prior binding before am instrument restarts com.vos.actuator, then enable live during probe.
+# Clear prior binding and stop any prior actuator process so we can detect the exact instrumented
+# process start before enabling HandsService (avoids API 35/36 am-instrument -> Crashed services).
 adb shell settings delete secure enabled_accessibility_services >/dev/null 2>&1 || true
+adb shell am force-stop com.vos.actuator >/dev/null 2>&1 || true
 (
-    sleep 0.25
+    for _ in $(seq 1 50); do
+        if [[ -n "$(adb shell pidof com.vos.actuator 2>/dev/null | tr -d '\r')" ]]; then
+            break
+        fi
+        sleep 0.1
+    done
+    sleep 0.2
     adb shell settings put secure enabled_accessibility_services "$HANDS" >/dev/null 2>&1 || true
     adb shell settings put secure accessibility_enabled 1 >/dev/null 2>&1 || true
 ) &
