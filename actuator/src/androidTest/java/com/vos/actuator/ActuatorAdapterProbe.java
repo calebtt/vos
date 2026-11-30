@@ -83,6 +83,7 @@ public final class ActuatorAdapterProbe {
         passed += runCheck("coord_transform_portrait_landscape", () -> checkCoordTransformLive(ctx), out, failures);
         passed += runCheck("team_wiring_live_operator_announcer", () -> checkLiveTeamWiring(ctx), out, failures);
         passed += runCheck("cross_uid_agent_msg_live", () -> checkCrossUidAgentMsgLive(ctx), out, failures);
+        waitForHandsConnected(3_000L);
         passed += runCheck("tree_blindness_live", () -> checkTreeBlindnessLive(ctx), out, failures);
         passed += runCheck("s09_observed_touch_api35", ActuatorAdapterProbe::checkObservedTouchApi35, out, failures);
         passed += runCheck("s10_take_screenshot_rate_limit_api35", ActuatorAdapterProbe::checkTakeScreenshotApi35, out, failures);
@@ -113,6 +114,18 @@ public final class ActuatorAdapterProbe {
             out.putString("check." + name, "FAIL: " + msg);
             failures.add(name + "=" + msg);
             return 0;
+        }
+    }
+
+    private static void waitForHandsConnected(long maxWaitMs) {
+        long deadline = SystemClock.uptimeMillis() + maxWaitMs;
+        while (HandsService.connected() == null && SystemClock.uptimeMillis() < deadline) {
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
         }
     }
 

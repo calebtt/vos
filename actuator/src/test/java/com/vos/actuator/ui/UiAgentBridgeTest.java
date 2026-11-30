@@ -572,8 +572,20 @@ public class UiAgentBridgeTest {
                         new UiRect(0, 0, 1080, 2400), false, 1))
                 .addNode(UiNode.builder("e1", new UiRect(100, 500, 500, 620))
                         .windowPkg("com.example.app").role("button").text("Done").clickable(true).build())
+                .addNode(UiNode.builder("sw1", new UiRect(100, 700, 500, 820))
+                        .windowPkg("com.example.app").role("switch").text("Wi-Fi")
+                        .checkable(true).checked(true).clickable(true).build())
                 .build();
         bridge.observe("t-stale", scope);
         assertEquals(1, analyzer.report().blindScreens());
+
+        // 6) No-op SET_TOGGLE already in requested state returns VERIFIED without a tap and must NOT arm STALE_TREE
+        JSONObject noopToggle = new JSONObject(bridge.execute(
+                "t-stale", "{\"action\":\"set_toggle\",\"id\":\"sw1\",\"on\":true}", scope));
+        assertEquals("VERIFIED", noopToggle.getString("status"));
+        assertTrue(noopToggle.getString("detail").startsWith("toggle already "));
+        bridge.observe("t-stale", scope);
+        assertEquals("no-op SET_TOGGLE must not trigger STALE_TREE on unchanged treeGen=11",
+                1, analyzer.report().blindScreens());
     }
 }

@@ -91,4 +91,17 @@ val policyCheckTests = tasks.register<Exec>("policyCheckTests") {
     commandLine("python3", "-I", "-m", "unittest", "discover", "-s", "ci/tests", "-t", "ci", "-v")
 }
 
-tasks.named("check") { dependsOn(policyCheckTests, policyCheck) }
+val evalContractPythonTests = tasks.register<Exec>("evalContractPythonTests") {
+    group = "verification"
+    description = "Pure-stdlib unit tests for M3/M4 Shell Contract and Signature Task evaluators."
+    workingDir = rootDir
+    commandLine(
+        "python3", "-I", "-c",
+        "import sys, unittest; sys.path.insert(0, '.'); " +
+            "suite = unittest.defaultTestLoader.loadTestsFromNames([" +
+            "'eval.m3.test_shell_contract_s', 'eval.m4.test_shell_contract_p', 'eval.m4.test_signature_tasks']); " +
+            "res = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(0 if res.wasSuccessful() else 1)",
+    )
+}
+
+tasks.named("check") { dependsOn(policyCheckTests, evalContractPythonTests, policyCheck) }
