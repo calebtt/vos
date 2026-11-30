@@ -69,10 +69,12 @@ A lane run builds and unit-tests first (the Gradle unit tests and debug APKs, th
 | `m1/aud-02.sh` | debug builds installed | With `--control`, the control leg PASSes when the actuator's probe records (seen on API 36). On an emulator where the probe holds the permission but records nothing (seen on API 35, #311) it prints `SKIP control: ...` and is not counted; the run still ends PASS, exit 0. |
 | `m1/turn-pipes.sh` | nothing | File mic and file speaker. Not `--live-mic`. |
 | `m2/audit-01.sh --device` | an actuator audit with chained lines: run it after `turn-pipes.sh` | Read only. On a fresh AVD with no audit yet it is a FAIL, not a SKIP. |
+| `m3/ui-vault-smoke.sh` | nothing | Live Settings `observeScreen`, semantic scroll, raw-direction rejection, out-of-scope veto, and Keystore AES-GCM OwnerVault blind fill / TOTP / anti-phishing / anti-exfil checks. |
+| `emulator/run-adapter-probe.sh` | nothing | Installs debug + androidTest APKs via `vos_install_apps`, binds `HandsService` live during `ActuatorAdapterProbe` (avoiding `am instrument` → `Crashed services`), checks cross-UID `CONDUCTOR` `DELIVERED(veto)`, S-09/S-10 rate-limit & `FLAG_SECURE` probes, multi-app `TreeBlindnessAnalyzer`, and S-11 volume-key shortcut target binding. |
 | `m1/voice-roundtrip.sh`, `m1/fast-tools.sh`, `m1/indicator.sh`, `m1/chat.sh`, `m1/context-budget.sh` | `GROK_API_KEY`, network, python3 with `websockets` | Each turn costs xAI API calls; fixture audio is cached after the first run (#313). Without `--speaker`. `indicator.sh` turns VOS's accessibility service on for the run, which it does only on an emulator. `chat.sh` and `context-budget.sh` run there since #312, #333 and #334. |
 | `m1/key-01.sh`, `m1/model-02.sh` | a session that has sealed its key and used the network: run them after a keyed runner | They call no vendor and need no key in the environment (`key-01.sh` also scans for the exact key if `XAI_API_KEY` or `GROK_API_KEY` is set). On an AVD that has had no keyed turn they SKIP, exit 3. |
 
-The `--self-test` modes (`aud-02`, `key-01`, `model-02`, `chat`, `context-budget`, `m2/audit-01`) need no device at all.
+The `--self-test` modes (`aud-02`, `key-01`, `model-02`, `chat`, `context-budget`, `m2/audit-01`), plus desktop Python harnesses (`m3/img_compression_sweep.py`, `m4/shell_contract_p.py`, `m4/signature_tasks.py`), need no device at all.
 
 | Does not run on the emulator | Why |
 |---|---|
