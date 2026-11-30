@@ -32,7 +32,16 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
 /**
- * Live cross-APK VTB v0 conformance probe (M5-VTB-01, eval/m5/vtb-smoke.sh).
+ * Live cross-APK VTB v0 auth, cert-pinning, and Binder transport pre-check
+ * (partial M5-VTB-01 pre-check, {@code eval/m5/vtb-smoke.sh}).
+ *
+ * <p><b>Scope &amp; limits:</b> This probe exercises real Android cross-UID discovery, remote
+ * {@code vtb_tools.json} loading, OS UID/SHA-256 cert pinning via {@link AndroidVtbCallerResolver},
+ * Binder {@code transact} into a separate UID via a probe-local invoker, foreign-UID spoof refusal,
+ * and {@code SIGNER_CHANGED} refusal. Production {@link ActuatorApp#vtbRuntimeBridge()} discovery,
+ * {@code com.vos.permission.BIND_VTB_PROVIDER} manifest declaration (TARGET-PLAN §3.4/§5.3), and
+ * live Binder executor wiring remain M5 work; a PASS here proves cross-UID auth/pinning/transport
+ * mechanics only, not full end-to-end M5-VTB-01 acceptance.
  *
  * <p>Runs inside {@code com.vos.actuator}'s instrumentation process against the two eval-only
  * fixture APKs ({@code com.vos.fixture.vtb} and {@code com.vos.fixture.vtb.foreign}):
@@ -43,8 +52,8 @@ import org.json.JSONObject;
  *   <li>Resolves real OS UIDs and distinct SHA-256 signer pins via {@link AndroidVtbCallerResolver}.</li>
  *   <li>Verifies wrong bind permission is refused by {@link VtbRuntimeBridge#installProviderJson}.</li>
  *   <li>Binds {@code com.vos.fixture.vtb/.VtbFixtureService} over Android Binder, invokes
- *       {@code fixture.echo} through {@link VtbRuntimeBridge}, and confirms {@code VERIFIED} with
- *       {@code remote_uid != Process.myUid()}.</li>
+ *       {@code fixture.echo} through a probe-local {@link VtbRuntimeBridge} invoker, and confirms
+ *       {@code VERIFIED} with {@code remote_uid != Process.myUid()}.</li>
  *   <li>Verifies {@code VtbBinderAuth} accepts the pinned UID, refuses {@code foreign} spoofing
  *       {@code com.vos.fixture.vtb}, and refuses {@code SIGNER_CHANGED} re-registration.</li>
  * </ol>

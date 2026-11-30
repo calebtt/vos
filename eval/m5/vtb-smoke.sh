@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# M5-VTB-01 live cross-APK VTB v0 provider conformance smoke runner.
+# M5-VTB-01 cross-UID VTB v0 auth, cert-pinning, and Binder transport pre-check runner.
 #
 # Builds & installs the debug VOS pair + actuator androidTest APK + two external VTB provider
 # fixtures (com.vos.fixture.vtb signed with debug key, com.vos.fixture.vtb.foreign signed with
 # a throwaway key), runs VtbLiveProbe across real Android UIDs, and removes both fixtures on exit.
+#
+# Scope note: proves real cross-UID discovery, OS signer pinning, Binder transact via a probe-local
+# invoker, and foreign-UID/SIGNER_CHANGED refusal. Production ActuatorApp discovery, live Binder
+# executor wiring, and BIND_VTB_PROVIDER manifest declaration remain M5 work.
+# Phone note: `am instrument` restarts com.vos.actuator; if VOS Accessibility (HandsService) was
+# already enabled on a physical phone, toggle it off/on in Settings -> Accessibility afterwards.
 #
 # Usage: eval/m5/vtb-smoke.sh [--no-build] [--keep-fixtures]
 
@@ -18,7 +24,7 @@ while (( $# )); do
     case "$1" in
         --no-build) build=0 ;;
         --keep-fixtures) keep_fixtures=1 ;;
-        -h|--help) sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "usage: $0 [--no-build] [--keep-fixtures]" >&2; exit 2 ;;
     esac
     shift
@@ -52,4 +58,4 @@ grep -q 'INSTRUMENTATION_RESULT: pass=true' <<<"$probe_out" \
 grep -q 'INSTRUMENTATION_RESULT: failed=0' <<<"$probe_out" \
     || { echo "FAIL: VtbLiveProbe reported failures" >&2; exit 1; }
 
-echo "M5-VTB-01: PASS"
+echo "M5-VTB-01 (cross-UID auth/pinning/binder pre-check): PASS"
