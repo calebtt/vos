@@ -6,7 +6,8 @@
       "description": "Route summon, barge-in, and voice-turn audio across speaker, earpiece, and headset",
       "tier": "P",
       "granted_in": [
-        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml",
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
       ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java",
@@ -18,7 +19,8 @@
       "description": "RAM-only 30s playback capture ring buffer and AEC reference feed",
       "tier": "P",
       "granted_in": [
-        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml",
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
       ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/audio/AudioGuardsTest.java",
@@ -30,7 +32,8 @@
       "description": "Duplex voice-communication audio capture under actuator loopback guard",
       "tier": "P",
       "granted_in": [
-        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml",
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
       ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/AudioPlaneGuardsWiringTest.java",
@@ -41,7 +44,9 @@
       "capability": "audio.media_capture",
       "description": "Media output loopback capture for owner-authorized playback inspection",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/audio/AudioGuardsTest.java"
       ]
@@ -51,7 +56,8 @@
       "description": "Keep actuator wake/stop ear active during concurrent media or call audio",
       "tier": "P",
       "granted_in": [
-        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml",
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
       ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/wake/WakeAecControllerTest.java",
@@ -62,7 +68,9 @@
       "capability": "audio.call_interception",
       "description": "Actuator-owned call audio routing for duplex call assistance",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/AudioPlaneTest.java"
       ]
@@ -72,7 +80,8 @@
       "description": "Observe active media sessions and verify play/pause/skip oracles",
       "tier": "P",
       "granted_in": [
-        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml"
+        "image/overlays/s01-hello/etc/permissions/privapp-permissions-vos-hello.xml",
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
       ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/FastToolsTest.java",
@@ -83,7 +92,9 @@
       "capability": "settings.secure_write",
       "description": "Actuator-only system settings and assistant-role persistence on VOS image",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/wake/AssistantRoleGuardTest.java"
       ]
@@ -101,7 +112,9 @@
       "capability": "ota.package_install",
       "description": "Signed VOS OTA channel update verification and install",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/update/OtaChannelPolicyTest.java"
       ]
@@ -119,7 +132,9 @@
       "capability": "presence.unlock_lease",
       "description": "Presence-held unlock lease without granting biometric bypass",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/sessionguard/UnlockPresenceLeaseTest.java"
       ]
@@ -128,7 +143,9 @@
       "capability": "tools.app_functions",
       "description": "Invoke verified Android AppFunctions on behalf of an open owner turn",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
       ]
@@ -146,7 +163,9 @@
       "capability": "ui.observed_touch",
       "description": "Non-consuming touchscreen observation (S-09 #19) for TakeoverController and OwnerPresence Leg (b)",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/HandsAndWave15WiringTest.java",
         "actuator/src/test/java/com/vos/actuator/worklog/TakeoverControllerTest.java"
@@ -156,7 +175,9 @@
       "capability": "virtual_device.session",
       "description": "Isolated virtual audio/display probe guard on VOS image",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/sessionguard/VirtualAudioProbePolicyTest.java"
       ]
@@ -165,7 +186,9 @@
       "capability": "screen.frame_read",
       "description": "Actuator-local masked screenshot capture with FLAG_SECURE enforcement",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/ui/UiSafetyGateAndMemoryTest.java"
       ]
@@ -174,7 +197,9 @@
       "capability": "ui.event_inject",
       "description": "Actuator gesture injection under UiSafetyGate and takeover halt",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/ui/UiAgentBridgeTest.java",
         "actuator/src/test/java/com/vos/actuator/worklog/TakeoverControllerTest.java"
@@ -193,7 +218,9 @@
       "capability": "screen.power",
       "description": "Actuator screen wake, sleep, and keep-awake control",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/screen/ScreenControlTest.java"
       ]
@@ -202,7 +229,9 @@
       "capability": "window.task_attribution",
       "description": "Window and task attribution across multi-window surfaces",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/TimerFireAndMultiWindowTest.java"
       ]
@@ -220,7 +249,9 @@
       "capability": "query.package_stats",
       "description": "Actuator-local typed package inventory and foreground attribution",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/AndroidThermalAndQueryAdapterTest.java"
       ]
@@ -238,7 +269,9 @@
       "capability": "vtb.provider_bind",
       "description": "Actuator-only binding to external VOS Tool Bus providers under signature check",
       "tier": "P",
-      "granted_in": [],
+      "granted_in": [
+        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+      ],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
       ]
