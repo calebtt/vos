@@ -3,7 +3,8 @@
     <application>
         <activity
             android:name="com.vos.actuator.FlagSecureProbeActivity"
-            android:exported="false"
+            android:exported="true"
+            android:permission="com.vos.permission.ACTUATOR"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
     </application>
 </manifest>

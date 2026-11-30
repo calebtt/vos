@@ -779,15 +779,24 @@ public final class ActuatorAdapterProbe {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return "api_below_30";
         }
-        FlagSecureProbeActivity.resetLatch();
+        ActuatorApp app = (ActuatorApp) ctx.getApplicationContext();
+        String testPkg = ctx.getPackageName() + ".test";
         Intent launch = new Intent()
-                .setComponent(new ComponentName(
-                        ctx.getPackageName() + ".test", FlagSecureProbeActivity.class.getName()))
+                .setComponent(new ComponentName(testPkg, FlagSecureProbeActivity.class.getName()))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
         ctx.startActivity(launch);
         try {
-            boolean focused = FlagSecureProbeActivity.awaitFocused(5_000L);
-            require(focused, "FlagSecureProbeActivity did not gain window focus within 5 s");
+            boolean foregrounded = false;
+            long deadline = SystemClock.uptimeMillis() + 5_000L;
+            while (SystemClock.uptimeMillis() < deadline) {
+                ScreenSnapshot snap = app.screenPlatform().capture();
+                if (snap != null && testPkg.equals(snap.foregroundPackage)) {
+                    foregrounded = true;
+                    break;
+                }
+                Thread.sleep(150L);
+            }
+            require(foregrounded, "FlagSecureProbeActivity did not reach foreground within 5 s");
             // Wait past Android 15's 1000 ms takeScreenshot cooldown from Check 14 and let frame commit.
             Thread.sleep(1_150L);
 
@@ -872,8 +881,9 @@ public final class ActuatorAdapterProbe {
             }
             return outcome[0];
         } finally {
-            FlagSecureProbeActivity.finishActive();
-            Thread.sleep(200L);
+            new Handler(Looper.getMainLooper()).post(
+                    () -> hs.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME));
+            Thread.sleep(250L);
         }
     }
 
