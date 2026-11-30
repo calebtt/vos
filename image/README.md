@@ -13,10 +13,17 @@ TARGET-PLAN §4.4. GrapheneOS's own signed full OTA for one device, plus a VOS o
 
 ```bash
 build=2026101601
+# S-01 hello priv-app smoke overlay (com.vos.hello):
 image/build.sh --device panther \
   --ota "<data-disk>/vos/firmware/panther/grapheneos/$build/panther-ota_update-$build.zip" \
   --overlay image/overlays/s01-hello \
   --add priv-app/VosHello/VosHello.apk=spikes/probes/probe-s01-hello/build/outputs/apk/release/probe-s01-hello-release.apk
+
+# Tier P VOS actuator overlay (com.vos.actuator; release-signed non-debuggable APK):
+image/build.sh --device panther \
+  --ota "<data-disk>/vos/firmware/panther/grapheneos/$build/panther-ota_update-$build.zip" \
+  --overlay image/overlays/vos-tier-p \
+  --add priv-app/VosActuator/VosActuator.apk=actuator/build/outputs/apk/release/actuator-release.apk
 ```
 
 `--add <path under /product>=<file>` puts a build output into the overlay without committing it. Output: `$VOS_IMAGE_OUT/<YYYY-MM>/vos-<device>-<build>-<overlay>-<git>.zip`, with `VOS_IMAGE_OUT` defaulting to `out/images/` in the checkout (gitignored; on the workstation it points at the image directory on the data disk, §7), and a `.manifest.txt` beside it (source OTA hash, pins, owner key fingerprints, every added file's hash, avbroot version, git commit). `--out` overrides the path.

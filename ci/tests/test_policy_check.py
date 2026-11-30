@@ -435,6 +435,19 @@ class PrivappAllowlistRules(unittest.TestCase):
         )
         self.assertEqual([], fails)
 
+    def test_tier_p_actuator_overlay_grants_only_tier_p_permissions_to_actuator(self):
+        rel = "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
+        self.assertIn(rel, self.overlay_xmls)
+        blocks, errors = pc.parse_privapp_xml(self.overlay_xmls[rel])
+        self.assertEqual([], errors)
+        self.assertEqual(["com.vos.actuator"], [pkg for pkg, _ in blocks])
+        granted = blocks[0][1]
+        self.assertIn("android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING", granted)
+        for perm in granted:
+            meta = self.cap_map["permissions"][perm]
+            self.assertEqual("P", meta["tier"], f"Tier P overlay must not grant non-Tier-P {perm}")
+            self.assertIn(rel, meta["granted_in"])
+
     def test_unlisted_overlay_permission_fails(self):
         xml = """<?xml version="1.0" encoding="utf-8"?>
 <permissions>
