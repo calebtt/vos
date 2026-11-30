@@ -7,7 +7,6 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
-import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import com.vos.actuator.comms.NotificationPlatform;
@@ -162,10 +161,10 @@ public final class NotificationsService extends NotificationListenerService {
 
         List<String> history = new ArrayList<>();
         String sender = !convTitle.isEmpty() ? convTitle : title;
-        Parcelable[] rawMsgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        Bundle[] rawMsgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES, Bundle.class);
         if (rawMsgs != null) {
-            for (Parcelable p : rawMsgs) {
-                if (p instanceof Bundle mb) {
+            for (Bundle mb : rawMsgs) {
+                if (mb != null) {
                     String mText = charSeq(mb.getCharSequence("text"));
                     if (!mText.isEmpty()) {
                         history.add(mText);

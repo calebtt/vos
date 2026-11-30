@@ -44,8 +44,8 @@ jobs:
       - name: Install pinned shellcheck (sha256-verified)
         run: ci/fetch-shellcheck.sh
 
-      - name: Shell scripts (image builder, key script, CI helpers, smoke & M1–M3 eval runners, emulator-lane helpers)
-        run: .tools/shellcheck -S warning image/*.sh ci/*.sh eval/*.sh eval/m1/*.sh eval/m2/*.sh eval/m3/*.sh eval/emulator/*.sh
+      - name: Shell scripts (image builder, key script, CI helpers, smoke & M1–M3 eval runners, emulator-lane helpers, spike scripts)
+        run: .tools/shellcheck -S warning image/*.sh ci/*.sh eval/*.sh eval/m1/*.sh eval/m2/*.sh eval/m3/*.sh eval/emulator/*.sh spikes/probes/s07-variants.sh
 
       - name: Install pinned gitleaks (sha256-verified)
         run: ci/fetch-gitleaks.sh
@@ -58,3 +58,9 @@ jobs:
 
       - name: Build, unit tests, lint, policy check and its negative tests
         run: ./gradlew --no-daemon check :actuator:assembleRelease :session:assembleRelease
+
+      - name: Offline eval harness self-tests (aud-02, key-01, m2/audit-01)
+        run: |
+          eval/m1/aud-02.sh --self-test
+          eval/m1/key-01.sh --self-test
+          eval/m2/audit-01.sh --self-test

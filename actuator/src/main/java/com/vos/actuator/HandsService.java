@@ -242,8 +242,7 @@ public final class HandsService extends AccessibilityService {
             touchDownEventTimeMs = event.getEventTime();
             touchEscalatedForGesture = false;
             final int deviceId = event.getDeviceId();
-            final ActuatorApp app = (ActuatorApp) getApplication();
-            if (!touchPresenceExecutor.isShutdown()) {
+            if (getApplication() instanceof ActuatorApp app && !touchPresenceExecutor.isShutdown()) {
                 try {
                     touchPresenceExecutor.execute(() -> {
                         try {

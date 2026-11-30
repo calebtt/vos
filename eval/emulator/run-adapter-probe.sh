@@ -83,6 +83,10 @@ grep -q 'INSTRUMENTATION_RESULT: pass=true' <<<"$probe_out" \
     || { echo "FAIL: ActuatorAdapterProbe did not report pass=true" >&2; exit 1; }
 grep -q 'INSTRUMENTATION_RESULT: failed=0' <<<"$probe_out" \
     || { echo "FAIL: ActuatorAdapterProbe reported failures" >&2; exit 1; }
+if grep -q 'hands_not_connected' <<<"$probe_out"; then
+    echo "FAIL: HandsService did not bind during ActuatorAdapterProbe" >&2
+    exit 1
+fi
 
 # S-11 (#21) / M1-STOP-02 (#139): verify HandsService binds as volume-key accessibility shortcut
 # target and detaches cleanly when disabled via secure settings.
