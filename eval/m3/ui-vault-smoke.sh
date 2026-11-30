@@ -15,7 +15,6 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# shellcheck source=../m1/lib.sh
 source "$ROOT/eval/m1/lib.sh"
 
 build=1

@@ -17,6 +17,7 @@ android.permission.DELETE_PACKAGES
 android.permission.PROVIDE_TRUST_AGENT
 android.permission.EXECUTE_APP_FUNCTIONS
 android.permission.ACCESS_COMPUTER_CONTROL
+android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING
 android.permission.CREATE_VIRTUAL_DEVICE
 android.permission.READ_FRAME_BUFFER
 android.permission.INJECT_EVENTS

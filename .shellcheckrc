@@ -1,0 +1,5 @@
+# Shared ShellCheck configuration for VOS shell scripts (refs #308).
+# Resolves relative `source` statements from the script directory and repo root.
+shell=bash
+external-sources=true
+source-path=SCRIPTDIR:.

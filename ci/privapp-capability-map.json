@@ -142,6 +142,16 @@
         "actuator/src/test/java/com/vos/actuator/ui/UiAgentBridgeTest.java"
       ]
     },
+    "android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING": {
+      "capability": "ui.observed_touch",
+      "description": "Non-consuming touchscreen observation (S-09 #19) for TakeoverController and OwnerPresence Leg (b)",
+      "tier": "P",
+      "granted_in": [],
+      "test_refs": [
+        "actuator/src/test/java/com/vos/actuator/HandsAndWave15WiringTest.java",
+        "actuator/src/test/java/com/vos/actuator/worklog/TakeoverControllerTest.java"
+      ]
+    },
     "android.permission.CREATE_VIRTUAL_DEVICE": {
       "capability": "virtual_device.session",
       "description": "Isolated virtual audio/display probe guard on VOS image",
