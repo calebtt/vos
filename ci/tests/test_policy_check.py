@@ -444,9 +444,12 @@ class PrivappAllowlistRules(unittest.TestCase):
         granted = set(blocks[0][1])
         self.assertIn("android.permission.MODIFY_AUDIO_ROUTING", granted)
         self.assertIn("android.permission.CAPTURE_AUDIO_OUTPUT", granted)
-        # Signature-only / Tier F / non-goal / spike-gated permissions must NEVER be in Tier P overlay.
+        # Signature-only / Tier F / non-goal / spike-gated / unplan-listed permissions must NEVER be in Tier P overlay.
         for forbidden in (
             "android.permission.CALL_AUDIO_INTERCEPTION",
+            "android.permission.CAPTURE_MEDIA_OUTPUT",
+            "android.permission.EXECUTE_APP_FUNCTIONS",
+            "android.permission.PACKAGE_USAGE_STATS",
             "android.permission.INJECT_EVENTS",
             "android.permission.READ_FRAME_BUFFER",
             "android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING",
@@ -490,6 +493,33 @@ class PrivappAllowlistRules(unittest.TestCase):
         self.assertTrue(any("actuator-denied permission android.permission.CALL_AUDIO_INTERCEPTION" in f for f in fails), fails)
         self.assertTrue(any("non-Tier-P permission android.permission.INJECT_EVENTS" in f for f in fails), fails)
         self.assertTrue(any("non-privileged platform permission android.permission.INJECT_EVENTS" in f for f in fails), fails)
+
+        # Tier P overlay permission absent from platform_levels and not in PLATFORM_LEVEL_EXEMPT_NEWER_SDK fails.
+        unknown_sdk_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<permissions><privapp-permissions package="com.vos.actuator">'
+            '<permission name="android.permission.EXECUTE_APP_FUNCTIONS" />'
+            '</privapp-permissions></permissions>\n'
+        )
+        overlays2 = dict(self.overlay_xmls)
+        overlays2[rel] = unknown_sdk_xml
+        cap2 = json.loads(json.dumps(self.cap_map))
+        for meta in cap2["permissions"].values():
+            meta["granted_in"] = [g for g in meta["granted_in"] if g != rel]
+        cap2["permissions"]["android.permission.EXECUTE_APP_FUNCTIONS"]["granted_in"] = [rel]
+        fails2 = pc.check_privapp_allowlist(
+            self.root,
+            self.priv_list,
+            json.dumps(cap2),
+            overlays2,
+            platform_levels={
+                "android.permission.MODIFY_AUDIO_ROUTING": pc.PROTECTION_SIGNATURE | pc.PROTECTION_FLAG_PRIVILEGED,
+                "android.permission.CAPTURE_AUDIO_OUTPUT": pc.PROTECTION_SIGNATURE | pc.PROTECTION_FLAG_PRIVILEGED,
+                "android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT": pc.PROTECTION_SIGNATURE | pc.PROTECTION_FLAG_PRIVILEGED,
+                "android.permission.MEDIA_CONTENT_CONTROL": pc.PROTECTION_SIGNATURE | pc.PROTECTION_FLAG_PRIVILEGED,
+            },
+        )
+        self.assertTrue(any("PLATFORM_LEVEL_EXEMPT_NEWER_SDK" in f and "EXECUTE_APP_FUNCTIONS" in f for f in fails2), fails2)
 
     def test_tier_p_privapp_parity_checks_both_directions(self):
         tier_s = {"uses_permissions": ["android.permission.RECORD_AUDIO", "com.vos.permission.ACTUATOR"]}

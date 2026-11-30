@@ -445,6 +445,11 @@ def check_model_policy(text, actuator_classes):
 ALLOWED_PRIVAPP_PACKAGES = frozenset({PACKAGES["actuator"], "com.vos.hello"})
 TIER_P_ACTUATOR_OVERLAY_REL = "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
 TIER_P_OVERLAY_PREFIXES = ("image/overlays/vos-tier-p/", "image/overlays/s01-hello/")
+# Tier P permissions newer than CI's android-35 SDK jar whose signature|privileged level is tracked
+# on Android 17 (Phone B S-01 / #233). Any other Tier P overlay permission absent from android.jar fails.
+PLATFORM_LEVEL_EXEMPT_NEWER_SDK = frozenset({
+    "android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION",
+})
 
 
 def _loads_no_duplicate_keys(text):
@@ -587,13 +592,19 @@ def check_privapp_allowlist(root, priv_list, capability_map_text, overlay_xmls,
                             f"privapp allowlist: Tier P overlay {rel_path} grants non-Tier-P permission "
                             f"{perm} (tier={meta.get('tier')!r})"
                         )
-                    if platform_levels is not None and perm in platform_levels:
-                        lvl = platform_levels[perm]
-                        if not is_signature_privileged(lvl):
+                    if platform_levels is not None:
+                        if perm in platform_levels:
+                            lvl = platform_levels[perm]
+                            if not is_signature_privileged(lvl):
+                                fails.append(
+                                    f"privapp allowlist: Tier P overlay {rel_path} grants non-privileged "
+                                    f"platform permission {perm} (protectionLevel 0x{lvl:08x}; "
+                                    "signature-only permissions belong in Tier F)"
+                                )
+                        elif perm not in PLATFORM_LEVEL_EXEMPT_NEWER_SDK:
                             fails.append(
-                                f"privapp allowlist: Tier P overlay {rel_path} grants non-privileged "
-                                f"platform permission {perm} (protectionLevel 0x{lvl:08x}; "
-                                "signature-only permissions belong in Tier F)"
+                                f"privapp allowlist: Tier P overlay {rel_path} grants {perm}, which is "
+                                "absent from the SDK framework manifest and not in PLATFORM_LEVEL_EXEMPT_NEWER_SDK"
                             )
 
     for perm in sorted(priv_set):

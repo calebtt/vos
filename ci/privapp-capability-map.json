@@ -42,11 +42,9 @@
     },
     "android.permission.CAPTURE_MEDIA_OUTPUT": {
       "capability": "audio.media_capture",
-      "description": "Media output loopback capture for owner-authorized playback inspection",
+      "description": "Reserved media output loopback capture (not in TARGET-PLAN §4.1/§5.2; kept off vos-tier-p unless explicitly added to plan)",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/audio/AudioGuardsTest.java"
       ]
@@ -139,11 +137,9 @@
     },
     "android.permission.EXECUTE_APP_FUNCTIONS": {
       "capability": "tools.app_functions",
-      "description": "Invoke verified Android AppFunctions on behalf of an open owner turn",
+      "description": "Spike-gated (S-13, TARGET-PLAN §3.5/§6) Android AppFunctions invocation; kept off vos-tier-p until S-13 passes on GrapheneOS",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/VtbAndExtendedToolBridgeTest.java"
       ]
@@ -159,7 +155,7 @@
     },
     "android.permission.ACCESSIBILITY_MOTION_EVENT_OBSERVING": {
       "capability": "ui.observed_touch",
-      "description": "Non-consuming touchscreen observation (S-09 #19); signature-only (0x00000002) on Android 15 so not grantable via Tier P privapp allowlist (Tier S/P fallback: TYPE_ACCESSIBILITY_OVERLAY + FLAG_WATCH_OUTSIDE_TOUCH)",
+      "description": "Non-consuming touchscreen observation (S-09 #19); signature-only (0x00000002) on Android 15 so not grantable via Tier P privapp allowlist (planned Tier S/P fallback, not yet wired in HandsService: TYPE_ACCESSIBILITY_OVERLAY + FLAG_WATCH_OUTSIDE_TOUCH)",
       "tier": "F",
       "granted_in": [],
       "test_refs": [
@@ -233,11 +229,9 @@
     },
     "android.permission.PACKAGE_USAGE_STATS": {
       "capability": "query.package_stats",
-      "description": "Actuator-local typed package inventory and foreground attribution",
+      "description": "Session-denied backstop; not in TARGET-PLAN §4.1/§5.2 and unused by actuator (kept off vos-tier-p)",
       "tier": "P",
-      "granted_in": [
-        "image/overlays/vos-tier-p/etc/permissions/privapp-permissions-vos-actuator.xml"
-      ],
+      "granted_in": [],
       "test_refs": [
         "actuator/src/test/java/com/vos/actuator/AndroidThermalAndQueryAdapterTest.java"
       ]
@@ -253,7 +247,7 @@
     },
     "com.vos.permission.BIND_VTB_PROVIDER": {
       "capability": "vtb.provider_bind",
-      "description": "Actuator-defined signature|privileged permission for external VTB providers (M5, TARGET-PLAN §3.4/§5.3); not a platform privapp grant",
+      "description": "Planned actuator-defined signature|privileged permission for external VTB providers (M5, TARGET-PLAN §3.4/§5.3; not yet declared in any manifest and not a platform privapp grant)",
       "tier": "P",
       "granted_in": [],
       "test_refs": [

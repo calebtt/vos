@@ -1,21 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- M4-PRIV-01 (#183): Tier P privileged-permission allowlist for /product/priv-app/VosActuator.
-     Grants only active Tier P signature|privileged permissions for com.vos.actuator (TARGET-PLAN §4.1/§4.4):
-     never com.vos.session, never Tier F / signature-only permissions, never denied permissions, and never
-     spike-gated/reserved permissions. Must match actuator/src/tierP/AndroidManifest.xml bidirectionally
-     (checked by ci/policy_check.py). -->
+     Grants only active, non-spike-gated Tier P signature|privileged permissions authorized by
+     TARGET-PLAN §4.1/§4.4 for com.vos.actuator: never com.vos.session, never Tier F /
+     signature-only permissions, never denied permissions, and never spike-gated/reserved
+     permissions. Must match actuator/src/tierP/AndroidManifest.xml bidirectionally (enforced by
+     ci/policy_check.py). -->
 <permissions>
     <privapp-permissions package="com.vos.actuator">
         <permission name="android.permission.MODIFY_AUDIO_ROUTING" />
         <permission name="android.permission.CAPTURE_AUDIO_OUTPUT" />
         <permission name="android.permission.CAPTURE_VOICE_COMMUNICATION_OUTPUT" />
-        <permission name="android.permission.CAPTURE_MEDIA_OUTPUT" />
         <permission name="android.permission.BYPASS_CONCURRENT_RECORD_AUDIO_RESTRICTION" />
         <permission name="android.permission.MEDIA_CONTENT_CONTROL" />
         <permission name="android.permission.WRITE_SECURE_SETTINGS" />
         <permission name="android.permission.INSTALL_PACKAGES" />
         <permission name="android.permission.PROVIDE_TRUST_AGENT" />
-        <permission name="android.permission.EXECUTE_APP_FUNCTIONS" />
-        <permission name="android.permission.PACKAGE_USAGE_STATS" />
     </privapp-permissions>
 </permissions>
