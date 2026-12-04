@@ -163,6 +163,15 @@ public final class ModeController {
         return mode;
     }
 
+    /**
+     * Atomically delivers the current authoritative mode to {@code consumer} while holding this
+     * controller's monitor so concurrent transitions cannot interleave or overwrite a newer mode
+     * with a stale read.
+     */
+    public synchronized void syncCurrentModeTo(Consumer<AgentMode> consumer) {
+        Objects.requireNonNull(consumer, "consumer").accept(mode);
+    }
+
     public synchronized boolean isFull() {
         return mode == AgentMode.FULL;
     }

@@ -555,8 +555,9 @@ public final class ActuatorApp extends Application {
                     TrustedPath.VerifiedEarcon.NOOP);
             tc.attachNotificationReplier(notificationReplier());
             trustCoordinator = tc;
-            // Re-sync after volatile publish so any mode transition during construction is never missed.
-            tc.onModeChanged(modeController.mode());
+            // Re-sync atomically under ModeController's lock after volatile publish so neither a
+            // missed transition nor a stale-value overwrite can occur.
+            modeController.syncCurrentModeTo(tc::onModeChanged);
         }
         return trustCoordinator;
     }

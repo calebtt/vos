@@ -186,7 +186,7 @@ public final class ActuatorTrustCoordinator {
 
     public static OriginGate.AgentMode toGateMode(AgentMode mode) {
         if (mode == null) {
-            return OriginGate.AgentMode.FULL;
+            return OriginGate.AgentMode.PAUSED; // fail closed
         }
         return switch (mode) {
             case FULL -> OriginGate.AgentMode.FULL;

@@ -219,13 +219,21 @@ public class ActuatorTrustCoordinatorTest {
         assertEquals(0, defer.size());
         assertTrue(audit.stream().anyMatch(m -> "defer.load_failed".equals(m.get("event"))));
 
-        // Simulate publish race: coordinator built with FULL while mode flips to PAUSED before publish.
+        // Simulate publish race: coordinator built with FULL while ModeController flips to PAUSED
+        // before publish; atomic syncCurrentModeTo closes both missed-transition and stale-overwrite races.
+        String[] raceStore = {AgentMode.PAUSED.wireValue()};
+        ModeController pausedCtrl = new ModeController(
+                new ModeController.ModeStore() {
+                    @Override public String readModeWire() { return raceStore[0]; }
+                    @Override public String writeModeWire(String w, String s) { raceStore[0] = w; return null; }
+                },
+                () -> false, ModeController.Hooks.NOOP, clock::get, audit::add);
         ActuatorTrustCoordinator coord = new ActuatorTrustCoordinator(
                 AgentMode.FULL, presence, defer, () -> true, audit::add,
                 null, null, null, null, TrustedPath.VerifiedEarcon.NOOP);
-        // Post-publish re-sync brings OriginGate into PAUSED cleanly.
-        coord.onModeChanged(AgentMode.PAUSED);
+        pausedCtrl.syncCurrentModeTo(coord::onModeChanged);
         assertEquals(OriginGate.AgentMode.PAUSED, coord.originGate().mode());
+        assertEquals(OriginGate.AgentMode.PAUSED, ActuatorTrustCoordinator.toGateMode(null));
         coord.onModeChanged(AgentMode.FULL);
 
         // Negative sessionUid fails closed.
