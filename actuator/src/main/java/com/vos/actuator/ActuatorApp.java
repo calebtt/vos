@@ -12,6 +12,9 @@ import com.vos.actuator.a11y.ScreenReaderSmokeEvaluator;
 import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
 import com.vos.actuator.comms.NotificationReader;
 import com.vos.actuator.comms.NotificationReplier;
+import com.vos.actuator.comms.resend.FailedTextResendManager;
+import com.vos.actuator.comms.resend.ResendPlatform;
+import com.vos.actuator.comms.resend.ResendStore;
 import com.vos.actuator.locked.LockedCommandGate;
 import com.vos.actuator.locked.WakeRoutePolicy;
 import com.vos.actuator.memory.KeystoreSealer;
@@ -296,6 +299,7 @@ public final class ActuatorApp extends Application {
     private OwnerMemory ownerMemory;
     private NotificationReader notificationReader;
     private NotificationReplier notificationReplier;
+    private FailedTextResendManager failedTextResendManager;
     private TimerScheduler timerScheduler;
     private WorkLog workLog;
     private TakeoverController takeoverController;
@@ -467,6 +471,27 @@ public final class ActuatorApp extends Application {
                     .withTreeBlindnessAnalyzer(treeBlindnessAnalyzer());
         }
         return uiAgentBridge;
+    }
+
+    /** Actuator-owned Failed-Text Resend state machine (#348, #443, ADR-0004). */
+    public synchronized FailedTextResendManager failedTextResendManager() {
+        if (failedTextResendManager == null) {
+            com.vos.actuator.trust.OriginGate gate =
+                    new com.vos.actuator.trust.OriginGate(line -> audit.record(line));
+            ResendStore store = new ResendStore(new File(getFilesDir(), "comms/resend_jobs.json"));
+            failedTextResendManager = new FailedTextResendManager(
+                    gate,
+                    store,
+                    ResendPlatform.SmsProviderReader.EMPTY,
+                    ResendPlatform.ServiceStateReader.OUT_OF_SERVICE,
+                    ResendPlatform.JobSchedulerPort.NOOP,
+                    ResendPlatform.OwnerNotifier.NOOP,
+                    ResendPlatform.SendSink.DISABLED,
+                    audit::writable,
+                    line -> audit.record(line),
+                    System::currentTimeMillis);
+        }
+        return failedTextResendManager;
     }
 
     /** Undo journal for reversible volume, DND, and brightness changes (M2-UNDO-01 #155). */
