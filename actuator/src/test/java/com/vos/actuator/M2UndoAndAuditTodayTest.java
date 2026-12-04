@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -320,6 +322,7 @@ public class M2UndoAndAuditTodayTest {
 
         AtomicBoolean running = new AtomicBoolean(true);
         AtomicInteger writtenCount = new AtomicInteger(0);
+        CountDownLatch firstWrite = new CountDownLatch(1);
         Thread appender = new Thread(() -> {
             for (int i = 0; i < 60 && running.get(); i++) {
                 try {
@@ -329,19 +332,20 @@ public class M2UndoAndAuditTodayTest {
                             .put("tool", "time_get")
                             .put("status", "VERIFIED"));
                     writtenCount.incrementAndGet();
+                    firstWrite.countDown();
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
             }
         });
         appender.start();
+        assertTrue("appender must start writing promptly", firstWrite.await(5, TimeUnit.SECONDS));
         for (int i = 0; i < 30; i++) {
             AuditSummaryReader.Summary s = reader.summarize(24, true);
-            if (!s.fileMissing()) {
-                assertTrue("Atomic snapshot must never report false chain break during concurrent appends",
-                        s.chainChecked() && s.chainOk());
-                assertEquals(0, s.chainBreaks());
-            }
+            assertFalse(s.fileMissing());
+            assertTrue("Atomic snapshot must never report false chain break during concurrent appends",
+                    s.chainChecked() && s.chainOk());
+            assertEquals(0, s.chainBreaks());
         }
         running.set(false);
         appender.join(5_000L);
