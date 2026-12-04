@@ -86,7 +86,13 @@ public final class ResendPlatform {
         };
     }
 
-    /** Actuator-owned owner notification / card seam. */
+    /**
+     * Actuator-owned owner notification / card seam.
+     *
+     * <p><b>Lock-screen privacy:</b> {@link #showProactiveAsk} receives the message text so the
+     * unlocked owner can verify it; Android implementations MUST set
+     * {@code Notification.VISIBILITY_PRIVATE} so message content is never shown on a locked screen.
+     */
     public interface OwnerNotifier {
         void showProactiveAsk(String candidateId, String askText);
 

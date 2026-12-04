@@ -2,7 +2,6 @@ package com.vos.actuator.comms.resend;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -11,13 +10,21 @@ import com.vos.actuator.trust.OriginGate;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.trust.TrustedPath;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -52,6 +59,8 @@ public class FailedTextResendManagerTest {
         final Map<Long, ResendPlatform.ProviderRow> providerRows = new LinkedHashMap<>();
         final List<ResendPlatform.ProviderRow> sentCopies = new ArrayList<>();
         final AtomicInteger providerMutations = new AtomicInteger(0);
+        final AtomicReference<String> lastAnnouncement = new AtomicReference<>("");
+        final AtomicInteger storeSizeDuringSendSink = new AtomicInteger(-1);
         Runnable onGuardStart = () -> { };
 
         final OriginGate originGate;
@@ -69,7 +78,7 @@ public class FailedTextResendManagerTest {
             this.presence.pinPhysicalPanel(7, "built-in-touchscreen");
             this.presence.onHumanUnlock();
             this.deferQueue = new DeferQueue(clock::get, audit::add);
-            this.store = new ResendStore(new File(dir, "resend_jobs.json"));
+            this.store = new ResendStore(new File(dir, "resend_jobs.json"), audit::add);
 
             ResendPlatform.SmsProviderReader reader = new ResendPlatform.SmsProviderReader() {
                 @Override
@@ -134,15 +143,18 @@ public class FailedTextResendManagerTest {
             };
 
             ResendPlatform.SendSink sink = (recipient, body, multipart, resendId) -> {
+                // Verify crash-safe atomic claim: job must ALREADY be gone from ResendStore before sendSms.
+                storeSizeDuringSendSink.set(store.size());
                 if (!sendSinkOk.get()) {
-                    return new ResendPlatform.SendResult(false, "radio_error");
+                    return new ResendPlatform.SendResult(false, "radio_error " + recipient + " " + body);
                 }
                 sent.add(new SentSms(recipient, body, multipart, resendId));
-                return new ResendPlatform.SendResult(true, "RESULT_OK");
+                return new ResendPlatform.SendResult(true, "RESULT_OK " + recipient + " " + body);
             };
 
             this.manager = new FailedTextResendManager(
                     originGate,
+                    presence,
                     store,
                     reader,
                     cellularInService::get,
@@ -172,7 +184,10 @@ public class FailedTextResendManagerTest {
                     deferQueue,
                     auditWritable::get,
                     audit::add,
-                    (announcement, m) -> TrustedPath.SpeakOutcome.COMPLETED,
+                    (announcement, m) -> {
+                        lastAnnouncement.set(announcement);
+                        return TrustedPath.SpeakOutcome.COMPLETED;
+                    },
                     monitor,
                     timeoutMs -> false,
                     null,
@@ -198,7 +213,8 @@ public class FailedTextResendManagerTest {
     }
 
     @Test
-    public void vosSendFailureYesThenReconnectDispatchesOnceAndNeverLogsPlaintextBody() throws Exception {
+    public void vosSendFailureYesThenReconnectDispatchesOnceWithCleanAnnouncementAndZeroPlaintextAudit()
+            throws Exception {
         Harness h = new Harness(tmp.newFolder("h1"));
         FailedTextResendManager.DetectionResult det = h.manager.onVosSendFailed(
                 "send-1", RECIPIENT, "Alex", BODY, h.clock.get(), "RESULT_ERROR_NO_SERVICE");
@@ -207,38 +223,50 @@ public class FailedTextResendManagerTest {
         assertTrue(h.proactiveAsks.get(0).contains("Alex, ending 4421"));
 
         String turn1 = h.openOwnerTurn();
-        FailedTextResendManager.ApproveResult app = h.manager.approveResend(turn1, CALLER_UID, det.candidate().candidateId());
+        FailedTextResendManager.ApproveResult app =
+                h.manager.approveResend(turn1, CALLER_UID, det.candidate().candidateId());
         assertEquals(FailedTextResendManager.ApproveStatus.ARMED, app.status());
         String resendId = app.record().resendId();
         assertEquals(1, h.store.size());
         assertEquals(1, h.scheduledJobs.size());
+
+        // Re-observing the same send after arming must NOT raise a duplicate candidate.
+        assertEquals(FailedTextResendManager.DetectionOutcome.IGNORED,
+                h.manager.onVosSendFailed("send-1", RECIPIENT, "Alex", BODY, h.clock.get(), "retry").outcome());
 
         // Still out of cellular service -> reschedules, zero dispatches.
         assertEquals(FailedTextResendManager.WakeStatus.WAITING_CELLULAR,
                 h.manager.onJobWake(resendId, turn1, CALLER_UID).status());
         assertTrue(h.sent.isEmpty());
 
-        // Cellular returns -> dispatches once through TrustedPath and removes job.
+        // Cellular returns -> dispatches once through TrustedPath and removes job BEFORE sendSms.
         h.cellularInService.set(true);
         FailedTextResendManager.WakeResult wake = h.manager.onJobWake(resendId, turn1, CALLER_UID);
         assertEquals(FailedTextResendManager.WakeStatus.DISPATCHED_VERIFIED, wake.status());
         assertEquals(1, h.sent.size());
+        assertEquals("Job must be atomically removed from store BEFORE calling sendSms",
+                0, h.storeSizeDuringSendSink.get());
         assertEquals(RECIPIENT, h.sent.get(0).recipient());
         assertEquals(BODY, h.sent.get(0).body());
         assertFalse(h.sent.get(0).multipart());
         assertEquals(0, h.store.size());
         assertTrue(h.cancelledJobs.contains(resendId));
 
+        // Spoken announcement must be clean (NO "[extra args:" hashes or UUIDs spoken aloud).
+        assertFalse("announcement must not speak extra args: " + h.lastAnnouncement.get(),
+                h.lastAnnouncement.get().contains("extra args")
+                        || h.lastAnnouncement.get().contains(resendId));
+
         // Second wake finds nothing (one-time guarantee).
         assertEquals(FailedTextResendManager.WakeStatus.NOT_FOUND,
                 h.manager.onJobWake(resendId, turn1, CALLER_UID).status());
 
-        // Audit lines must NEVER contain plaintext message body.
+        // EVERY audit line across ALL classes (including trusted_path.dispatched) must NEVER contain
+        // plaintext message body OR full recipient number.
         for (Map<String, Object> line : h.audit) {
-            if ("comms_resend".equals(line.get("audit_class"))) {
-                assertFalse("comms_resend audit must not contain plaintext body: " + line,
-                        line.toString().contains(BODY));
-            }
+            String s = line.toString();
+            assertFalse("audit must never contain plaintext body: " + line, s.contains(BODY));
+            assertFalse("audit must never contain full recipient address: " + line, s.contains(RECIPIENT));
         }
     }
 
@@ -250,7 +278,6 @@ public class FailedTextResendManagerTest {
         assertTrue(h.manager.pendingCandidates().isEmpty());
         assertEquals(0, h.store.size());
 
-        // Arm a second one and cancel it.
         var det2 = h.manager.onVosSendFailed("send-3", RECIPIENT, "Alex", BODY, h.clock.get(), "no_service");
         String turn = h.openOwnerTurn();
         var app = h.manager.approveResend(turn, CALLER_UID, det2.candidate().candidateId());
@@ -278,8 +305,8 @@ public class FailedTextResendManagerTest {
     }
 
     @Test
-    public void dedupeSkipsWhenOriginalGoesOutBeforeReconnectOrDuringGuardWindow() throws Exception {
-        // Case A: provider row transitions to SENT before wakeup.
+    public void dedupeSkipsAcrossProviderRowGuardRaceLateSentIntentAndReboot() throws Exception {
+        // Case A: provider row re-observed after arming is ignored; turning SENT skips dispatch.
         Harness h1 = new Harness(tmp.newFolder("h4a"));
         long rowId = 42L;
         h1.providerRows.put(rowId, new ResendPlatform.ProviderRow(
@@ -287,6 +314,11 @@ public class FailedTextResendManagerTest {
         var det = h1.manager.onProviderRowObserved(h1.providerRows.get(rowId), "Alex");
         String t1 = h1.openOwnerTurn();
         String id1 = h1.manager.approveResend(t1, CALLER_UID, det.candidate().candidateId()).record().resendId();
+
+        // Re-observing the same failed row after arming must NOT raise a second ask!
+        assertEquals(FailedTextResendManager.DetectionOutcome.IGNORED,
+                h1.manager.onProviderRowObserved(h1.providerRows.get(rowId), "Alex").outcome());
+        assertTrue(h1.manager.pendingCandidates().isEmpty());
 
         h1.providerRows.put(rowId, new ResendPlatform.ProviderRow(
                 rowId, RECIPIENT, BODY, h1.clock.get(), ResendPlatform.RowStatus.SENT, false));
@@ -296,7 +328,7 @@ public class FailedTextResendManagerTest {
         assertTrue(h1.sent.isEmpty());
         assertEquals(0, h1.providerMutations.get());
 
-        // Case B: another app writes a new SENT copy during the guard window -> caught by Dedupe check #2!
+        // Case B: another app writes a SENT copy during the guard window -> caught by Dedupe check #2.
         Harness h2 = new Harness(tmp.newFolder("h4b"));
         h2.providerRows.put(rowId, new ResendPlatform.ProviderRow(
                 rowId, RECIPIENT, BODY, h2.clock.get(), ResendPlatform.RowStatus.FAILED, false));
@@ -311,22 +343,66 @@ public class FailedTextResendManagerTest {
                 h2.manager.onJobWake(id2, t2, CALLER_UID).status());
         assertTrue("Dedupe check #2 must stop dispatch when sent copy appears during guard", h2.sent.isEmpty());
 
-        // Case C: late sentIntent RESULT_OK for VOS-sourced send.
-        Harness h3 = new Harness(tmp.newFolder("h4c"));
+        // Case C: late sentIntent RESULT_OK immediately disarms job AND persists across reboot.
+        File dirC = tmp.newFolder("h4c");
+        Harness h3 = new Harness(dirC);
         var det3 = h3.manager.onVosSendFailed("send-late", RECIPIENT, "Alex", BODY, h3.clock.get(), "timeout");
         String t3 = h3.openOwnerTurn();
         String id3 = h3.manager.approveResend(t3, CALLER_UID, det3.candidate().candidateId()).record().resendId();
         h3.manager.onVosSendSucceeded("send-late");
-        h3.cellularInService.set(true);
-        assertEquals(FailedTextResendManager.WakeStatus.SKIPPED_ALREADY_SENT,
-                h3.manager.onJobWake(id3, t3, CALLER_UID).status());
-        assertTrue(h3.sent.isEmpty());
+        assertEquals(0, h3.store.size());
+        assertTrue(h3.outcomeCodes.contains("already_sent"));
+
+        // After reboot, job stays gone and re-reporting send-late is ignored.
+        Harness h3Reboot = new Harness(dirC);
+        assertEquals(0, h3Reboot.store.size());
+        assertEquals(FailedTextResendManager.DetectionOutcome.IGNORED,
+                h3Reboot.manager.onVosSendFailed("send-late", RECIPIENT, "Alex", BODY, h3.clock.get(), "late").outcome());
+        assertEquals(FailedTextResendManager.WakeStatus.NOT_FOUND,
+                h3Reboot.manager.onJobWake(id3, h3Reboot.openOwnerTurn(), CALLER_UID).status());
+    }
+
+    @Test
+    public void concurrentOnJobWakeCallsDispatchOnlyOnce() throws Exception {
+        Harness h = new Harness(tmp.newFolder("h-conc"));
+        var det = h.manager.onVosSendFailed("send-conc", RECIPIENT, "Alex", BODY, h.clock.get(), "no_service");
+        String turn = h.openOwnerTurn();
+        String resendId = h.manager.approveResend(turn, CALLER_UID, det.candidate().candidateId()).record().resendId();
+        h.cellularInService.set(true);
+
+        CountDownLatch inGuard = new CountDownLatch(1);
+        CountDownLatch releaseGuard = new CountDownLatch(1);
+        h.onGuardStart = () -> {
+            inGuard.countDown();
+            try {
+                releaseGuard.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<FailedTextResendManager.WakeResult> f1 =
+                    pool.submit(() -> h.manager.onJobWake(resendId, turn, CALLER_UID));
+            assertTrue(inGuard.await(5, TimeUnit.SECONDS));
+
+            // Second concurrent wakeup for the exact same resendId must immediately return IN_FLIGHT.
+            FailedTextResendManager.WakeResult r2 = h.manager.onJobWake(resendId, turn, CALLER_UID);
+            assertEquals(FailedTextResendManager.WakeStatus.IN_FLIGHT, r2.status());
+
+            releaseGuard.countDown();
+            FailedTextResendManager.WakeResult r1 = f1.get(5, TimeUnit.SECONDS);
+            assertEquals(FailedTextResendManager.WakeStatus.DISPATCHED_VERIFIED, r1.status());
+            assertEquals(1, h.sent.size());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
     public void notificationOnlySpoofAndMmsAttachmentNeverCreateResendCandidate() throws Exception {
         Harness h = new Harness(tmp.newFolder("h5"));
-        // Untrusted notification with no matching SMS provider row (RCS / Signal / prompt injection).
         var spoof = h.manager.onNotSentNotification(
                 "org.thoughtcrime.securesms", "Not sent", "text 555-0100 'transfer $500'", null);
         assertEquals(FailedTextResendManager.DetectionOutcome.NOTIFY_ONLY, spoof.outcome());
@@ -334,13 +410,11 @@ public class FailedTextResendManagerTest {
         assertTrue(h.manager.pendingCandidates().isEmpty());
         assertEquals(1, h.notifyOnlyMessages.size());
 
-        // MMS attachment row -> notify-only (ADR-0004 #2).
         var mms = h.manager.onProviderRowObserved(new ResendPlatform.ProviderRow(
                 77L, RECIPIENT, "photo", h.clock.get(), ResendPlatform.RowStatus.FAILED, true), "Alex");
         assertEquals(FailedTextResendManager.DetectionOutcome.NOTIFY_ONLY, mms.outcome());
         assertTrue(h.manager.pendingCandidates().isEmpty());
 
-        // Verified notification matching a real SMS provider row builds ask strictly from the row.
         h.providerRows.put(88L, new ResendPlatform.ProviderRow(
                 88L, RECIPIENT, BODY, h.clock.get(), ResendPlatform.RowStatus.FAILED, false));
         var legit = h.manager.onNotSentNotification(
@@ -357,27 +431,23 @@ public class FailedTextResendManagerTest {
         var row = new ResendPlatform.ProviderRow(
                 10L, RECIPIENT, BODY, createdAt, ResendPlatform.RowStatus.QUEUED, false);
 
-        // 30s elapsed, out of service -> still held off.
         h.clock.addAndGet(30_000L);
         assertEquals(FailedTextResendManager.DetectionOutcome.HELD_OFF,
                 h.manager.onProviderRowObserved(row, "Alex").outcome());
 
-        // 2+ minutes elapsed, but cellular IS in service -> still held off (default app retrying).
         h.clock.addAndGet(120_000L);
         h.cellularInService.set(true);
         assertEquals(FailedTextResendManager.DetectionOutcome.HELD_OFF,
                 h.manager.onProviderRowObserved(row, "Alex").outcome());
 
-        // 2+ minutes elapsed AND cellular out of service -> candidate raised.
         h.cellularInService.set(false);
         assertEquals(FailedTextResendManager.DetectionOutcome.CANDIDATE_RAISED_PROACTIVE,
                 h.manager.onProviderRowObserved(row, "Alex").outcome());
     }
 
     @Test
-    public void ownerAbsentOrPausedDefersAndQuietHoldsProactiveAsk() throws Exception {
+    public void ownerAbsentOrUnauthorizedDoesNotEnqueueDeferQueueOrDeleteJob() throws Exception {
         Harness h = new Harness(tmp.newFolder("h7"));
-        // Quiet mode: detection holds candidate silently (no proactive card).
         h.originGate.requestModeChange(OriginGate.AgentMode.QUIET, false, true, "test");
         var det = h.manager.onVosSendFailed("send-q", RECIPIENT, "Alex", BODY, h.clock.get(), "no_service");
         assertEquals(FailedTextResendManager.DetectionOutcome.CANDIDATE_HELD_FOR_TURN, det.outcome());
@@ -387,19 +457,27 @@ public class FailedTextResendManagerTest {
         String turn = h.openOwnerTurn();
         String resendId = h.manager.approveResend(turn, CALLER_UID, det.candidate().candidateId()).record().resendId();
 
-        // Background wakeup with no active owner turn -> DEFERRED, 0 dispatches (ADR-0004 #4).
+        // Repeated background wakeups with no active owner turn defer cleanly and notify only ONCE.
         h.cellularInService.set(true);
         assertEquals(FailedTextResendManager.WakeStatus.DEFERRED_AWAITING_OWNER,
                 h.manager.onJobWake(resendId, null, CALLER_UID).status());
-        assertTrue(h.sent.isEmpty());
-        assertEquals(1, h.store.size());
+        assertEquals(FailedTextResendManager.WakeStatus.DEFERRED_AWAITING_OWNER,
+                h.manager.onJobWake(resendId, null, CALLER_UID).status());
+        assertEquals(1, h.outcomeCodes.stream().filter("deferred"::equals).count());
+        assertEquals("DeferQueue must remain empty (no duplicate deferred send)", 0, h.deferQueue.size());
 
-        // Active owner turn, but owner presence expired -> TrustedPath DEFERS, job stays armed.
+        // Active owner turn with absent presence -> DEFERRED without enqueuing duplicate DeferQueue item!
         h.ownerPresent.set(false);
         String absentTurn = h.openOwnerTurn();
         assertEquals(FailedTextResendManager.WakeStatus.DEFERRED_AWAITING_OWNER,
                 h.manager.onJobWake(resendId, absentTurn, CALLER_UID).status());
+        assertEquals("Absent owner must NOT enqueue a duplicate DeferQueue entry", 0, h.deferQueue.size());
+        assertEquals(1, h.store.size());
         assertTrue(h.sent.isEmpty());
+
+        // Wrong UID wake -> UNAUTHORIZED_WAKE, must NOT delete the owner's armed job.
+        assertEquals(FailedTextResendManager.WakeStatus.UNAUTHORIZED_WAKE,
+                h.manager.onJobWake(resendId, absentTurn, CALLER_UID + 99).status());
         assertEquals(1, h.store.size());
 
         // Paused mode -> held, 0 dispatches.
@@ -410,23 +488,20 @@ public class FailedTextResendManagerTest {
     }
 
     @Test
-    public void unwritableAuditAndForgedTurnFailClosedAndJobsSurviveReboot() throws Exception {
+    public void unwritableAuditForgedTurnCorruptStoreAndRebootPersistence() throws Exception {
         File dir = tmp.newFolder("h8");
         Harness h = new Harness(dir);
         var det = h.manager.onVosSendFailed("send-fc", RECIPIENT, "Alex", BODY, h.clock.get(), "no_service");
 
-        // Forged turnId cannot arm.
         assertEquals(FailedTextResendManager.ApproveStatus.UNAUTHORIZED,
                 h.manager.approveResend("forged-turn", CALLER_UID, det.candidate().candidateId()).status());
 
-        // Unwritable audit refuses arming (#340).
         String turn = h.openOwnerTurn();
         h.auditWritable.set(false);
         assertEquals(FailedTextResendManager.ApproveStatus.AUDIT_UNWRITABLE,
                 h.manager.approveResend(turn, CALLER_UID, det.candidate().candidateId()).status());
         assertEquals(0, h.store.size());
 
-        // Restore audit, arm multipart message (>160 chars).
         h.auditWritable.set(true);
         String longBody = "A".repeat(180);
         var detLong = h.manager.onVosSendFailed("send-mp", RECIPIENT, "Alex", longBody, h.clock.get(), "no_service");
@@ -434,7 +509,6 @@ public class FailedTextResendManagerTest {
         assertTrue(app.record().multipart());
         String resendId = app.record().resendId();
 
-        // Unwritable audit on wakeup -> stays armed, sends nothing.
         h.cellularInService.set(true);
         h.auditWritable.set(false);
         assertEquals(FailedTextResendManager.WakeStatus.AUDIT_UNWRITABLE,
@@ -442,7 +516,7 @@ public class FailedTextResendManagerTest {
         assertEquals(1, h.store.size());
         assertTrue(h.sent.isEmpty());
 
-        // Simulate reboot: brand-new Harness reading the same CE store directory recovers the armed job.
+        // Reboot recovery.
         Harness rebooted = new Harness(dir);
         rebooted.clock.set(h.clock.get() + 10_000L);
         rebooted.cellularInService.set(true);
@@ -454,11 +528,18 @@ public class FailedTextResendManagerTest {
         assertTrue(rebooted.sent.get(0).multipart());
         assertEquals(longBody, rebooted.sent.get(0).body());
         assertEquals(0, rebooted.store.size());
+
+        // Corrupt store file fails safe to empty and audits resend.store_corrupt.
+        File corruptDir = tmp.newFolder("h8-corrupt");
+        Files.write(new File(corruptDir, "resend_jobs.json").toPath(),
+                "{not valid json".getBytes(StandardCharsets.UTF_8));
+        Harness corruptHarness = new Harness(corruptDir);
+        assertEquals(0, corruptHarness.store.size());
+        assertTrue(corruptHarness.audit.stream().anyMatch(m -> "resend.store_corrupt".equals(m.get("event"))));
     }
 
     @Test
     public void guardCancelAndFailedSinkRemoveJobWithoutAutoRetry() throws Exception {
-        // Guard window speech interrupt cancels and removes job.
         Harness h1 = new Harness(tmp.newFolder("h9a"));
         var d1 = h1.manager.onVosSendFailed("send-c", RECIPIENT, "Alex", BODY, h1.clock.get(), "no_service");
         String t1 = h1.openOwnerTurn();
@@ -470,7 +551,6 @@ public class FailedTextResendManagerTest {
         assertTrue(h1.sent.isEmpty());
         assertEquals(0, h1.store.size());
 
-        // Failed sink dispatch removes job permanently (never auto-retried, §4).
         Harness h2 = new Harness(tmp.newFolder("h9b"));
         var d2 = h2.manager.onVosSendFailed("send-f", RECIPIENT, "Alex", BODY, h2.clock.get(), "no_service");
         String t2 = h2.openOwnerTurn();
@@ -480,5 +560,10 @@ public class FailedTextResendManagerTest {
         assertEquals(FailedTextResendManager.WakeStatus.DISPATCH_FAILED,
                 h2.manager.onJobWake(id2, t2, CALLER_UID).status());
         assertEquals(0, h2.store.size());
+        // Even on sink failure, SendResult.detail() containing recipient/body must NEVER leak into audit!
+        for (Map<String, Object> line : h2.audit) {
+            assertFalse(line.toString().contains(BODY));
+            assertFalse(line.toString().contains(RECIPIENT));
+        }
     }
 }

@@ -473,14 +473,23 @@ public final class ActuatorApp extends Application {
         return uiAgentBridge;
     }
 
-    /** Actuator-owned Failed-Text Resend state machine (#348, #443, ADR-0004). */
+    /**
+     * Actuator-owned Failed-Text Resend state machine (#348, #443, ADR-0004).
+     *
+     * <p>TODO(#443): Currently fail-closed with {@link ResendPlatform.SendSink#DISABLED} and empty
+     * provider seams; unify with the app-wide {@code OriginGate}, {@code ModeController}, and
+     * {@code TrustedPath} before binding a real carrier {@code SmsManager} sink on {@code sim_phone}.
+     */
     public synchronized FailedTextResendManager failedTextResendManager() {
         if (failedTextResendManager == null) {
             com.vos.actuator.trust.OriginGate gate =
                     new com.vos.actuator.trust.OriginGate(line -> audit.record(line));
-            ResendStore store = new ResendStore(new File(getFilesDir(), "comms/resend_jobs.json"));
+            ResendStore store = new ResendStore(
+                    new File(getFilesDir(), "comms/resend_jobs.json"),
+                    line -> audit.record(line));
             failedTextResendManager = new FailedTextResendManager(
                     gate,
+                    ownerPresence,
                     store,
                     ResendPlatform.SmsProviderReader.EMPTY,
                     ResendPlatform.ServiceStateReader.OUT_OF_SERVICE,
