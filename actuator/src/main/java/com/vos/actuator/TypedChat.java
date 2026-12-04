@@ -349,9 +349,9 @@ final class TypedChat {
             line.put("after_stop_backstop", true);
         }
         line.put("tool", name);
-        line.put("args", argsJson == null || argsJson.length() > 200 ? "(omitted)" : argsJson);
+        line.put("args", ToolAuditSanitizer.sanitizeArgs(name, argsJson));
         line.put("status", r.status.name());
-        line.put("result", r.json.toString());
+        line.put("result", ToolAuditSanitizer.sanitizeResult(name, r.json));
         line.put("ms", android.os.SystemClock.elapsedRealtime() - t0);
         app.audit().record(line);
         return r.json.toString();

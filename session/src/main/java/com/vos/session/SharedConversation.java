@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
 /**
  * The voice turns' shared conversation (decision 46, #270, M2-CTX-01 #277): one
@@ -58,7 +59,7 @@ final class SharedConversation implements ContextKeeper {
      * delimiters so an OTP label in one truncated record cannot bleed into a neighbouring record.
      */
     private static final Pattern RAW_SEGMENT_SPLIT_PATTERN = Pattern.compile(
-            "(?:\\r\\n?|\\n|[!?;\"{}\\[\\]]|\\.(?!\\d))");
+            "(?:\\r\\n?|\\n|[!?;{}\\[\\]]|(?<!\\\\)\"|\\.(?!\\d))");
 
     private final Conversation conversation;
     private final Supplier<ContextBudget> budget;
@@ -233,17 +234,15 @@ final class SharedConversation implements ContextKeeper {
         }
         String fallbackSource = toolName == null ? "" : toolName;
         String trimmed = result.trim();
-        if (trimmed.startsWith("{")) {
+        if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("\"")) {
             try {
-                extractFromJsonValue(turnId, new JSONObject(trimmed), fallbackSource);
-                return;
-            } catch (JSONException ignored) {
-                // Truncated or non-JSON tool result: fall through to segmented text extraction.
-            }
-        } else if (trimmed.startsWith("[")) {
-            try {
-                extractFromJsonValue(turnId, new JSONArray(trimmed), fallbackSource);
-                return;
+                JSONTokener tokener = new JSONTokener(trimmed);
+                Object parsed = tokener.nextValue();
+                if (tokener.nextClean() == 0
+                        && (parsed instanceof JSONObject || parsed instanceof JSONArray || parsed instanceof String)) {
+                    extractFromJsonValue(turnId, parsed, fallbackSource);
+                    return;
+                }
             } catch (JSONException ignored) {
                 // Truncated or non-JSON tool result: fall through to segmented text extraction.
             }

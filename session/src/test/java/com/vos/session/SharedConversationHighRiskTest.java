@@ -276,6 +276,41 @@ public class SharedConversationHighRiskTest {
         }
     }
 
+    @Test
+    public void actuatorNotificationsReadReleasedHighRiskAndJsonStringLiteralRedactCleanly() throws Exception {
+        File dir = tmp.newFolder("conv-actuator-handoff");
+        File store = new File(dir, "conversation.json");
+        List<Map<String, Object>> audit = new ArrayList<>();
+        Conversation conv = new Conversation(dir, audit::add);
+        SharedConversation shared = new SharedConversation(
+                conv,
+                () -> new ContextBudget(4000),
+                () -> null);
+
+        assertNull(shared.beforeTurn("t1"));
+        shared.owner("t1", "Read my notifications.");
+        // Exact JSON shape emitted by M2ToolBridge.handleNotificationsRead for a Signal OTP with NO English label.
+        shared.tool("t1", "notifications_read",
+                "{\"status\":\"VERIFIED\",\"active_count\":1,\"withheld_locked\":false,"
+                        + "\"framed_data\":\"<notification_data source=Signal>482913</notification_data>\","
+                        + "\"spoken_text\":\"Signal says: 482913\","
+                        + "\"released_high_risk\":[{\"text\":\"482913\",\"source_app\":\"Signal\"}]}");
+        // Bare JSON string literal containing a quoted OTP.
+        shared.tool("t1", "plain_reader", "\"Your code is \\\"771204\\\"\"");
+        shared.vos("t1", "Signal sent 482913 and the other code is 771204.");
+        shared.afterTurn("t1");
+        shared.awaitBackgroundForTest(5_000L);
+
+        String seeded = seedAsString(shared.seed());
+        assertFalse("Signal bare OTP must be redacted via actuator released_high_risk: " + seeded,
+                seeded.contains("482913"));
+        assertTrue("placeholder must name Signal: " + seeded, seeded.contains("a code from Signal"));
+        assertFalse("quoted OTP in JSON string literal must be redacted: " + seeded,
+                seeded.contains("771204"));
+        String onDisk = new String(Files.readAllBytes(store.toPath()), StandardCharsets.UTF_8);
+        assertFalse(onDisk.contains("482913") || onDisk.contains("771204"));
+    }
+
     private static String seedAsString(List<JSONObject> seed) {
         StringBuilder sb = new StringBuilder();
         for (JSONObject obj : seed) {
