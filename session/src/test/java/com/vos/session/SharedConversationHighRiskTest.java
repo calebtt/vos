@@ -19,9 +19,11 @@ import org.junit.rules.TemporaryFolder;
 
 /**
  * M2-CTX-01 (#277, decision 46): verifies {@link SharedConversation} automatically redacts
- * high-risk strings (both OTP codes observed in tool outputs and explicit
- * {@code released_high_risk} / {@link SharedConversation#recordHighRisk} entries) at task end
- * ({@link SharedConversation#afterTurn(String)}) before compaction and before the next turn seeds.
+ * high-risk strings (labeled OTP codes observed in tool outputs, explicit
+ * {@code released_high_risk}, and {@link SharedConversation#recordHighRisk} entries) at task end
+ * ({@link SharedConversation#afterTurn(String)}) before compaction and before the next turn seeds,
+ * handles late tool results arriving after {@code afterTurn}, and does not falsely redact ordinary
+ * numbers (years, steps, order IDs, flight numbers, addresses).
  */
 public class SharedConversationHighRiskTest {
     @Rule
@@ -129,8 +131,36 @@ public class SharedConversationHighRiskTest {
     }
 
     @Test
-    public void normalTurnWithoutHighRiskWritesNoHighRiskRedactAuditLine() throws Exception {
-        File dir = tmp.newFolder("conv3");
+    public void lateToolResultAfterAfterTurnIsRedactedImmediately() throws Exception {
+        File dir = tmp.newFolder("conv-late");
+        File store = new File(dir, "conversation.json");
+        List<Map<String, Object>> audit = new ArrayList<>();
+        Conversation conv = new Conversation(dir, audit::add);
+        SharedConversation shared = new SharedConversation(
+                conv,
+                () -> new ContextBudget(4000),
+                () -> null);
+
+        assertNull(shared.beforeTurn("t-late"));
+        shared.owner("t-late", "Check my OTP.");
+        // Turn closes before an in-flight tool returns (e.g. voice teardown while Binder call completes).
+        shared.afterTurn("t-late");
+        shared.awaitBackgroundForTest(5_000L);
+
+        shared.tool("t-late", "notification_read",
+                "{\"source_app\":\"Messages\",\"text\":\"Your one-time code is 918273\"}");
+
+        // Late OTP must be redacted immediately from seed() and disk without waiting for another afterTurn.
+        String seeded = seedAsString(shared.seed());
+        assertFalse("late OTP must not survive into next turn seed: " + seeded, seeded.contains("918273"));
+        assertTrue(seeded.contains("a code from Messages"));
+        String onDisk = new String(Files.readAllBytes(store.toPath()), StandardCharsets.UTF_8);
+        assertFalse("late OTP must not remain on disk", onDisk.contains("918273"));
+    }
+
+    @Test
+    public void ordinaryNumbersWithoutOtpLabelAreNeverFalselyRedacted() throws Exception {
+        File dir = tmp.newFolder("conv-fp");
         List<Map<String, Object>> audit = new ArrayList<>();
         Conversation conv = new Conversation(dir, audit::add);
         SharedConversation shared = new SharedConversation(
@@ -139,13 +169,22 @@ public class SharedConversationHighRiskTest {
                 () -> null);
 
         assertNull(shared.beforeTurn("t1"));
-        shared.owner("t1", "What time is it?");
-        shared.tool("t1", "time_get", "{\"time\":\"08:15\"}");
-        shared.vos("t1", "It is 8:15 AM.");
+        shared.owner("t1", "Check my 2026 steps, flight 1234, order 55821, storage 20480, and 1600 Amphitheatre Pkwy.");
+        shared.tool("t1", "fitness_read", "{\"year\":2026,\"steps\":8432}");
+        shared.tool("t1", "notification_read", "{\"text\":\"Flight UA 1234 boards at gate B2\"}");
+        shared.tool("t1", "notification_read", "{\"text\":\"Your order 55821 has shipped\"}");
+        shared.tool("t1", "device_info", "{\"storage_mb\":20480}");
+        shared.tool("t1", "calendar_read", "\"Meet at 1600 Amphitheatre Pkwy\"");
+        shared.vos("t1", "In 2026 you walked 8432 steps; flight 1234, order 55821, 20480 MB, 1600 Amphitheatre Pkwy.");
         shared.afterTurn("t1");
         shared.awaitBackgroundForTest(5_000L);
 
-        assertTrue(audit.stream().noneMatch(m -> "high_risk_redact".equals(m.get("event"))));
+        String seeded = seedAsString(shared.seed());
+        for (String keep : new String[] {"2026", "8432", "1234", "55821", "20480", "1600"}) {
+            assertTrue("ordinary number must NOT be redacted: " + keep + " in " + seeded, seeded.contains(keep));
+        }
+        assertTrue("no high_risk_redact line expected for ordinary numbers",
+                audit.stream().noneMatch(m -> "high_risk_redact".equals(m.get("event"))));
     }
 
     private static String seedAsString(List<JSONObject> seed) {

@@ -3,6 +3,7 @@ package com.vos.session;
 import android.util.Log;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -10,6 +11,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -18,23 +21,35 @@ import org.json.JSONObject;
  * The voice turns' shared conversation (decision 46, #270, M2-CTX-01 #277): one
  * {@link Conversation} for every turn, kept under the {@code chat_voice} budget by the
  * {@code compact} task class. High-risk strings released during a turn (explicit
- * {@code released_high_risk} payloads, {@link #recordHighRisk}, or OTP codes observed in tool
- * results) are redacted synchronously in {@link #afterTurn(String)} before compaction and before
- * the next turn can seed, so high-risk codes become placeholders across kept items and summary.
- * Compaction runs in the background after a turn; the next turn waits for it, then checks the
- * budget once more, and does not start if the conversation still cannot fit (no request ever goes
- * out over the window).
+ * {@code released_high_risk} payloads, {@link #recordHighRisk}, or labeled OTP codes observed in
+ * tool results) are redacted synchronously in {@link #afterTurn(String)} before compaction and
+ * before the next turn can seed, so high-risk codes become placeholders across kept items and
+ * summary. Late tool results arriving for an already-closed turn are redacted immediately rather
+ * than queued. Compaction runs in the background after a turn; the next turn waits for it, then
+ * checks the budget once more, and does not start if the conversation still cannot fit (no request
+ * ever goes out over the window).
  */
 final class SharedConversation implements ContextKeeper {
     static final String TAG = "VOS_CONTEXT";
     /** How long a new turn waits for the last turn's compaction before checking for itself. */
     static final long WAIT_MS = 20_000;
+    private static final int MAX_CLOSED_TURNS = 256;
+    private static final int OTP_LABEL_LOOKBEHIND = 48;
+    private static final int OTP_LABEL_LOOKAHEAD = 24;
+    /** Explicit OTP / verification-code label words required before auto-extracting numeric codes. */
+    private static final Pattern OTP_LABEL_PATTERN = Pattern.compile(
+            "(?i)\\b(?:otp|passcode|pin|verification|verify|one[- ]time|2fa|two[- ]factor|"
+                    + "auth(?:entication)?\\s+code|security\\s+code|login\\s+code|sign[- ]in\\s+code|"
+                    + "confirmation\\s+code|code)\\b");
+    /** Candidate numeric/hyphenated/spaced 4–8 digit token for local context window matching. */
+    private static final Pattern CODE_SPAN_PATTERN = Pattern.compile("\\b\\d(?:[\\s-]?\\d){3,7}\\b");
 
     private final Conversation conversation;
     private final Supplier<ContextBudget> budget;
     private final Supplier<Conversation.Compactor> compactor; // null when no compact model is available
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "vos-context"));
-    private final Map<String, List<HighRiskRedactor.Released>> turnHighRisk = new LinkedHashMap<>();
+    private final Map<String, Map<String, HighRiskRedactor.Released>> turnHighRisk = new LinkedHashMap<>();
+    private final LinkedHashSet<String> closedTurns = new LinkedHashSet<>();
     private Future<?> pending;
 
     SharedConversation(Conversation conversation, Supplier<ContextBudget> budget,
@@ -100,20 +115,28 @@ final class SharedConversation implements ContextKeeper {
 
     @Override
     public void recordHighRisk(String turnId, String text, String sourceApp) {
-        if (text == null || HighRiskRedactor.normalize(text).isEmpty()) {
+        if (text == null) {
+            return;
+        }
+        String norm = HighRiskRedactor.normalize(text);
+        if (norm.isEmpty()) {
             return;
         }
         String key = turnId == null ? "" : turnId;
         String src = sourceApp == null ? "" : sourceApp;
+        HighRiskRedactor.Released entry = new HighRiskRedactor.Released(text, src);
+        boolean alreadyClosed;
         synchronized (turnHighRisk) {
-            List<HighRiskRedactor.Released> list = turnHighRisk.computeIfAbsent(key, k -> new ArrayList<>());
-            String norm = HighRiskRedactor.normalize(text);
-            for (HighRiskRedactor.Released existing : list) {
-                if (HighRiskRedactor.normalize(existing.text()).equals(norm)) {
-                    return;
-                }
+            alreadyClosed = !key.isEmpty() && closedTurns.contains(key);
+            if (!alreadyClosed) {
+                turnHighRisk.computeIfAbsent(key, k -> new LinkedHashMap<>()).putIfAbsent(norm, entry);
             }
-            list.add(new HighRiskRedactor.Released(text, src));
+        }
+        if (alreadyClosed) {
+            // Late tool result after afterTurn(turnId): redact immediately outside turnHighRisk lock
+            // so plaintext never lingers in memory or on disk (M2-CTX-01).
+            int replaced = conversation.redactHighRisk(List.of(entry));
+            Log.i(TAG, "late high-risk redact for closed turn " + turnId + " replaced=" + replaced);
         }
     }
 
@@ -129,7 +152,7 @@ final class SharedConversation implements ContextKeeper {
         // compactor nor the next turn's seed() can ever observe raw one-time codes.
         // Conversation.redactHighRisk synchronizes on fitLock, serializing safely with any
         // prior compaction already running on worker.
-        List<HighRiskRedactor.Released> released = drainHighRisk(turnId);
+        List<HighRiskRedactor.Released> released = markClosedAndDrainHighRisk(turnId);
         if (!released.isEmpty()) {
             int replaced = conversation.redactHighRisk(released);
             Log.i(TAG, "after turn " + turnId + " high-risk redact replaced=" + replaced);
@@ -162,18 +185,26 @@ final class SharedConversation implements ContextKeeper {
         }
     }
 
-    private List<HighRiskRedactor.Released> drainHighRisk(String turnId) {
+    private List<HighRiskRedactor.Released> markClosedAndDrainHighRisk(String turnId) {
         String key = turnId == null ? "" : turnId;
         List<HighRiskRedactor.Released> out = new ArrayList<>();
         synchronized (turnHighRisk) {
-            List<HighRiskRedactor.Released> forTurn = turnHighRisk.remove(key);
+            if (!key.isEmpty()) {
+                closedTurns.remove(key);
+                closedTurns.add(key);
+                while (closedTurns.size() > MAX_CLOSED_TURNS) {
+                    String oldest = closedTurns.iterator().next();
+                    closedTurns.remove(oldest);
+                }
+            }
+            Map<String, HighRiskRedactor.Released> forTurn = turnHighRisk.remove(key);
             if (forTurn != null) {
-                out.addAll(forTurn);
+                out.addAll(forTurn.values());
             }
             if (!key.isEmpty()) {
-                List<HighRiskRedactor.Released> unscoped = turnHighRisk.remove("");
+                Map<String, HighRiskRedactor.Released> unscoped = turnHighRisk.remove("");
                 if (unscoped != null) {
-                    out.addAll(unscoped);
+                    out.addAll(unscoped.values());
                 }
             }
         }
@@ -211,12 +242,31 @@ final class SharedConversation implements ContextKeeper {
                     }
                 }
             } catch (JSONException ignored) {
-                // Non-JSON or truncated tool result: fall through to OTP extraction below.
+                // Non-JSON or truncated tool result: fall through to labeled OTP extraction below.
             }
         }
-        for (com.vos.ipc.HighRiskRedactor.Released otp
-                : com.vos.ipc.HighRiskRedactor.extractOtpCodes(result, detectedSource)) {
-            recordHighRisk(turnId, otp.text(), otp.sourceApp());
+        // Only auto-extract numeric OTPs that appear near an explicit OTP/code label word so
+        // ordinary numbers (years, step counts, order IDs, flight numbers, street addresses) are
+        // never falsely redacted across the conversation.
+        extractLabeledOtpCodes(turnId, result, detectedSource);
+    }
+
+    private void extractLabeledOtpCodes(String turnId, String text, String sourceApp) {
+        if (!OTP_LABEL_PATTERN.matcher(text).find()) {
+            return;
+        }
+        Matcher m = CODE_SPAN_PATTERN.matcher(text);
+        while (m.find()) {
+            int start = Math.max(0, m.start() - OTP_LABEL_LOOKBEHIND);
+            int end = Math.min(text.length(), m.end() + OTP_LABEL_LOOKAHEAD);
+            String window = text.substring(start, end);
+            if (!OTP_LABEL_PATTERN.matcher(window).find()) {
+                continue;
+            }
+            for (com.vos.ipc.HighRiskRedactor.Released otp
+                    : com.vos.ipc.HighRiskRedactor.extractOtpCodes(m.group(), sourceApp)) {
+                recordHighRisk(turnId, otp.text(), otp.sourceApp());
+            }
         }
     }
 
