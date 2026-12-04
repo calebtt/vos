@@ -196,4 +196,63 @@ public class ActuatorTrustCoordinatorTest {
         assertNull("Entering PAUSED must close active turns in OriginGate",
                 coord.originGate().activeTurn("turn-typed-2"));
     }
+
+    @Test
+    public void handlesPublishRaceLockedChannelsNegativeUidNullAdaptersAndCorruptDeferFile() throws Exception {
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audit = new ArrayList<>();
+        OwnerPresence presence = new OwnerPresence(clock::get, audit::add);
+        presence.pinPhysicalPanel(7, "fts_panel");
+        presence.onHumanUnlock();
+
+        // Corrupt DeferQueue file fails closed to empty on startup.
+        File deferFile = new File(tmp.newFolder("defer-corrupt"), "defer_queue.enc");
+        java.nio.file.Files.write(deferFile.toPath(), new byte[] {1, 2, 3, 4});
+        DeferQueue.Sealer failUnseal = new DeferQueue.Sealer() {
+            @Override public byte[] seal(byte[] p) { return p; }
+            @Override public byte[] unseal(byte[] c) throws java.io.IOException {
+                throw new java.io.IOException("corrupt ciphertext");
+            }
+        };
+        DeferQueue defer = new DeferQueue(deferFile, clock::get, audit::add,
+                DeferQueue.DEFAULT_TTL_MS, "boot-7", failUnseal);
+        assertEquals(0, defer.size());
+        assertTrue(audit.stream().anyMatch(m -> "defer.load_failed".equals(m.get("event"))));
+
+        // Simulate publish race: coordinator built with FULL while mode flips to PAUSED before publish.
+        ActuatorTrustCoordinator coord = new ActuatorTrustCoordinator(
+                AgentMode.FULL, presence, defer, () -> true, audit::add,
+                null, null, null, null, TrustedPath.VerifiedEarcon.NOOP);
+        // Post-publish re-sync brings OriginGate into PAUSED cleanly.
+        coord.onModeChanged(AgentMode.PAUSED);
+        assertEquals(OriginGate.AgentMode.PAUSED, coord.originGate().mode());
+        coord.onModeChanged(AgentMode.FULL);
+
+        // Negative sessionUid fails closed.
+        assertNull(coord.registerVoiceTurn("t-neg-v", false, -1, null, null));
+        assertNull(coord.registerTypedTurn("t-neg-t", false, -1));
+        assertNull(coord.registerDirectReplyTurn("t-neg-d", false, -1));
+
+        // Locked TYPED is refused, while locked DIRECT_REPLY registers DIRECT_REPLY_LOCKED.
+        assertNull(coord.registerTypedTurn("t-locked-typed", true, SESSION_UID));
+        OriginGate.Turn directLocked = coord.registerDirectReplyTurn("t-locked-direct", true, SESSION_UID);
+        assertNotNull(directLocked);
+        assertEquals(OriginGate.Origin.DIRECT_REPLY_LOCKED, directLocked.origin());
+
+        // With null TTS/VAD/UI adapters: absent owner defers; present owner fails closed (never dispatches).
+        assertNotNull(coord.registerVoiceTurn("t-absent", false, SESSION_UID, null, null));
+        TrustedPath.Outcome deferred = coord.trustedPath().execute(
+                "t-absent", SESSION_UID, "comms.reply",
+                new JSONObject().put("recipient_name", "Sam").put("body", "hi"),
+                false, false, false, false);
+        assertEquals(TrustedPath.Status.DEFERRED, deferred.status());
+        assertEquals(1, defer.size());
+
+        presence.onTouchEvent(7, "fts_panel", false, "touch");
+        TrustedPath.Outcome failClosed = coord.trustedPath().execute(
+                "t-absent", SESSION_UID, "comms.reply",
+                new JSONObject().put("recipient_name", "Sam").put("body", "hi2"),
+                false, false, false, false);
+        assertEquals(TrustedPath.Status.FAILED, failClosed.status());
+    }
 }

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-04
-- **Related:** #2, #148, #149, #150, #151, #152, #153, #155, #157, #277, #443, ADR-0004
+- **Related:** #2, #148, #149, #150, #151, #152, #153, #155, #157, #277, #443, #444, #445, #446, #447, ADR-0004
 
 ## Context
 
@@ -27,6 +27,6 @@ After Wave 20 landed `M2-CTX-01` redaction in `SharedConversation` (#444) and th
 
 ## Consequences
 
-- **Positive:** Every irreversible act in the actuator now shares one mode-synced `OriginGate`, one sealed `DeferQueue`, and one fail-closed `TrustedPath` router; `M2-CTX-01` works cross-UID end-to-end without leaking OTPs or notification contents into `audit.jsonl`; `M2-UNDO-01` covers all three required settings (volume, DND, brightness); and owners can ask "what did you do today" with atomic tamper-evident chain verification.
+- **Positive:** Every comms act routed through `TrustedPath` (`comms.reply`, `comms.send`) now shares one mode-synced `OriginGate`, one sealed `DeferQueue`, and one fail-closed `TrustedPath` router; `M2-CTX-01` works cross-UID end-to-end without leaking OTPs or notification contents into `audit.jsonl`; `M2-UNDO-01` covers all three required settings (volume, DND, brightness); and owners can ask "what did you do today" with atomic tamper-evident chain verification.
 - **Negative:** Live spoken/typed confirmation UX on hardware still requires binding Android house-voice TTS/VAD and typed confirmation UI adapters to `ActuatorTrustCoordinator` (fails closed until wired on Phone B).
 - **Follow-up:** Bind Android house-voice TTS/VAD, typed confirmation UI, and carrier `SmsManager`/`JobScheduler` adapters (`#443` Phase 2) once Phone B (Pixel 7 `panther`) returns from screen repair.

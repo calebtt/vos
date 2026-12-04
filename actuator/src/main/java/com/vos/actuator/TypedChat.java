@@ -158,7 +158,11 @@ final class TypedChat {
         app.audit().record(line);
         android.app.KeyguardManager km = app.getSystemService(android.app.KeyguardManager.class);
         boolean locked = km == null || km.isKeyguardLocked();
-        app.trustCoordinator().registerTypedTurn(turnId, locked, app.sessionUid());
+        if ("notification".equals(source)) {
+            app.trustCoordinator().registerDirectReplyTurn(turnId, locked, app.sessionUid());
+        } else {
+            app.trustCoordinator().registerTypedTurn(turnId, locked, app.sessionUid());
+        }
         app.indicator().turnOpened(turnId);
         // Keeps the session's network up for the turn (Android cuts a cached app's network within seconds).
         TypedTurnService.hold(app);

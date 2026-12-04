@@ -429,7 +429,6 @@ public final class ModeController {
         audit.accept(line);
 
         // Enforce immediate side effects after durable state commit.
-        hooks.onModeChanged(current, target, source.auditName());
         if (target == AgentMode.QUIET || target == AgentMode.PAUSED) {
             hooks.releaseMicAndStopHotword(target);
         }
@@ -439,6 +438,7 @@ public final class ModeController {
         } else if (current == AgentMode.PAUSED) {
             hooks.releaseHeldInternalTimers();
         }
+        hooks.onModeChanged(current, target, source.auditName());
         return TransitionResult.ok(current, target, "changed");
     }
 

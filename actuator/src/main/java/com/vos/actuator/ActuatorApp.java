@@ -509,8 +509,9 @@ public final class ActuatorApp extends Application {
         if (trustCoordinator == null) {
             String bootId;
             try {
-                bootId = "boot-" + Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT, 0);
-            } catch (RuntimeException e) {
+                int bootCount = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT);
+                bootId = bootCount > 0 ? "boot-" + bootCount : "boot-proc-" + android.os.Process.myPid();
+            } catch (Settings.SettingNotFoundException | RuntimeException e) {
                 bootId = "boot-proc-" + android.os.Process.myPid();
             }
             AesGcmVaultSealer gcm = new AesGcmVaultSealer(ActuatorKeystoreKeys::vaultWrapper);
@@ -554,6 +555,8 @@ public final class ActuatorApp extends Application {
                     TrustedPath.VerifiedEarcon.NOOP);
             tc.attachNotificationReplier(notificationReplier());
             trustCoordinator = tc;
+            // Re-sync after volatile publish so any mode transition during construction is never missed.
+            tc.onModeChanged(modeController.mode());
         }
         return trustCoordinator;
     }
@@ -798,7 +801,6 @@ public final class ActuatorApp extends Application {
                 settingsPlatform = new AndroidSettingsPlatform(this);
             }
             ActuatorTrustCoordinator tc = trustCoordinator();
-            tc.attachNotificationReplier(notificationReplier());
             m2ToolBridge = new M2ToolBridge(
                     modeController,
                     screenControl(),

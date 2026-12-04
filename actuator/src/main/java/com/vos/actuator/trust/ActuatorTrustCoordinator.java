@@ -132,6 +132,20 @@ public final class ActuatorTrustCoordinator {
                 null);
     }
 
+    /** Registers a notification direct-reply turn (supports {@code DIRECT_REPLY_LOCKED} when locked). */
+    public OriginGate.Turn registerDirectReplyTurn(String turnId, boolean locked, int expectedCallerUid) {
+        if (expectedCallerUid < 0) {
+            return null;
+        }
+        return originGate.openOwnerTurnWithId(
+                turnId,
+                OriginGate.TurnChannel.DIRECT_REPLY,
+                locked,
+                expectedCallerUid,
+                locked ? OwnerPresence.SummonSource.PHONE_LOCKED : OwnerPresence.SummonSource.PHONE_UNLOCKED,
+                null);
+    }
+
     /** Closes an active turn in {@link OriginGate} so stale or replayed calls fail closed. */
     public boolean closeTurn(String turnId) {
         return originGate.closeTurn(turnId);

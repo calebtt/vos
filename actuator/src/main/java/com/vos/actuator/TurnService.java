@@ -289,7 +289,6 @@ public final class TurnService extends Service {
             stopTurnService();
             return;
         }
-        turn = new VoiceTurn(this, id, source, tEvent, mic, rawMic, speakerToFile, reason -> MAIN.post(() -> finishIf(id, reason)));
         android.app.KeyguardManager km = app.getSystemService(android.app.KeyguardManager.class);
         boolean locked = km == null || km.isKeyguardLocked();
         app.trustCoordinator().registerVoiceTurn(
@@ -300,6 +299,7 @@ public final class TurnService extends Service {
                         ? com.vos.actuator.trust.OwnerPresence.SummonSource.PHONE_LOCKED
                         : com.vos.actuator.trust.OwnerPresence.SummonSource.PHONE_UNLOCKED,
                 null);
+        turn = new VoiceTurn(this, id, source, tEvent, mic, rawMic, speakerToFile, reason -> MAIN.post(() -> finishIf(id, reason)));
         app.indicator().turnOpened(id); // only this turn's calls and tools show
         // A call that starts during the turn ends it (§3.3: "call starts" goes to RESTORE).
         ((ActuatorApp) getApplication()).audioPlatform().watchCalls(() -> MAIN.post(() -> finishIf(id, "call started")));
