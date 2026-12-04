@@ -26,11 +26,13 @@ run shows as that and not only as unrelated FAIL lines:
                        the session's hold
   recording.txt        the whole of `dumpsys audio`; the checks read its recording log (#333): the
                        EventLogger that RecordingActivityMonitor.dump prints after its
-                       "RecordActivityMonitor dump time:" header, titled "Events log: recording activity
-                       received by AudioService" ("Audio event log: ..." before Android 14), one event per
-                       line up to a blank line. No such log, more than one, a line in it that is not an
-                       event, or a full log that may have dropped events from a leg: that leg's AudioRecord
-                       check fails, never reads as zero recordings.
+                       "RecordActivityMonitor dump time:" header (titled "Events log: recording
+                       activity received by AudioService" on Android 14–16, "Audio event log: ..."
+                       before Android 14) or Android 17's "## RecordActivityMonitor" section
+                       followed by "### Recording Activity", one event per line up to a blank line.
+                       No such log, more than one, a line in it that is not an event, or a full log
+                       that may have dropped events from a leg: that leg's AudioRecord check fails,
+                       never reads as zero recordings.
 """
 import contextlib
 import io
@@ -46,10 +48,13 @@ TYPED_TURNS = 8
 VOICE_START = re.compile(r"capture turnId=|turn opened in session turnId=")
 STAMP = re.compile(r"\d\d-\d\d \d\d:\d\d:\d\d")
 # The audio service's recording log in `dumpsys audio` (#333): RecordingActivityMonitor's EventLogger,
-# its title (the tag has varied by release, hence "recording activity" and anything after it), then
-# its events, oldest first, each "MM-dd HH:mm:ss:SSS " and the event, e.g. a RecordingEvent's
-# "rec start riid:N uid:N session:N src:NAME not silenced pack:NAME".
+# titled "Events log: recording activity..." (Android 14–16), "Audio event log: recording activity..."
+# (pre-Android 14), or Android 17's "## RecordActivityMonitor" followed (after optional blank lines)
+# by "### Recording Activity", then its events, oldest first, each "MM-dd HH:mm:ss:SSS " and the event,
+# e.g. a RecordingEvent's "rec start riid:N uid:N session:N src:NAME not silenced pack:NAME".
 REC_LOG_TITLE = re.compile(r"(?:Events log|Audio event log): recording activity\b.*")
+REC_MONITOR_HEADING_A17 = "## RecordActivityMonitor"
+REC_LOG_TITLE_A17 = "### Recording Activity"
 REC_EVENT = re.compile(r"(\d\d-\d\d \d\d:\d\d:\d\d)[:.]\d{3} (.*)")
 REC_START = re.compile(r"rec (?:start|update) .*")
 REC_LOG_CAPACITY = 50  # the EventLogger keeps the last 50 events; a full one may have dropped older ones
@@ -96,16 +101,41 @@ def parse(lines):
     return out, bad
 
 
+def _recording_log_title_indices(lines):
+    """Indices of recognized RecordingActivityMonitor EventLogger title lines."""
+    titles = []
+    for i, line in enumerate(lines):
+        if REC_LOG_TITLE.fullmatch(line):
+            titles.append(i)
+        elif line == REC_LOG_TITLE_A17:
+            j = i - 1
+            while j >= 0 and not lines[j]:
+                j -= 1
+            if j >= 0 and lines[j] == REC_MONITOR_HEADING_A17:
+                titles.append(i)
+    return titles
+
+
 def recording_log(dump):
     """The recording log in a `dumpsys audio` dump: ([(MM-DD HH:MM:SS, event)], None), oldest first, or
-    (None, why it cannot be read). Its events run from the title to the next blank line or the end."""
+    (None, why it cannot be read). Its events run from the title to the next blank line or the end.
+    If the title is immediately followed by blank line(s) and then recording events, fail closed
+    instead of silently treating the log as empty."""
     lines = [line.strip() for line in dump.splitlines()]
-    titles = [i for i, line in enumerate(lines) if REC_LOG_TITLE.fullmatch(line)]
+    titles = _recording_log_title_indices(lines)
     if len(titles) != 1:
         return None, "missing" if not titles else f"unreadable: {len(titles)} recording logs"
     events = []
-    for line in lines[titles[0] + 1:]:
+    tail = lines[titles[0] + 1:]
+    for idx, line in enumerate(tail):
         if not line:
+            if not events:
+                for after in tail[idx + 1:]:
+                    if not after:
+                        continue
+                    if REC_EVENT.fullmatch(after) and "rec " in after:
+                        return None, "unreadable: blank line between recording log title and events"
+                    break
             break
         m = REC_EVENT.fullmatch(line)
         if not m:  # e.g. a dumpsys timeout cut it short
@@ -482,7 +512,7 @@ def rec_log_edit(fn):
     """fn(events) edits the event lines of the dump's recording log (a list of str), in place."""
     def apply(t):
         lines = t.split("\n")
-        start = next(i for i, line in enumerate(lines) if REC_LOG_TITLE.fullmatch(line)) + 1
+        start = _recording_log_title_indices([line.strip() for line in lines])[0] + 1
         end = next(i for i in range(start, len(lines)) if not lines[i].strip())
         lines[start:end] = fn(lines[start:end])
         return "\n".join(lines)
@@ -508,8 +538,8 @@ def dump_edit(old, new):
 
 
 REC_TITLE = "Events log: recording activity received by AudioService"
-# The section that only the old self-test's fixture had (#333): a dump with this and no recording log.
-FABRICATED_HEADING = "### Recording Activity"
+# An orphan "### Recording Activity" without its Android 17 "## RecordActivityMonitor" parent (#333).
+ORPHAN_A17_HEADING = "### Recording Activity"
 # What a sed range from the monitor's header to the first blank line keeps: no events, and no title.
 MONITOR_ONLY = "RecordActivityMonitor dump time: 12:02:30 PM\nriid 1; active false\n"
 # Variants of the passing run's dump that real devices print: every check must still PASS.
@@ -519,6 +549,8 @@ VARIANTS = [  # (what, how)
     ("the recording log's title with an older tag",
      dump_edit(REC_TITLE, "Audio event log: recording activity as reported through "
                           "AudioSystem.dispatchRecordingConfigChange")),
+    ("Android 17 Markdown headings (## RecordActivityMonitor + ### Recording Activity)",
+     dump_edit(REC_TITLE, "## RecordActivityMonitor\n\n\n### Recording Activity")),
     ("no recording since boot: the log has its title and no event", rec_log_edit(lambda ev: [])),
     ("the recording log ends the dump (no blank line after it)",
      edit("recording.txt", lambda t: t[:t.index("\nAudioDeviceBroker:")])),
@@ -549,8 +581,10 @@ BREAKS = [  # (check id, what is broken, how)
     ("rec_typed", "the actuator recorded, logged by uid with no package name", rec_line("10-31 12:00:20", pack=None)),
     ("rec_typed", "no start time for the typed legs", fact("typed_from", "")),
     ("rec_typed", "dumpsys audio printed nothing", edit("recording.txt", lambda t: "")),
-    ("rec_typed", "the dump has the old self-test's \"### Recording Activity\" heading, not the recording log",
-     dump_edit(REC_TITLE, FABRICATED_HEADING)),
+    ("rec_typed", "orphan \"### Recording Activity\" heading without its \"## RecordActivityMonitor\" parent",
+     dump_edit(REC_TITLE, ORPHAN_A17_HEADING)),
+    ("rec_typed", "Android 17 heading separated from recording events by a blank line",
+     dump_edit(REC_TITLE, "## RecordActivityMonitor\n\n### Recording Activity\n")),
     ("rec_typed", "only the monitor's header and recorders were kept (a sed range to the first blank line)",
      edit("recording.txt", lambda t: MONITOR_ONLY)),
     ("rec_typed", "dumpsys timed out inside the recording log", rec_log_edit(lambda ev: ev[:2] + [DUMPSYS_TIMEOUT])),
@@ -585,8 +619,10 @@ BREAKS = [  # (check id, what is broken, how)
     ("rec_summon", "the recording log is missing", remove("recording.txt")),
     ("rec_summon", "the actuator recorded at the summon", rec_line("10-31 12:01:01")),
     ("rec_summon", "no start time for the summon", fact("summon_from", "12:01")),
-    ("rec_summon", "the dump has the old self-test's \"### Recording Activity\" heading, not the recording log",
-     dump_edit(REC_TITLE, FABRICATED_HEADING)),
+    ("rec_summon", "orphan \"### Recording Activity\" heading without its \"## RecordActivityMonitor\" parent",
+     dump_edit(REC_TITLE, ORPHAN_A17_HEADING)),
+    ("rec_summon", "Android 17 heading separated from recording events by a blank line",
+     dump_edit(REC_TITLE, "## RecordActivityMonitor\n\n### Recording Activity\n")),
     ("rec_summon", "dumpsys timed out inside the recording log", rec_log_edit(lambda ev: ev[:2] + [DUMPSYS_TIMEOUT])),
     ("rec_summon", "the recording log is full from the summon (it may have dropped its events)",
      full_rec_log("10-31 12:01")),

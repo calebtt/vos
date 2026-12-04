@@ -35,7 +35,7 @@ public class ModelPolicyTest {
         ModelPolicy.Entry e = shipped().pick("chat_voice", null, false, x -> true);
         org.json.JSONObject td = e.fields.getJSONObject("turn_detection");
         assertTrue("the values are marked provisional until the Phone B sweep (#247)", td.getBoolean("provisional"));
-        String[][] want = {{"standard", "600", "300"}, {"long", "1200", "300"}, {"extra_long", "2000", "400"}};
+        String[][] want = {{"standard", "600", "300"}, {"long", "1500", "300"}, {"extra_long", "2000", "400"}};
         for (String[] w : want) {
             org.json.JSONObject vad = new org.json.JSONObject(XaiRealtime.sessionUpdate("x", "ara", 16000,
                     new org.json.JSONArray(), TurnDetection.forPatience(e, w[0])))
