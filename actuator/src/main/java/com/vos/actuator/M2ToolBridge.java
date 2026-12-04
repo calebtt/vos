@@ -687,11 +687,32 @@ public final class M2ToolBridge {
                 && enforcedScope != LockedCommandGate.LockedReadScope.COUNT_ONLY;
         NotificationReader.ReadResult r = notificationReader.readNotifications(
                 ctx.turnId(), ctx.deviceLocked(), allowLockedPrivate, filter);
+        if (r.released() == null || r.released().isEmpty()) {
+            return FastTools.Result.of(r.status(),
+                    "active_count", r.activeCount(),
+                    "withheld_locked", r.contentWithheldLocked(),
+                    "framed_data", r.framedData(),
+                    "spoken_text", r.spokenText(),
+                    "detail", r.detail());
+        }
+        // M2-CTX-01 (#277, decision 32/46): hand off actuator-extracted high-risk codes so
+        // SharedConversation redacts them deterministically at task end (never logged to audit).
+        JSONArray releasedArr = new JSONArray();
+        for (com.vos.ipc.HighRiskRedactor.Released rel : r.released()) {
+            try {
+                releasedArr.put(new JSONObject()
+                        .put("text", rel.text())
+                        .put("source_app", rel.sourceApp()));
+            } catch (JSONException e) {
+                throw new IllegalStateException(e);
+            }
+        }
         return FastTools.Result.of(r.status(),
                 "active_count", r.activeCount(),
                 "withheld_locked", r.contentWithheldLocked(),
                 "framed_data", r.framedData(),
                 "spoken_text", r.spokenText(),
+                "released_high_risk", releasedArr,
                 "detail", r.detail());
     }
 
