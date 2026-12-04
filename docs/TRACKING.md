@@ -14,10 +14,11 @@ Work is tracked with GitHub issues, labels, parent/child (sub-issue) links, and 
 - **Day 0** has its own issue (`day-0`) for the pre-M0 cleanup and ordering (§8).
 - Big fork choices get a short ADR entry in `docs/DECISIONS.md`.
 
-## Landed ahead of its milestone (2026-11-10, #338)
+## Landed ahead of its milestone (2026-11-10, #338; updated 2026-12-04)
 
-- **Audit hash chain (M2 scope "Audit v2", #154).** Landed 2026-11-05. `AuditChain` and `JsonlAudit` in `ipc` chain every audit line, in the actuator and in the session, to the line before it (its SHA-256, in `prev`). `AuditVerify` is the host verifier, and `eval/m2/audit-01.sh` is the runner. **M2-AUDIT-01 (#154) stays an M2 test:** its `--device` run passed on the emulator on 2026-11-10 (`eval/README.md`), and its Phone B run is pending. Not landed: the rest of that M2 scope line ("what did you do today", the undo journal), and the parts of M1's audit v1 the code still names as to come (rotation, the owner view, export).
-- **High-risk redactor (M2 scope, part of #276).** Landed 2026-11-05 in the session: `HighRiskRedactor`, and `Conversation.redactHighRisk` for the shared conversation and its summary. Nothing calls it at task end yet. The taint set, the actuator's hand-off of the released strings and the task-record half are M2 work, and M2-CTX-01 (#277) stays in M2.
+- **Audit hash chain, owner summary, and undo journal (M2 scope "Audit v2", #154, #155, #2).** `AuditChain` and `JsonlAudit` in `ipc` chain every audit line to `prev`; `AuditChain.Writer.snapshot(long)` + `AuditSummaryReader` (`audit_today`) deliver "what did you do today" with atomic tamper verification (#446); `UndoJournal` covers volume (`FastTools`), DND (`dnd_set`), and brightness (`screen_brightness`) (#446). Remaining: audit rotation, export, and Phone B hardware runs.
+- **High-risk redactor & cross-UID hand-off (M2-CTX-01, #276, #277).** `SharedConversation.afterTurn` synchronously redacts explicit `released_high_risk` and labeled OTPs before compaction and next-turn seeding (#444); `M2ToolBridge.handleNotificationsRead` forwards actuator-extracted `released_high_risk` while `ToolAuditSanitizer` scrubs sensitive tool payloads from `audit.jsonl` (#447). Remaining: on-device Phone B eval verification.
+- **Unified actuator trust coordinator & Failed-Text Resend v1 core (#148–#153, #157, #348, #443, ADR-0004, ADR-0005).** `ActuatorTrustCoordinator` unifies app-wide `OriginGate`, Keystore-sealed `DeferQueue`, and `TrustedPath` across `M2ToolBridge` (`notifications_reply`), `FailedTextResendManager` (`comms.send`), `ModeController`, `TurnService`, and `TypedChat` (fail-closed until Android TTS/VAD/UI and carrier adapters are bound on Phone B / SIM hardware).
 
 ## M1 tests with legs that need later milestones (2026-11-10, #338)
 

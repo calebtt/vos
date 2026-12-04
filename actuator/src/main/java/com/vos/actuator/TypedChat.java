@@ -156,6 +156,9 @@ final class TypedChat {
         line.put("source", source);
         line.put("chars", t.length());
         app.audit().record(line);
+        android.app.KeyguardManager km = app.getSystemService(android.app.KeyguardManager.class);
+        boolean locked = km == null || km.isKeyguardLocked();
+        app.trustCoordinator().registerTypedTurn(turnId, locked, app.sessionUid());
         app.indicator().turnOpened(turnId);
         // Keeps the session's network up for the turn (Android cuts a cached app's network within seconds).
         TypedTurnService.hold(app);
@@ -393,6 +396,7 @@ final class TypedChat {
         line.put("in_session", how == TypedTurnState.Stop.SESSION);
         app.audit().record(line);
         Log.i(TAG, "typed turn stop turnId=" + turnId + " source=" + source + " t_up=" + android.os.SystemClock.uptimeMillis());
+        app.trustCoordinator().closeTurn(turnId);
         app.indicator().turnEnded(turnId);
         changed();
         if (how == TypedTurnState.Stop.LOCAL || s == null) {
@@ -456,6 +460,7 @@ final class TypedChat {
     /** After {@link #freeSlot}, outside the lock: the rest of {@code turnId}'s end. Main thread. */
     private void ended(String turnId, TypedTurnState.Ended e, PeerLink l) {
         MAIN.removeCallbacksAndMessages(turnId); // this turn's backstop, if it did not end it
+        app.trustCoordinator().closeTurn(turnId);
         app.indicator().turnEnded(turnId);
         TypedTurnService.release();
         if (l != null) {

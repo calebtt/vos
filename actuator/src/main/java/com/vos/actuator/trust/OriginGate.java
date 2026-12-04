@@ -103,6 +103,22 @@ public final class OriginGate {
     }
 
     /**
+     * Synchronizes this gate's mode with the authoritative actuator {@code ModeController} (at
+     * startup from device-protected storage and on every authorized mode transition). Does not emit
+     * a duplicate {@code mode.changed} line because {@code ModeController} owns mode auditing;
+     * closes all active turns immediately when entering {@link AgentMode#PAUSED}.
+     */
+    public synchronized void syncAuthoritativeMode(AgentMode liveMode) {
+        if (liveMode == null || liveMode == mode) {
+            return;
+        }
+        mode = liveMode;
+        if (mode == AgentMode.PAUSED) {
+            closeAllActiveTurnsLocked("mode_paused");
+        }
+    }
+
+    /**
      * Evaluates a mode transition under §5.6 / decision 20:
      * <ul>
      *   <li>Session calls can NEVER directly change the mode; {@code mode.set(QUIET)} from the
@@ -192,6 +208,56 @@ public final class OriginGate {
         // Owner summons pre-empt any in-flight VTB goal (§5.6).
         preemptGoalsLocked();
         return registerTurnLocked(origin, channel, expectedCallerUid, summonSource, summonHeadsetId, "owner");
+    }
+
+    /**
+     * Registers an actuator-minted owner turn carrying an explicit {@code turnId} (e.g., from
+     * {@code AudioPlane.summon} or {@code TypedChat.send}). Refuses blank, already-active, or
+     * previously-closed IDs so a closed turn can never be replayed.
+     */
+    public synchronized Turn openOwnerTurnWithId(
+            String turnId,
+            TurnChannel channel,
+            boolean locked,
+            int expectedCallerUid,
+            OwnerPresence.SummonSource summonSource,
+            String summonHeadsetId) {
+        if (channel != TurnChannel.VOICE && channel != TurnChannel.TYPED && channel != TurnChannel.DIRECT_REPLY) {
+            throw new IllegalArgumentException("not an owner summon channel: " + channel);
+        }
+        if (turnId == null || turnId.isBlank()) {
+            auditTurnRefused("blank_turn_id", channel.name());
+            return null;
+        }
+        if (activeTurns.containsKey(turnId) || closedTurnIds.contains(turnId)) {
+            auditTurnRefused("duplicate_or_closed_turn_id", channel.name());
+            return null;
+        }
+        if (mode == AgentMode.PAUSED) {
+            auditTurnRefused("paused", channel.name());
+            return null;
+        }
+        if (mode == AgentMode.QUIET && channel == TurnChannel.VOICE) {
+            auditTurnRefused("quiet_redirect_to_chat", channel.name());
+            return null;
+        }
+        Origin origin;
+        if (locked) {
+            if (channel == TurnChannel.DIRECT_REPLY) {
+                origin = Origin.DIRECT_REPLY_LOCKED;
+            } else if (channel == TurnChannel.VOICE) {
+                origin = Origin.LOCKED_WAKE;
+            } else {
+                auditTurnRefused("typed_turn_requires_unlock", channel.name());
+                return null;
+            }
+        } else {
+            origin = Origin.OWNER_TURN;
+        }
+        preemptGoalsLocked();
+        Turn turn = new Turn(turnId, origin, channel, expectedCallerUid, summonSource, summonHeadsetId, "owner");
+        activeTurns.put(turnId, turn);
+        return turn;
     }
 
     /** Opens an inbound VTB goal turn ({@code goal:<pkg>:<goalId>}); refused in {@code PAUSED}. */
