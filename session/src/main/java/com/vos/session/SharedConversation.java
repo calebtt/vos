@@ -46,13 +46,18 @@ final class SharedConversation implements ContextKeeper {
                     + "sign[- ]?in|log[- ]?in|auth(?:entication)?\\s+code|security\\s+code|"
                     + "confirmation\\s+code)\\b|"
                     + "(?<!\\b(?:zip|postal|area|promo|error|discount|country|status|http|exit|"
-                    + "color|coupon|referral|invite|access|dress|source|qr|bar)[\\s-])\\bcode\\b)");
+                    + "color|coupon|referral|invite|dress|source|qr|bar)[\\s-])\\bcode\\b)");
     /**
-     * Splits text into isolated sentences/records on newlines, sentence punctuation (periods not
-     * followed by a digit, keeping dotted codes like 482.913 intact), and JSON structural tokens so
-     * an OTP label in one sentence or notification can never bleed into a neighbouring record.
+     * Splits parsed string values into isolated sentences (keeping dotted codes like 482.913 and
+     * quoted/bracketed codes like {@code Your code is "482913"} intact).
      */
-    private static final Pattern SEGMENT_SPLIT_PATTERN = Pattern.compile(
+    private static final Pattern SENTENCE_SPLIT_PATTERN = Pattern.compile(
+            "(?:\\r\\n?|\\n|[!?;]|\\.(?!\\d))");
+    /**
+     * Splits raw/truncated non-JSON tool output on both sentence punctuation and JSON structural
+     * delimiters so an OTP label in one truncated record cannot bleed into a neighbouring record.
+     */
+    private static final Pattern RAW_SEGMENT_SPLIT_PATTERN = Pattern.compile(
             "(?:\\r\\n?|\\n|[!?;\"{}\\[\\]]|\\.(?!\\d))");
 
     private final Conversation conversation;
@@ -243,7 +248,7 @@ final class SharedConversation implements ContextKeeper {
                 // Truncated or non-JSON tool result: fall through to segmented text extraction.
             }
         }
-        extractLabeledOtpCodes(turnId, result, fallbackSource);
+        extractLabeledOtpCodes(turnId, result, fallbackSource, RAW_SEGMENT_SPLIT_PATTERN);
     }
 
     private void extractFromJsonValue(String turnId, Object value, String inheritedSource) {
@@ -280,20 +285,20 @@ final class SharedConversation implements ContextKeeper {
                 extractFromJsonValue(turnId, arr.opt(i), inheritedSource);
             }
         } else if (value instanceof String s) {
-            extractLabeledOtpCodes(turnId, s, inheritedSource);
+            extractLabeledOtpCodes(turnId, s, inheritedSource, SENTENCE_SPLIT_PATTERN);
         }
     }
 
-    private void extractLabeledOtpCodes(String turnId, String text, String sourceApp) {
+    private void extractLabeledOtpCodes(String turnId, String text, String sourceApp, Pattern splitter) {
         if (text == null || text.isEmpty() || !OTP_LABEL_PATTERN.matcher(text).find()) {
             return;
         }
-        for (String segment : SEGMENT_SPLIT_PATTERN.split(text)) {
+        for (String segment : splitter.split(text)) {
             if (segment.isEmpty() || !OTP_LABEL_PATTERN.matcher(segment).find()) {
                 continue;
             }
-            // Run extractOtpCodes on the complete segment first so its phone/card/date/price
-            // filters see complete digit runs (never splitting 555-123-4567 into fake codes).
+            // Run ipc's HighRiskRedactor.extractOtpCodes on the complete segment first so its
+            // phone/card/date/price filters see complete digit runs (never splitting 555-123-4567).
             for (com.vos.ipc.HighRiskRedactor.Released otp
                     : com.vos.ipc.HighRiskRedactor.extractOtpCodes(segment, sourceApp)) {
                 if (hasNearbyOtpLabel(segment, otp.text())) {
@@ -316,7 +321,10 @@ final class SharedConversation implements ContextKeeper {
         while (pos >= 0) {
             int start = Math.max(0, pos - OTP_LABEL_LOOKBEHIND);
             int end = Math.min(segment.length(), pos + rawCode.length() + OTP_LABEL_LOOKAHEAD);
-            if (OTP_LABEL_PATTERN.matcher(segment.substring(start, end)).find()) {
+            if (OTP_LABEL_PATTERN.matcher(segment)
+                    .region(start, end)
+                    .useTransparentBounds(true)
+                    .find()) {
                 return true;
             }
             pos = segment.indexOf(rawCode, pos + 1);

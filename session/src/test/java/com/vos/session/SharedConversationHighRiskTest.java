@@ -255,13 +255,21 @@ public class SharedConversationHighRiskTest {
                 "{\"text\":\"zip code 94043, postal code 10001, area code 650, error code 1234, promo code 2025, status code 4040\"}");
         shared.tool("t1", "notification_read",
                 "{\"app\":\"Instagram\",\"text\":\"Use 739104 to sign in to Instagram\"}");
-        shared.vos("t1", "Zip code 94043, postal code 10001, area code 650, error code 1234, promo code 2025, status code 4040, Instagram 739104.");
+        shared.tool("t1", "notification_read",
+                "{\"app\":\"DoorLock\",\"text\":\"Your access code is 814290\"}");
+        shared.tool("t1", "notification_read",
+                "{\"app\":\"AuthApp\",\"text\":\"Your code is \\\"592817\\\"\"}");
+        shared.vos("t1", "Zip code 94043, postal code 10001, area code 650, error code 1234, promo code 2025, status code 4040, Instagram 739104, access 814290, quoted 592817.");
         shared.afterTurn("t1");
         shared.awaitBackgroundForTest(5_000L);
 
         String seeded = seedAsString(shared.seed());
         assertFalse("sign-in OTP 739104 must be redacted: " + seeded, seeded.contains("739104"));
         assertTrue("placeholder should name Instagram: " + seeded, seeded.contains("a code from Instagram"));
+        assertFalse("access code 814290 must be redacted: " + seeded, seeded.contains("814290"));
+        assertTrue("placeholder should name DoorLock: " + seeded, seeded.contains("a code from DoorLock"));
+        assertFalse("quoted OTP 592817 must be redacted: " + seeded, seeded.contains("592817"));
+        assertTrue("placeholder should name AuthApp: " + seeded, seeded.contains("a code from AuthApp"));
         for (String keep : new String[] {"94043", "10001", "650", "1234", "2025", "4040"}) {
             assertTrue("non-OTP compound code number must NOT be redacted: " + keep + " in " + seeded,
                     seeded.contains(keep));
