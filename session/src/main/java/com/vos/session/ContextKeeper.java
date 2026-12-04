@@ -22,6 +22,14 @@ interface ContextKeeper {
 
     void tool(String turnId, String name, String result);
 
+    /**
+     * Records a high-risk string (such as a one-time code) released during {@code turnId} so
+     * {@link #afterTurn(String)} replaces it with a placeholder across kept items and summary
+     * (decision 46, M2-CTX-01 #277).
+     */
+    default void recordHighRisk(String turnId, String text, String sourceApp) {
+    }
+
     /** VOS's note after a barge-in: the words the owner heard of the cut reply (decision 48). */
     void note(String turnId, String text);
 
