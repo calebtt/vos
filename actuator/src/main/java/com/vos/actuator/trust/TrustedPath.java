@@ -530,7 +530,12 @@ public final class TrustedPath {
         line.put("tier", frozen.tier().name());
         line.put("path", path);
         line.put("presence_leg", finalLeg.name());
-        line.put("announcement_text", frozen.announcementText());
+        boolean redactAnnouncement = frozen.containsSecret()
+                || "comms.send".equalsIgnoreCase(frozen.toolName())
+                || "comms.reply".equalsIgnoreCase(frozen.toolName());
+        if (!redactAnnouncement) {
+            line.put("announcement_text", frozen.announcementText());
+        }
         line.put("announcement_sha256", frozen.announcementSha256());
         line.put("args_sha256", frozen.argsSha256());
         audit.accept(line);

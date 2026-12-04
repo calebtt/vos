@@ -649,6 +649,51 @@ public class TrustedPathTest {
         }
     }
 
+    @Test
+    public void dispatchedAuditOmitsAnnouncementTextForCommsAndSecrets() throws Exception {
+        AtomicLong clock = new AtomicLong(1_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        OwnerPresence presence = unlockedWithPanelTouch(clock, audits);
+        OriginGate origin = new OriginGate(audits::add);
+        DeferQueue defer = new DeferQueue(clock::get, audits::add);
+        TrustedPath tp = new TrustedPath(
+                origin, presence, defer, () -> true, audits::add,
+                (t, m) -> TrustedPath.SpeakOutcome.COMPLETED,
+                new TrustedPath.SpeechInterruptMonitor() {
+                    @Override public boolean isAvailable() { return true; }
+                    @Override public boolean awaitGuardWindowInterrupted(long durationMs) { return false; }
+                },
+                timeoutMs -> true, null,
+                act -> FastTools.Status.VERIFIED,
+                TrustedPath.VerifiedEarcon.NOOP);
+
+        OriginGate.Turn turn = origin.openOwnerTurn(
+                OriginGate.TurnChannel.VOICE, false, SESSION_UID, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
+
+        // 1) comms.reply omits plaintext announcement_text while retaining hashes.
+        assertEquals(TrustedPath.Status.VERIFIED,
+                tp.execute(turn.turnId(), SESSION_UID, "comms.reply",
+                        new JSONObject().put("recipient_name", "Alex").put("body", "SUPER_SECRET_REPLY_445"),
+                        false, false, false, false).status());
+        // 2) containsSecret=true omits plaintext announcement_text while retaining hashes.
+        assertEquals(TrustedPath.Status.VERIFIED,
+                tp.execute(turn.turnId(), SESSION_UID, "ui.type_text",
+                        new JSONObject().put("target", "Vault").put("text", "VAULT_SECRET_999"),
+                        false, false, false, true).status());
+
+        List<Map<String, Object>> dispatched = audits.stream()
+                .filter(m -> "trusted_path.dispatched".equals(m.get("event")))
+                .toList();
+        assertEquals(2, dispatched.size());
+        for (Map<String, Object> line : dispatched) {
+            assertFalse("announcement_text must be omitted: " + line, line.containsKey("announcement_text"));
+            assertTrue("announcement_sha256 must be present", line.containsKey("announcement_sha256"));
+            assertTrue("args_sha256 must be present", line.containsKey("args_sha256"));
+            assertFalse(line.toString().contains("SUPER_SECRET_REPLY_445"));
+            assertFalse(line.toString().contains("VAULT_SECRET_999"));
+        }
+    }
+
     private static OwnerPresence unlockedWithPanelTouch(AtomicLong clock, List<Map<String, Object>> audits) {
         OwnerPresence p = new OwnerPresence(clock::get, audits::add);
         p.pinPhysicalPanel(5, "fts_panel");

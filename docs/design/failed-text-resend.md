@@ -67,9 +67,10 @@ path.
   earlier (`schedule:<id>`) only defers irreversible acts. When the network returns, the job
   therefore *raises* the send to the trusted path and does not send by itself:
   - **Step 2, announcement from the args.** "Sending to Alex, mobile ending 4421: 'running ten
-    minutes late'. Say stop to cancel." The announcement, its SHA-256 and the hash of the dispatched
-    args go into the audit. The args must match the approved resend record (recipient and body
-    hash), or the act is refused.
+    minutes late'. Say stop to cancel." The announcement SHA-256 and the hash of the dispatched
+    args go into the audit (plaintext `announcement_text` is omitted for `comms.send` / `comms.reply`
+    so message bodies and full numbers never land in audit logs). The args must match the approved
+    resend record (recipient and body hash), or the act is refused.
   - **Step 3, house voice** (or the text card in Quiet or a typed turn, with its 5 s countdown).
   - **Step 4, guard window.** Any speech, a Cancel tap or a typed character cancels.
   - **Step 5, presence** (§5.7). If the owner is not present, the act is `DEFERRED`, queued, and
