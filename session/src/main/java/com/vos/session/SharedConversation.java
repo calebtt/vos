@@ -2,6 +2,7 @@ package com.vos.session;
 
 import android.util.Log;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -11,7 +12,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -36,13 +36,24 @@ final class SharedConversation implements ContextKeeper {
     private static final int MAX_CLOSED_TURNS = 256;
     private static final int OTP_LABEL_LOOKBEHIND = 48;
     private static final int OTP_LABEL_LOOKAHEAD = 24;
-    /** Explicit OTP / verification-code label words required before auto-extracting numeric codes. */
+    /**
+     * Explicit OTP / verification-code label words required before auto-extracting numeric codes.
+     * Excludes common non-OTP compound labels (zip/postal/area/promo/error/discount/country/status
+     * code, etc.) so ordinary numbers in maps, weather, or error replies are never falsely redacted.
+     */
     private static final Pattern OTP_LABEL_PATTERN = Pattern.compile(
-            "(?i)\\b(?:otp|passcode|pin|verification|verify|one[- ]time|2fa|two[- ]factor|"
-                    + "auth(?:entication)?\\s+code|security\\s+code|login\\s+code|sign[- ]in\\s+code|"
-                    + "confirmation\\s+code|code)\\b");
-    /** Candidate numeric/hyphenated/spaced 4–8 digit token for local context window matching. */
-    private static final Pattern CODE_SPAN_PATTERN = Pattern.compile("\\b\\d(?:[\\s-]?\\d){3,7}\\b");
+            "(?i)(?:\\b(?:otp|passcode|pin|verification|verify|one[- ]time|2fa|two[- ]factor|"
+                    + "sign[- ]?in|log[- ]?in|auth(?:entication)?\\s+code|security\\s+code|"
+                    + "confirmation\\s+code)\\b|"
+                    + "(?<!\\b(?:zip|postal|area|promo|error|discount|country|status|http|exit|"
+                    + "color|coupon|referral|invite|access|dress|source|qr|bar)[\\s-])\\bcode\\b)");
+    /**
+     * Splits text into isolated sentences/records on newlines, sentence punctuation (periods not
+     * followed by a digit, keeping dotted codes like 482.913 intact), and JSON structural tokens so
+     * an OTP label in one sentence or notification can never bleed into a neighbouring record.
+     */
+    private static final Pattern SEGMENT_SPLIT_PATTERN = Pattern.compile(
+            "(?:\\r\\n?|\\n|[!?;\"{}\\[\\]]|\\.(?!\\d))");
 
     private final Conversation conversation;
     private final Supplier<ContextBudget> budget;
@@ -216,58 +227,101 @@ final class SharedConversation implements ContextKeeper {
             return;
         }
         String fallbackSource = toolName == null ? "" : toolName;
-        String detectedSource = fallbackSource;
         String trimmed = result.trim();
         if (trimmed.startsWith("{")) {
             try {
-                JSONObject obj = new JSONObject(trimmed);
-                String src = firstNonBlank(
-                        obj.optString("source_app", ""),
-                        obj.optString("app", ""),
-                        obj.optString("package", ""));
-                if (!src.isEmpty()) {
-                    detectedSource = src;
-                }
-                JSONArray explicit = obj.optJSONArray("released_high_risk");
-                if (explicit != null) {
-                    for (int i = 0; i < explicit.length(); i++) {
-                        Object item = explicit.opt(i);
-                        if (item instanceof JSONObject jo) {
-                            String t = jo.optString("text", "");
-                            String s = firstNonBlank(jo.optString("source_app", ""), detectedSource);
-                            recordHighRisk(turnId, t, s);
-                        } else if (item instanceof String s) {
-                            recordHighRisk(turnId, s, detectedSource);
-                        }
-                    }
-                }
+                extractFromJsonValue(turnId, new JSONObject(trimmed), fallbackSource);
+                return;
             } catch (JSONException ignored) {
-                // Non-JSON or truncated tool result: fall through to labeled OTP extraction below.
+                // Truncated or non-JSON tool result: fall through to segmented text extraction.
+            }
+        } else if (trimmed.startsWith("[")) {
+            try {
+                extractFromJsonValue(turnId, new JSONArray(trimmed), fallbackSource);
+                return;
+            } catch (JSONException ignored) {
+                // Truncated or non-JSON tool result: fall through to segmented text extraction.
             }
         }
-        // Only auto-extract numeric OTPs that appear near an explicit OTP/code label word so
-        // ordinary numbers (years, step counts, order IDs, flight numbers, street addresses) are
-        // never falsely redacted across the conversation.
-        extractLabeledOtpCodes(turnId, result, detectedSource);
+        extractLabeledOtpCodes(turnId, result, fallbackSource);
+    }
+
+    private void extractFromJsonValue(String turnId, Object value, String inheritedSource) {
+        if (value instanceof JSONObject obj) {
+            String localSource = firstNonBlank(
+                    obj.optString("source_app", ""),
+                    obj.optString("app", ""),
+                    obj.optString("package", ""),
+                    inheritedSource);
+            JSONArray explicit = obj.optJSONArray("released_high_risk");
+            if (explicit != null) {
+                for (int i = 0; i < explicit.length(); i++) {
+                    Object item = explicit.opt(i);
+                    if (item instanceof JSONObject jo) {
+                        String t = jo.optString("text", "");
+                        String s = firstNonBlank(jo.optString("source_app", ""), localSource);
+                        recordHighRisk(turnId, t, s);
+                    } else if (item instanceof String s) {
+                        recordHighRisk(turnId, s, localSource);
+                    }
+                }
+            }
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                if ("source_app".equals(k) || "app".equals(k) || "package".equals(k)
+                        || "released_high_risk".equals(k)) {
+                    continue;
+                }
+                extractFromJsonValue(turnId, obj.opt(k), localSource);
+            }
+        } else if (value instanceof JSONArray arr) {
+            for (int i = 0; i < arr.length(); i++) {
+                extractFromJsonValue(turnId, arr.opt(i), inheritedSource);
+            }
+        } else if (value instanceof String s) {
+            extractLabeledOtpCodes(turnId, s, inheritedSource);
+        }
     }
 
     private void extractLabeledOtpCodes(String turnId, String text, String sourceApp) {
-        if (!OTP_LABEL_PATTERN.matcher(text).find()) {
+        if (text == null || text.isEmpty() || !OTP_LABEL_PATTERN.matcher(text).find()) {
             return;
         }
-        Matcher m = CODE_SPAN_PATTERN.matcher(text);
-        while (m.find()) {
-            int start = Math.max(0, m.start() - OTP_LABEL_LOOKBEHIND);
-            int end = Math.min(text.length(), m.end() + OTP_LABEL_LOOKAHEAD);
-            String window = text.substring(start, end);
-            if (!OTP_LABEL_PATTERN.matcher(window).find()) {
+        for (String segment : SEGMENT_SPLIT_PATTERN.split(text)) {
+            if (segment.isEmpty() || !OTP_LABEL_PATTERN.matcher(segment).find()) {
                 continue;
             }
+            // Run extractOtpCodes on the complete segment first so its phone/card/date/price
+            // filters see complete digit runs (never splitting 555-123-4567 into fake codes).
             for (com.vos.ipc.HighRiskRedactor.Released otp
-                    : com.vos.ipc.HighRiskRedactor.extractOtpCodes(m.group(), sourceApp)) {
-                recordHighRisk(turnId, otp.text(), otp.sourceApp());
+                    : com.vos.ipc.HighRiskRedactor.extractOtpCodes(segment, sourceApp)) {
+                if (hasNearbyOtpLabel(segment, otp.text())) {
+                    recordHighRisk(turnId, otp.text(), otp.sourceApp());
+                }
             }
         }
+    }
+
+    private static boolean hasNearbyOtpLabel(String segment, String rawCode) {
+        if (rawCode == null || rawCode.isEmpty()) {
+            return false;
+        }
+        int pos = segment.indexOf(rawCode);
+        if (pos < 0) {
+            // Code was matched after NFKC/format-char preprocessing (e.g. fullwidth digits or
+            // zero-width spaces); segment itself already matched OTP_LABEL_PATTERN.
+            return true;
+        }
+        while (pos >= 0) {
+            int start = Math.max(0, pos - OTP_LABEL_LOOKBEHIND);
+            int end = Math.min(segment.length(), pos + rawCode.length() + OTP_LABEL_LOOKAHEAD);
+            if (OTP_LABEL_PATTERN.matcher(segment.substring(start, end)).find()) {
+                return true;
+            }
+            pos = segment.indexOf(rawCode, pos + 1);
+        }
+        return false;
     }
 
     private static String firstNonBlank(String... values) {

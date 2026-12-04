@@ -187,6 +187,87 @@ public class SharedConversationHighRiskTest {
                 audit.stream().noneMatch(m -> "high_risk_redact".equals(m.get("event"))));
     }
 
+    @Test
+    public void otpFollowedByPhoneNumberRedactsOnlyOtpAndPreservesPhoneNumber() throws Exception {
+        File dir = tmp.newFolder("conv-phone");
+        List<Map<String, Object>> audit = new ArrayList<>();
+        Conversation conv = new Conversation(dir, audit::add);
+        SharedConversation shared = new SharedConversation(
+                conv,
+                () -> new ContextBudget(4000),
+                () -> null);
+
+        assertNull(shared.beforeTurn("t1"));
+        shared.owner("t1", "Read my login message.");
+        shared.tool("t1", "notification_read",
+                "{\"source_app\":\"Messages\",\"text\":\"Your verification code is 482913. Questions? Call 555-123-4567\"}");
+        shared.tool("t1", "notification_read",
+                "{\"source_app\":\"BankApp\",\"text\":\"Your verification code is 604219 or call 555-987-6543\"}");
+        shared.vos("t1", "Code 482913 (help 555-123-4567) and 604219 (help 555-987-6543).");
+        shared.afterTurn("t1");
+        shared.awaitBackgroundForTest(5_000L);
+
+        String seeded = seedAsString(shared.seed());
+        assertFalse("OTP 482913 must be redacted: " + seeded, seeded.contains("482913"));
+        assertFalse("OTP 604219 must be redacted: " + seeded, seeded.contains("604219"));
+        assertTrue("phone 555-123-4567 must NOT be redacted: " + seeded, seeded.contains("555-123-4567"));
+        assertTrue("phone 555-987-6543 must NOT be redacted: " + seeded, seeded.contains("555-987-6543"));
+    }
+
+    @Test
+    public void multiNotificationArrayDoesNotBleedOtpLabelIntoNeighbouringOrderNumber() throws Exception {
+        File dir = tmp.newFolder("conv-array");
+        List<Map<String, Object>> audit = new ArrayList<>();
+        Conversation conv = new Conversation(dir, audit::add);
+        SharedConversation shared = new SharedConversation(
+                conv,
+                () -> new ContextBudget(4000),
+                () -> null);
+
+        assertNull(shared.beforeTurn("t1"));
+        shared.owner("t1", "Read my notifications.");
+        shared.tool("t1", "notification_read",
+                "[{\"app\":\"Messages\",\"text\":\"Your code is 482913\"},{\"app\":\"Amazon\",\"text\":\"Order 55821 shipped\"}]");
+        shared.vos("t1", "Messages code is 482913, and Amazon order 55821 shipped.");
+        shared.afterTurn("t1");
+        shared.awaitBackgroundForTest(5_000L);
+
+        String seeded = seedAsString(shared.seed());
+        assertFalse("OTP 482913 must be redacted: " + seeded, seeded.contains("482913"));
+        assertTrue("placeholder should name Messages: " + seeded, seeded.contains("a code from Messages"));
+        assertTrue("neighbouring notification order 55821 must NOT be redacted: " + seeded,
+                seeded.contains("55821"));
+    }
+
+    @Test
+    public void nonOtpCodeCompoundsAreNotRedactedAndSignInOtpIsRedacted() throws Exception {
+        File dir = tmp.newFolder("conv-compounds");
+        List<Map<String, Object>> audit = new ArrayList<>();
+        Conversation conv = new Conversation(dir, audit::add);
+        SharedConversation shared = new SharedConversation(
+                conv,
+                () -> new ContextBudget(4000),
+                () -> null);
+
+        assertNull(shared.beforeTurn("t1"));
+        shared.owner("t1", "Check my zip code, error code, and Instagram login.");
+        shared.tool("t1", "maps_search",
+                "{\"text\":\"zip code 94043, postal code 10001, area code 650, error code 1234, promo code 2025, status code 4040\"}");
+        shared.tool("t1", "notification_read",
+                "{\"app\":\"Instagram\",\"text\":\"Use 739104 to sign in to Instagram\"}");
+        shared.vos("t1", "Zip code 94043, postal code 10001, area code 650, error code 1234, promo code 2025, status code 4040, Instagram 739104.");
+        shared.afterTurn("t1");
+        shared.awaitBackgroundForTest(5_000L);
+
+        String seeded = seedAsString(shared.seed());
+        assertFalse("sign-in OTP 739104 must be redacted: " + seeded, seeded.contains("739104"));
+        assertTrue("placeholder should name Instagram: " + seeded, seeded.contains("a code from Instagram"));
+        for (String keep : new String[] {"94043", "10001", "650", "1234", "2025", "4040"}) {
+            assertTrue("non-OTP compound code number must NOT be redacted: " + keep + " in " + seeded,
+                    seeded.contains(keep));
+        }
+    }
+
     private static String seedAsString(List<JSONObject> seed) {
         StringBuilder sb = new StringBuilder();
         for (JSONObject obj : seed) {
