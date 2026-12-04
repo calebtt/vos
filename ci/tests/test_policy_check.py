@@ -757,6 +757,34 @@ class AdrValidation(unittest.TestCase):
             fails = pc.check_adrs(tmp)
             self.assertTrue(any("nonexistent Superseded-by ADR-0099" in f for f in fails), fails)
 
+    def test_stray_files_title_drift_bad_date_and_unexpected_superseded_by_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adr_dir = self._make_valid_adr_tree(tmp)
+            # Unexpected subdirectory and uppercase .MD file must fail.
+            (adr_dir / "nested").mkdir()
+            (adr_dir / "0002-bad.MD").write_text("# ADR-0002: Bad\n", encoding="utf-8")
+            # Bad calendar date, title mismatch in README, and Superseded-by on Accepted ADR.
+            (adr_dir / "0001-first-decision.md").write_text(
+                "# ADR-0001: First Decision\n\n"
+                "- **Status:** Accepted\n"
+                "- **Date:** 2026-02-30\n"
+                "- **Superseded-by:** ADR-0002\n\n"
+                "## Context\nCtx.\n\n## Decision\nDec.\n\n## Consequences\nCons.\n",
+                encoding="utf-8",
+            )
+            (adr_dir / "README.md").write_text(
+                "| ADR-0001 | Wrong Title | Accepted | 2026-02-30 | [0001-first-decision.md](0001-first-decision.md) |\n"
+                "| ADR-0009 | Stale Row | Accepted | 2026-12-04 | [0009-stale.md](0009-stale.md) |\n",
+                encoding="utf-8",
+            )
+            fails = pc.check_adrs(tmp)
+            self.assertTrue(any("unexpected non-file entry 'nested'" in f for f in fails), fails)
+            self.assertTrue(any("0002-bad.MD does not match" in f for f in fails), fails)
+            self.assertTrue(any("invalid calendar date '2026-02-30'" in f for f in fails), fails)
+            self.assertTrue(any("has Superseded-by but Status is 'Accepted'" in f for f in fails), fails)
+            self.assertTrue(any("has Title 'Wrong Title'" in f for f in fails), fails)
+            self.assertTrue(any("stale entry ADR-0009" in f for f in fails), fails)
+
 
 class RetiredNames(unittest.TestCase):
     def setUp(self):

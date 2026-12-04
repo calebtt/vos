@@ -21,7 +21,7 @@ Continuing to tune vendor `server_vad` silence timers on synthetic TTS has reach
 ## Decision
 
 1. **Update `long` patience default to `1500 ms` while keeping `"provisional": true`:**
-   - Set `turn_detection.long.silence_duration_ms` from `1200` to `1500` in `session/src/main/res/raw/model_policy.json` (keeping `standard` at `600 / 300 ms` and `extra_long` at `2000 / 400 ms`).
+   - Set `turn_detection.long.silence_duration_ms` from `1200` to `1500` in `session/src/main/res/raw/model_policy.json` (keeping `standard` at `600 / 300 ms` and `extra_long` at `2000 / 400 ms`). Implemented in companion PR #442.
    - Retain `"provisional": true` because the 2026-12-04 sweep was a single-pass synthetic cabinet run rather than a full Phone B real-speech sweep.
 2. **Stop further silence-timer tuning sweeps in M1:**
    - Do not run additional synthetic silence-length sweeps, and do not run the unapproved paid Android 16 emulator turn-detection sweep.
@@ -36,4 +36,4 @@ Continuing to tune vendor `server_vad` silence timers on synthetic TTS has reach
 
 - **Positive:** Eliminates the observed 1.5 s pause cut-off on `long`, halts low-leverage paid API spend on vendor VAD timers, and focuses implementation capacity on VOS-unique phone control and security capabilities.
 - **Negative:** Cold-start AEC convergence (#265) remains an open observation until an open-room rerun; `model_policy.json` turn-detection values stay marked provisional until real-speech confirmation.
-- **Follow-up:** Apply the `1200 -> 1500 ms` change in `model_policy.json` + `ModelPolicyTest.java`, and update issues #82, #247, and #265.
+- **Follow-up:** Merge companion PR #442 (`1200 -> 1500 ms` in `model_policy.json` + `ModelPolicyTest.java`), and update issues #82, #247, and #265.

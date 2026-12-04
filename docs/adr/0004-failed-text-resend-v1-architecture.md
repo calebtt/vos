@@ -18,7 +18,9 @@ Resolve all eight open questions for **v1** with security-first, zero-new-depend
 2. **Scope:**
    - **Resendable in v1:** SMS (including multipart SMS via `SmsManager.divideMessage` / `sendMultipartTextMessage`) backed by either VOS's own `sentIntent` send record or a verified `Telephony.Sms` provider row.
    - **Notify-only in v1:** RCS, third-party messaging apps (Signal/WhatsApp/etc.), and MMS attachments. When only a "Not sent" notification is observed without a matching SMS provider row, VOS may inform the owner that the app reported a failure, but MUST NOT offer or execute a resend (notification text is untrusted input under P4 / M2-INJ-01 and must never become `comms.send` arguments).
-3. **Default SMS role:** **Observe-only in v1.** VOS does NOT claim `ROLE_SMS`. Claiming the default SMS role on a pre-1.0 phone would make VOS responsible for all incoming/outgoing carrier SMS/MMS, spam filtering, and backups. Mitigate the small cross-app retry race using §5's two-point dedupe check (before announcing and immediately before dispatch).
+3. **Default SMS role & restricted SMS permissions:** **Observe-only in v1** (VOS does NOT claim `ROLE_SMS`, avoiding carrier/backup/spam ownership on a pre-1.0 phone and mitigating the cross-app retry race via §5's two-point dedupe check).
+   - Real carrier detection and resend require Android hard-restricted `READ_SMS` + `SEND_SMS` permissions: on **Tier P**, these are pre-granted via `/product/etc/default-permissions/vos.xml` (`TARGET-PLAN.md` §4.4); on **Tier S dev installs**, `adb install` allowlists restricted permissions; on **ordinary Tier S sideloads** without those grants, the feature degrades cleanly to notify-only.
+   - Phase 1 implementation (core state machine, durable store, dedupe engine, TrustedPath/Audit integration, and fixture `comms.send` sink) adds **zero** manifest permissions to `actuator` (keeping Tier S release at 7 permissions). Adding `READ_SMS` + `SEND_SMS` for real carrier SMS is deferred to the carrier-wiring PR (`device: sim_phone`, `delayed: until_8a`) and will update the actuator permission allowlist and README counts explicitly.
 4. **Dispatch timing (owner presence):** **DEFERRED until next owner-present turn after service returns.** Preserves §5.5 step 5 and §5.6: a scheduled job (`schedule:<id>`) never dispatches an irreversible `comms.send` unattended in the owner's pocket. Any future unattended pre-authorized resend requires a dedicated superseding ADR.
 5. **Queued/outbox hold-off:** `2 minutes` with no cellular service (or explicit `MESSAGE_TYPE_FAILED` immediately) before offering a resend for a `QUEUED` / `OUTBOX` row, avoiding races with the default app's own immediate retries.
 6. **Proactive ask behavior:**
@@ -27,11 +29,11 @@ Resolve all eight open questions for **v1** with security-first, zero-new-depend
 7. **Original failed provider row:** **Leave untouched.** VOS does not delete or mutate another app's SMS provider rows after a successful resend.
 8. **Implementation constraints:**
    - Use platform APIs only (`JobScheduler` with persistence, `TelephonyCallback` for cellular service-state fast path, `ContentObserver` on `Telephony.Sms`, `SmsManager`) — **zero external Gradle dependencies** in `:actuator`.
-   - Fail closed on `AuditFile.writable()`: if the intent audit line cannot be written, neither job arming nor resend dispatch executes.
+   - Fail closed on `JsonlAudit.writable()`: if the intent audit line cannot be written, neither job arming nor resend dispatch executes.
    - All automated tests (JVM, emulator, and Phone B) use a fixture `comms.send` sink; real carrier SMS stays `device: sim_phone` (`delayed: until_8a`).
 
 ## Consequences
 
-- **Positive:** Unblocks immediate M2 implementation of a tangible, high-trust VOS feature without expanding `:actuator` dependencies, taking `ROLE_SMS`, or weakening §5.5–§5.7 security invariants.
-- **Negative:** Leaves a narrow sub-second duplicate-send window if another SMS app retries between VOS's final pre-dispatch provider read and `SmsManager` dispatch; resends wait until the owner is present after reconnect rather than firing silently in the background.
+- **Positive:** Unblocks immediate Phase 1 M2 core/fixture-sink implementation without expanding `:actuator` dependencies, taking `ROLE_SMS`, changing Tier S's 7 release permissions yet, or weakening §5.5–§5.7 security invariants.
+- **Negative:** Leaves a narrow sub-second duplicate-send window if another SMS app retries between VOS's final pre-dispatch provider read and `SmsManager` dispatch; resends wait until the owner is present after reconnect; ordinary Tier S sideloads without restricted SMS grants are notify-only; later carrier SMS wiring will increase `actuator`'s release permission count by 2 (`READ_SMS`, `SEND_SMS`).
 - **Follow-up:** Open an M2 implementation issue linked to #348 and #148, and implement the actuator-side `FailedTextResendManager` + `ResendStore` + `ResendJobScheduler` + fixture-sink test suite.

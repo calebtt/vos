@@ -13,14 +13,14 @@
 - `M1-TASKLOG-01` (#73): Inbound VTB task and masked screen frames require M3/M5.
 - `M1-TEAM-02` (#146): Concurrent Planner/Vision/Operator load requires M2–M4.
 
-Meanwhile, M1's original provisional target date passed while Phone B (`panther`) has been out for screen repair, GitHub holds 199 open issues (111 already implemented at JVM level), and report-only turn-taking items (#80, #82, #265) still appear to block M1 closure even after ADR-0002 pivoted focus to M2 phone control and trust.
+Meanwhile, M1's original provisional target date passed while Phone B (`panther`) has been out for screen repair. As of 2026-12-04, GitHub holds 199 open issues (111 labeled `status:implemented-jvm`), and report-only turn-taking items (#80, #82, #265) still appear to block M1 closure even after ADR-0002 pivoted focus to M2 phone control and trust.
 
 ## Decision
 
-1. **Split M1 exit criteria cleanly into M1a (shipped Tier S core) and deferred legs:**
-   - **M1a (Tier S voice + tools + auth + audit + typed chat + indicator + context budget + egress):** Core end-to-end Tier S functionality verified on emulator and hardware (`auth-01`, `aud-02`, `turn-pipes`, `voice-roundtrip`, `fast-tools`, `key-01`, `model-02`, `chat`, `indicator`, `context-budget`).
-   - **Deferred cross-milestone legs:** Explicitly track the 5 `docs/TRACKING.md` legs under the milestones that own their dependencies (Quiet/Paused & presence vetoes -> M2; `ui_step`/escalation & frame redaction -> M3; inbound VTB task -> M5) so they no longer falsely block M1.
-   - **Report-only turn-taking (#80, #82, #265):** Explicitly non-blocking for M1 exit per ADR-0002.
+1. **Split M1 exit criteria cleanly into M1a and M1b:**
+   - **M1a (Tier S core):** Core Tier S voice, Binder auth, hash-chained audit, fast tools, typed chat, indicator, context budget, and egress (`auth-01`, `aud-02`, `turn-pipes`, `voice-roundtrip`, `fast-tools`, `key-01`, `model-02`, `chat`, `indicator`, `context-budget`). Evidence is tracked honestly by tier: keyless suites passed as emulator pre-checks (API 35/36), `turn-pipes`/`voice-roundtrip`/`fast-tools`/`chat` passed as non-destructive stock Android 17 Pixel 8a pre-checks (2026-12-04, not GrapheneOS acceptance), earlier partial runs passed on Phone B (#308, 2026-11-02), and full GrapheneOS Phone B acceptance (`M1-NOGOOG-01`) remains pending Phone B's return.
+   - **M1b (deferred cross-milestone legs):** Move the five blocked legs from `docs/TRACKING.md` out of M1a exit and track them under the milestones that own their dependencies (Quiet/Paused & presence vetoes -> M2; `ui_step`/escalation & frame redaction -> M3; inbound VTB task -> M5).
+   - **Report-only turn-taking (#80, #82, #265):** Explicitly non-blocking for M1a exit per ADR-0002.
 2. **Reconcile `#259` (Assistant Role):**
    - Honor the owner's 2026-10-21 waiver of manual Settings-tap / long-press / gesture-navigation legs (mechanical checks already passed on Phone B via `assistant.sh`).
    - Keep only leg (d) — VOS operating cleanly through the QS tile and typed chat when it does *not* hold `ROLE_ASSISTANT` — as the remaining check to close `#259`.
@@ -33,6 +33,6 @@ Meanwhile, M1's original provisional target date passed while Phone B (`panther`
 
 ## Consequences
 
-- **Positive:** Restores an honest, achievable M1 exit bar; removes phantom blockers caused by M2/M3/M5 dependencies; aligns GitHub tracking with actual codebase state.
-- **Negative:** Deferred legs must remain explicitly tracked in M2/M3/M5 so no coverage is silently dropped.
+- **Positive:** Restores an honest, achievable M1a exit bar without misclassifying stock-OS or emulator pre-checks as GrapheneOS acceptance; removes phantom blockers caused by M2/M3/M5 dependencies.
+- **Negative:** M1b deferred legs must remain explicitly tracked in M2/M3/M5 so no coverage is silently dropped.
 - **Follow-up:** Update `docs/DEVICES.md` (recording stock Android 17 sideload testing separately from GrapheneOS Phone A/B targets) and perform the GitHub issue hygiene pass.
