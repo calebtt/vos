@@ -289,8 +289,18 @@ public final class TurnService extends Service {
             stopTurnService();
             return;
         }
+        android.app.KeyguardManager km = app.getSystemService(android.app.KeyguardManager.class);
+        boolean locked = km == null || km.isKeyguardLocked();
+        app.trustCoordinator().registerVoiceTurn(
+                id,
+                locked,
+                app.sessionUid(),
+                locked
+                        ? com.vos.actuator.trust.OwnerPresence.SummonSource.PHONE_LOCKED
+                        : com.vos.actuator.trust.OwnerPresence.SummonSource.PHONE_UNLOCKED,
+                null);
         turn = new VoiceTurn(this, id, source, tEvent, mic, rawMic, speakerToFile, reason -> MAIN.post(() -> finishIf(id, reason)));
-        ((ActuatorApp) getApplication()).indicator().turnOpened(id); // only this turn's calls and tools show
+        app.indicator().turnOpened(id); // only this turn's calls and tools show
         // A call that starts during the turn ends it (§3.3: "call starts" goes to RESTORE).
         ((ActuatorApp) getApplication()).audioPlatform().watchCalls(() -> MAIN.post(() -> finishIf(id, "call started")));
         try {
@@ -318,6 +328,7 @@ public final class TurnService extends Service {
         MAIN.removeCallbacks(cap);
         ActuatorApp app = (ActuatorApp) getApplication();
         if (t != null) {
+            app.trustCoordinator().closeTurn(t.turnId);
             // M1-TEAM-02: every active actuator role stops now, before the turn's I/O closes. Never throws.
             ActuatorTeamRuntime.shared(app).cancelTurn(t.turnId, reason);
             app.indicator().turnEnded(t.turnId); // stop clears both states (Shell Contract row 13)

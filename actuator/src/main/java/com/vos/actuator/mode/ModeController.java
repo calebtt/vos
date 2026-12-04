@@ -70,6 +70,12 @@ public final class ModeController {
         /** Show a non-binding Quiet suggestion notification (never changes mode automatically). */
         void notifyQuietSuggestion(QuietSuggestionReason reason, String detail);
 
+        /**
+         * Notified synchronously after an authorized mode transition is durably committed, so
+         * actuator trust gates (e.g., {@code OriginGate}) stay in lockstep with the live mode.
+         */
+        default void onModeChanged(AgentMode from, AgentMode to, String sourceAuditName) { }
+
         Hooks NOOP = new Hooks() {
             @Override public void releaseMicAndStopHotword(AgentMode newMode) { }
             @Override public void abortActiveWorkForPause(String sourceAuditName) { }
@@ -155,6 +161,15 @@ public final class ModeController {
 
     public synchronized AgentMode mode() {
         return mode;
+    }
+
+    /**
+     * Atomically delivers the current authoritative mode to {@code consumer} while holding this
+     * controller's monitor so concurrent transitions cannot interleave or overwrite a newer mode
+     * with a stale read.
+     */
+    public synchronized void syncCurrentModeTo(Consumer<AgentMode> consumer) {
+        Objects.requireNonNull(consumer, "consumer").accept(mode);
     }
 
     public synchronized boolean isFull() {
@@ -432,6 +447,7 @@ public final class ModeController {
         } else if (current == AgentMode.PAUSED) {
             hooks.releaseHeldInternalTimers();
         }
+        hooks.onModeChanged(current, target, source.auditName());
         return TransitionResult.ok(current, target, "changed");
     }
 

@@ -28,7 +28,10 @@ import com.vos.actuator.sessionguard.UnlockPresenceLease;
 import com.vos.actuator.teach.SkillLibrary;
 import com.vos.actuator.timer.TimerScheduler;
 import com.vos.actuator.tools.Scratchpad;
+import com.vos.actuator.trust.ActuatorTrustCoordinator;
+import com.vos.actuator.trust.DeferQueue;
 import com.vos.actuator.trust.OwnerPresence;
+import com.vos.actuator.trust.TrustedPath;
 import com.vos.actuator.ui.AppMemory;
 import com.vos.actuator.ui.ScreenSettler;
 import com.vos.actuator.ui.UiAgentBridge;
@@ -133,6 +136,14 @@ public final class ActuatorApp extends Application {
                     @Override
                     public void notifyQuietSuggestion(ModeController.QuietSuggestionReason reason, String detail) {
                         audit.record(quietSuggestionAuditLine(reason, detail));
+                    }
+
+                    @Override
+                    public void onModeChanged(AgentMode from, AgentMode to, String sourceAuditName) {
+                        ActuatorTrustCoordinator tc = trustCoordinator;
+                        if (tc != null) {
+                            tc.onModeChanged(to);
+                        }
                     }
                 },
                 SystemClock::uptimeMillis,
@@ -301,6 +312,7 @@ public final class ActuatorApp extends Application {
     private OwnerMemory ownerMemory;
     private NotificationReader notificationReader;
     private NotificationReplier notificationReplier;
+    private volatile ActuatorTrustCoordinator trustCoordinator;
     private FailedTextResendManager failedTextResendManager;
     private TimerScheduler timerScheduler;
     private WorkLog workLog;
@@ -475,22 +487,97 @@ public final class ActuatorApp extends Application {
         return uiAgentBridge;
     }
 
+    /** Resolves the session app's Linux UID via PackageManager, or -1 if unavailable (fails closed). */
+    int sessionUid() {
+        try {
+            return getPackageManager().getPackageUid(Ipc.SESSION_PACKAGE, 0);
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException e) {
+            return -1;
+        }
+    }
+
     /**
-     * Actuator-owned Failed-Text Resend state machine (#348, #443, ADR-0004).
+     * Single actuator-wide coordinator unifying {@code OriginGate}, Keystore-sealed
+     * {@code DeferQueue}, and {@code TrustedPath} across {@code M2ToolBridge},
+     * {@code FailedTextResendManager}, {@code TurnService}, {@code TypedChat}, and
+     * {@code ModeController} (ADR-0005).
      *
-     * <p>TODO(#443): Currently fail-closed with {@link ResendPlatform.SendSink#DISABLED} and empty
-     * provider seams; unify with the app-wide {@code OriginGate}, {@code ModeController}, and
-     * {@code TrustedPath} before binding a real carrier {@code SmsManager} sink on {@code sim_phone}.
+     * <p>Spoken house-voice TTS/VAD and typed confirmation UI adapters remain {@code null} (fail
+     * closed) until the Android hardware UI/audio adapters land on Phone B.
+     */
+    public synchronized ActuatorTrustCoordinator trustCoordinator() {
+        if (trustCoordinator == null) {
+            String bootId;
+            try {
+                int bootCount = Settings.Global.getInt(getContentResolver(), Settings.Global.BOOT_COUNT);
+                bootId = bootCount > 0 ? "boot-" + bootCount : "boot-proc-" + android.os.Process.myPid();
+            } catch (Settings.SettingNotFoundException | RuntimeException e) {
+                bootId = "boot-proc-" + android.os.Process.myPid();
+            }
+            AesGcmVaultSealer gcm = new AesGcmVaultSealer(ActuatorKeystoreKeys::vaultWrapper);
+            byte[] aad = "vos.defer_queue.v1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            DeferQueue.Sealer deferSealer = new DeferQueue.Sealer() {
+                @Override
+                public byte[] seal(byte[] plaintext) throws java.io.IOException {
+                    try {
+                        return gcm.seal(plaintext, aad);
+                    } catch (java.security.GeneralSecurityException e) {
+                        throw new java.io.IOException("defer queue seal failed", e);
+                    }
+                }
+
+                @Override
+                public byte[] unseal(byte[] ciphertext) throws java.io.IOException {
+                    try {
+                        return gcm.open(ciphertext, aad);
+                    } catch (java.security.GeneralSecurityException e) {
+                        throw new java.io.IOException("defer queue unseal failed", e);
+                    }
+                }
+            };
+            DeferQueue deferQueue = new DeferQueue(
+                    new File(getFilesDir(), "trust/defer_queue.enc"),
+                    System::currentTimeMillis,
+                    line -> audit.record(line),
+                    DeferQueue.DEFAULT_TTL_MS,
+                    bootId,
+                    deferSealer);
+            ActuatorTrustCoordinator tc = new ActuatorTrustCoordinator(
+                    modeController.mode(),
+                    ownerPresence,
+                    deferQueue,
+                    audit::writable,
+                    line -> audit.record(line),
+                    null,
+                    null,
+                    null,
+                    null,
+                    TrustedPath.VerifiedEarcon.NOOP);
+            tc.attachNotificationReplier(notificationReplier());
+            trustCoordinator = tc;
+            // Re-sync atomically under ModeController's lock after volatile publish so neither a
+            // missed transition nor a stale-value overwrite can occur.
+            modeController.syncCurrentModeTo(tc::onModeChanged);
+        }
+        return trustCoordinator;
+    }
+
+    /**
+     * Actuator-owned Failed-Text Resend state machine (#348, #443, ADR-0004), unified with the
+     * app-wide {@link #trustCoordinator()} ({@code OriginGate} + {@code TrustedPath}).
+     *
+     * <p>TODO(#443): Remains fail-closed with {@link ResendPlatform.SendSink#DISABLED} and empty
+     * carrier seams until real Android {@code SmsManager}/{@code ContentObserver}/{@code JobScheduler}
+     * adapters are bound for SIM hardware bring-up.
      */
     public synchronized FailedTextResendManager failedTextResendManager() {
         if (failedTextResendManager == null) {
-            com.vos.actuator.trust.OriginGate gate =
-                    new com.vos.actuator.trust.OriginGate(line -> audit.record(line));
+            ActuatorTrustCoordinator tc = trustCoordinator();
             ResendStore store = new ResendStore(
                     new File(getFilesDir(), "comms/resend_jobs.json"),
                     line -> audit.record(line));
             failedTextResendManager = new FailedTextResendManager(
-                    gate,
+                    tc.originGate(),
                     ownerPresence,
                     store,
                     ResendPlatform.SmsProviderReader.EMPTY,
@@ -501,6 +588,7 @@ public final class ActuatorApp extends Application {
                     audit::writable,
                     line -> audit.record(line),
                     System::currentTimeMillis);
+            tc.attachFailedTextResendManager(failedTextResendManager);
         }
         return failedTextResendManager;
     }
@@ -713,6 +801,7 @@ public final class ActuatorApp extends Application {
             if (settingsPlatform == null) {
                 settingsPlatform = new AndroidSettingsPlatform(this);
             }
+            ActuatorTrustCoordinator tc = trustCoordinator();
             m2ToolBridge = new M2ToolBridge(
                     modeController,
                     screenControl(),
@@ -722,7 +811,7 @@ public final class ActuatorApp extends Application {
                     ownerMemory(),
                     notificationReader(),
                     notificationReplier(),
-                    null,
+                    tc.trustedPath(),
                     audit::writable,
                     lockedCommandGate())
                     .withAuditSummaryReader(auditSummaryReader())

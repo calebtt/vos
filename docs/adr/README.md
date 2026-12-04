@@ -12,6 +12,7 @@ M0 platform and audio spike gates (`D-M0-04`, `D-M0-05`) remain tracked in [`doc
 | ADR-0002 | Voice Turn-Taking Scope and Pause-Policy Defaults | Accepted | 2026-12-04 | [0002-voice-turn-taking-scope-and-pause-defaults.md](0002-voice-turn-taking-scope-and-pause-defaults.md) |
 | ADR-0003 | M1 Re-Scope (M1a/M1b) and Milestone Hygiene | Accepted | 2026-12-04 | [0003-m1-rescope-and-milestone-hygiene.md](0003-m1-rescope-and-milestone-hygiene.md) |
 | ADR-0004 | Failed-Text Resend v1 Architecture (#348) | Accepted | 2026-12-04 | [0004-failed-text-resend-v1-architecture.md](0004-failed-text-resend-v1-architecture.md) |
+| ADR-0005 | Unified Actuator Trust Coordinator and Tool-Call Audit Redaction | Accepted | 2026-12-04 | [0005-unified-actuator-trust-and-audit-redaction.md](0005-unified-actuator-trust-and-audit-redaction.md) |
 
 ## Automated CI Validation (`ci/policy_check.py` `check_adrs`)
 
