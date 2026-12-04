@@ -141,6 +141,9 @@ public final class TurnService extends Service {
                             return app.audioPlane().ownerPlaying(turnId);
                         }
                     });
+                    if (r.undoRecord != null) {
+                        app.undoJournal().record(turnId, r.undoRecord);
+                    }
                 }
             } finally {
                 if (acts) {
