@@ -702,7 +702,7 @@ public final class ActuatorApp extends Application {
     public synchronized AuditSummaryReader auditSummaryReader() {
         if (auditSummaryReader == null) {
             File auditFile = new File(new File(getFilesDir(), "audit"), "audit.jsonl");
-            auditSummaryReader = new AuditSummaryReader(auditFile, audit::chainHead, System::currentTimeMillis);
+            auditSummaryReader = new AuditSummaryReader(auditFile, audit::snapshot, System::currentTimeMillis);
         }
         return auditSummaryReader;
     }

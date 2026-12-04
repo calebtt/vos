@@ -247,7 +247,7 @@ public class M2UndoAndAuditTodayTest {
                 .put("ts", now - 300_000L)
                 .put("event", "binder.unauthorized"));
 
-        AuditSummaryReader reader = new AuditSummaryReader(logFile, writer::head, clock::get);
+        AuditSummaryReader reader = new AuditSummaryReader(logFile, writer::snapshot, clock::get);
         M2ToolBridge bridge = new M2ToolBridge(
                 null, null, null, null, null, null, null, null, null, () -> true)
                 .withAuditSummaryReader(reader);
@@ -290,12 +290,65 @@ public class M2UndoAndAuditTodayTest {
         assertTrue(tamperedRes.json.getInt("chain_breaks") >= 1);
         assertTrue(tamperedRes.json.getString("spoken_summary").contains("Warning: audit chain has"));
 
-        // Missing file returns empty summary cleanly.
-        AuditSummaryReader missingReader = new AuditSummaryReader(new File(dir, "missing.jsonl"), () -> null, clock::get);
+        // Missing file reports fileMissing honestly (never claims "Audit chain verified intact").
+        File missing = new File(dir, "missing.jsonl");
+        AuditSummaryReader missingReader = new AuditSummaryReader(missing, null, clock::get);
         AuditSummaryReader.Summary empty = missingReader.summarize(24, true);
         assertEquals(0, empty.totalEvents());
-        assertTrue(empty.chainOk());
-        assertTrue(empty.spokenSummary().contains("haven't run any actions"));
+        assertTrue(empty.fileMissing());
+        assertFalse(empty.chainChecked());
+        assertTrue(empty.spokenSummary().contains("No audit log file exists yet"));
+
+        // Oversized audit snapshot reports chainTooLarge honestly instead of silently skipping.
+        AuditSummaryReader oversizedReader = new AuditSummaryReader(
+                logFile,
+                maxBytes -> new AuditChain.Snapshot(null, writer.head(), false, true, false),
+                clock::get);
+        AuditSummaryReader.Summary oversized = oversizedReader.summarize(24, true);
+        assertTrue(oversized.chainTooLarge());
+        assertFalse(oversized.chainChecked());
+        assertTrue(oversized.spokenSummary().contains("too large to verify inline"));
+    }
+
+    @Test
+    public void atomicSnapshotPreventsFalseChainBreaksDuringConcurrentAppends() throws Exception {
+        File dir = tmp.newFolder("audit-race");
+        File logFile = new File(dir, "audit.jsonl");
+        long now = 1_800_000_000_000L;
+        AuditChain.Writer writer = new AuditChain.Writer(new AuditFile(logFile, r -> r.run(), e -> { }));
+        AuditSummaryReader reader = new AuditSummaryReader(logFile, writer::snapshot, () -> now);
+
+        AtomicBoolean running = new AtomicBoolean(true);
+        AtomicInteger writtenCount = new AtomicInteger(0);
+        Thread appender = new Thread(() -> {
+            for (int i = 0; i < 60 && running.get(); i++) {
+                try {
+                    writer.append(new JSONObject()
+                            .put("ts", now - 1_000L)
+                            .put("event", "tool.call")
+                            .put("tool", "time_get")
+                            .put("status", "VERIFIED"));
+                    writtenCount.incrementAndGet();
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
+        appender.start();
+        for (int i = 0; i < 30; i++) {
+            AuditSummaryReader.Summary s = reader.summarize(24, true);
+            if (!s.fileMissing()) {
+                assertTrue("Atomic snapshot must never report false chain break during concurrent appends",
+                        s.chainChecked() && s.chainOk());
+                assertEquals(0, s.chainBreaks());
+            }
+        }
+        running.set(false);
+        appender.join(5_000L);
+        assertTrue(writtenCount.get() > 0);
+        AuditSummaryReader.Summary fin = reader.summarize(24, true);
+        assertTrue(fin.chainChecked() && fin.chainOk());
+        assertEquals(writtenCount.get(), fin.verifiedTools());
     }
 
     @Test
@@ -307,7 +360,7 @@ public class M2UndoAndAuditTodayTest {
                 + "{\"ts\":" + (now - 1000L) + ",\"event\":\"tool.call\",\"tool\":\"time_get\",\"status\":\"VERIFIED\"}\n";
         Files.write(logFile.toPath(), content.getBytes(StandardCharsets.UTF_8));
 
-        AuditSummaryReader reader = new AuditSummaryReader(logFile, () -> null, () -> now);
+        AuditSummaryReader reader = new AuditSummaryReader(logFile, null, () -> now);
         AuditSummaryReader.Summary s = reader.summarize(24, false);
         assertEquals(1, s.skippedLines());
         assertEquals(1, s.verifiedTools());

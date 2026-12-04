@@ -432,7 +432,7 @@ public final class M2ToolBridge {
                     "filter_before", before,
                     "detail", "DND set but readback unavailable");
         }
-        if (after != before && undoJournal != null) {
+        if (before >= 1 && before <= 4 && after >= 1 && after <= 4 && after != before && undoJournal != null) {
             undoJournal.record(ctx.turnId(), ReversibleSetting.dnd(before, after));
         }
         FastTools.Status st = after == target ? FastTools.Status.VERIFIED : FastTools.Status.UNVERIFIED;
@@ -461,7 +461,7 @@ public final class M2ToolBridge {
         }
         boolean verifyChain = !args.has("verify_chain") || requireBool(args, "verify_chain");
         AuditSummaryReader.Summary s = reader.summarize(sinceHours, verifyChain);
-        return FastTools.Result.of(FastTools.Status.VERIFIED,
+        return FastTools.Result.of(s.readError() ? FastTools.Status.FAILED : FastTools.Status.VERIFIED,
                 "window_hours", s.windowHours(),
                 "total_events", s.totalEvents(),
                 "verified_tools", s.verifiedTools(),

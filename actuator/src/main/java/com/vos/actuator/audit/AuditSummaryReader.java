@@ -11,8 +11,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
-import java.util.function.Supplier;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -24,14 +24,14 @@ import org.json.JSONObject;
  * <p>Privacy &amp; safety invariants:
  * <ul>
  *   <li><b>Zero secret/content leakage:</b> reads ONLY fixed metadata fields ({@code ts},
- *       {@code event}, {@code tool}, {@code status}, {@code path}). Raw tool {@code args},
+ *       {@code event}, {@code tool}, {@code status}, {@code to}). Raw tool {@code args},
  *       {@code result}, message bodies, notification text, and phone numbers are never read into
  *       summaries or spoken output.</li>
- *   <li><b>Bounded I/O:</b> scans at most {@link #MAX_SCAN_BYTES} from the tail of the log so a
- *       large audit file never stalls a voice turn or OOMs the actuator.</li>
- *   <li><b>Corrupt-line tolerance:</b> malformed JSON lines are skipped and counted in
- *       {@code skipped_lines}; optional hash-chain verification delegates to
- *       {@link AuditChain#verify(File, String)}.</li>
+ *   <li><b>Atomic chain verification:</b> captures file bytes and the writer's live {@code head}
+ *       together via {@link AuditChain.Writer#snapshot(long)} so concurrent appends from other
+ *       threads can never produce a false tamper warning.</li>
+ *   <li><b>Honest limits:</b> reports missing file, read errors, truncated scans (&gt;2 MiB), and
+ *       oversized files (&gt;4 MiB) explicitly in both JSON and {@code spoken_summary}.</li>
  * </ul>
  */
 public final class AuditSummaryReader {
@@ -41,6 +41,7 @@ public final class AuditSummaryReader {
     public static final int MAX_RECENT_ACTIONS = 20;
     public static final long MAX_SCAN_BYTES = 2L * 1024L * 1024L;
     public static final long MAX_VERIFY_BYTES = 4L * 1024L * 1024L;
+    private static final long FUTURE_SKEW_MS = 60_000L;
 
     /** One sanitized action entry (strictly fixed safe fields; no raw args or results). */
     public record ActionItem(long ts, String event, String tool, String status) {
@@ -78,6 +79,9 @@ public final class AuditSummaryReader {
             int securityRefusals,
             int skippedLines,
             boolean truncatedScan,
+            boolean fileMissing,
+            boolean readError,
+            boolean chainTooLarge,
             boolean chainChecked,
             boolean chainOk,
             int chainBreaks,
@@ -106,6 +110,9 @@ public final class AuditSummaryReader {
                 o.put("security_refusals", securityRefusals);
                 o.put("skipped_lines", skippedLines);
                 o.put("truncated_scan", truncatedScan);
+                o.put("file_missing", fileMissing);
+                o.put("read_error", readError);
+                o.put("chain_too_large", chainTooLarge);
                 o.put("chain_checked", chainChecked);
                 if (chainChecked) {
                     o.put("chain_ok", chainOk);
@@ -126,12 +133,15 @@ public final class AuditSummaryReader {
     }
 
     private final File auditFile;
-    private final Supplier<String> expectedHead;
+    private final LongFunction<AuditChain.Snapshot> snapshotProvider;
     private final LongSupplier clockMs;
 
-    public AuditSummaryReader(File auditFile, Supplier<String> expectedHead, LongSupplier clockMs) {
+    public AuditSummaryReader(
+            File auditFile,
+            LongFunction<AuditChain.Snapshot> snapshotProvider,
+            LongSupplier clockMs) {
         this.auditFile = Objects.requireNonNull(auditFile, "auditFile");
-        this.expectedHead = expectedHead == null ? () -> null : expectedHead;
+        this.snapshotProvider = snapshotProvider;
         this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
     }
 
@@ -140,6 +150,75 @@ public final class AuditSummaryReader {
         int clampedHours = Math.max(MIN_WINDOW_HOURS, Math.min(MAX_WINDOW_HOURS, windowHours));
         long now = clockMs.getAsLong();
         long cutoffMs = now - clampedHours * 3_600_000L;
+        long upperMs = now + FUTURE_SKEW_MS;
+
+        boolean fileMissing = false;
+        boolean readError = false;
+        boolean truncatedScan = false;
+        boolean chainTooLarge = false;
+        boolean chainChecked = false;
+        boolean chainOk = false;
+        int chainBreaks = 0;
+        int chainRecords = 0;
+
+        String scanText = "";
+        AuditChain.Snapshot snap = null;
+
+        if (verifyChain && snapshotProvider != null) {
+            snap = snapshotProvider.apply(MAX_VERIFY_BYTES);
+            if (snap == null) {
+                readError = true;
+            } else if (snap.missing()) {
+                fileMissing = true;
+            } else if (snap.readError()) {
+                readError = true;
+            } else if (snap.tooLarge()) {
+                chainTooLarge = true;
+            } else if (snap.bytes() != null) {
+                AuditChain.Result res = AuditChain.verify(snap.bytes(), snap.head());
+                chainChecked = true;
+                chainOk = res.ok();
+                chainBreaks = res.breaks.size();
+                chainRecords = res.records;
+                // Reuse the exact atomic snapshot for event counting so counts and chain match.
+                byte[] b = snap.bytes();
+                if (b.length > MAX_SCAN_BYTES) {
+                    truncatedScan = true;
+                    int start = b.length - (int) MAX_SCAN_BYTES;
+                    String tail = new String(b, start, (int) MAX_SCAN_BYTES, StandardCharsets.UTF_8);
+                    int nl = tail.indexOf('\n');
+                    scanText = nl >= 0 ? tail.substring(nl + 1) : "";
+                } else {
+                    scanText = new String(b, StandardCharsets.UTF_8);
+                }
+            }
+        }
+
+        if (snap == null || snap.tooLarge()) {
+            if (!auditFile.exists()) {
+                fileMissing = true;
+            } else {
+                TailRead tail = readBoundedTail(auditFile, MAX_SCAN_BYTES);
+                truncatedScan = tail.truncated;
+                readError = readError || tail.readError;
+                scanText = tail.text;
+            }
+            if (verifyChain && snapshotProvider == null && !fileMissing && !readError) {
+                if (auditFile.length() > MAX_VERIFY_BYTES) {
+                    chainTooLarge = true;
+                } else {
+                    try {
+                        AuditChain.Result res = AuditChain.verify(auditFile, null);
+                        chainChecked = true;
+                        chainOk = res.ok();
+                        chainBreaks = res.breaks.size();
+                        chainRecords = res.records;
+                    } catch (IOException e) {
+                        readError = true;
+                    }
+                }
+            }
+        }
 
         int totalEvents = 0;
         int verifiedTools = 0;
@@ -153,81 +232,78 @@ public final class AuditSummaryReader {
         int modeChanges = 0;
         int securityRefusals = 0;
         int skippedLines = 0;
-        boolean truncatedScan = false;
         List<ActionItem> allActions = new ArrayList<>();
 
-        if (auditFile.isFile()) {
-            TailRead tail = readBoundedTail(auditFile, MAX_SCAN_BYTES);
-            truncatedScan = tail.truncated;
-            if (tail.text != null && !tail.text.isEmpty()) {
-                String[] lines = tail.text.split("\n");
-                for (String raw : lines) {
-                    String line = raw.trim();
-                    if (line.isEmpty()) {
-                        continue;
+        if (!scanText.isEmpty()) {
+            String[] lines = scanText.split("\n");
+            for (String raw : lines) {
+                String line = raw.trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                final JSONObject obj;
+                try {
+                    obj = new JSONObject(line);
+                } catch (JSONException e) {
+                    skippedLines++;
+                    continue;
+                }
+                long ts = obj.optLong("ts", -1L);
+                if (ts < cutoffMs || ts > upperMs) {
+                    continue;
+                }
+                String event = sanitizeToken(obj.optString("event", ""));
+                if (event.isEmpty()) {
+                    continue;
+                }
+                totalEvents++;
+                switch (event) {
+                    case "tool.call" -> {
+                        String tool = sanitizeToken(obj.optString("tool", "unknown"));
+                        String status = sanitizeToken(obj.optString("status", ""));
+                        if ("VERIFIED".equals(status)) {
+                            verifiedTools++;
+                            verifiedByTool.merge(tool, 1, Integer::sum);
+                        } else if ("UNVERIFIED".equals(status)) {
+                            unverifiedTools++;
+                        } else if ("FAILED".equals(status)) {
+                            failedTools++;
+                        }
+                        allActions.add(new ActionItem(ts, event, tool, status));
                     }
-                    final JSONObject obj;
-                    try {
-                        obj = new JSONObject(line);
-                    } catch (JSONException e) {
-                        skippedLines++;
-                        continue;
+                    case "trusted_path.dispatched" -> {
+                        trustedPathDispatched++;
+                        allActions.add(new ActionItem(ts, event,
+                                sanitizeToken(obj.optString("tool", "")), "DISPATCHED"));
                     }
-                    long ts = obj.optLong("ts", -1L);
-                    if (ts < cutoffMs) {
-                        continue;
+                    case "trusted_path.cancelled" -> {
+                        trustedPathCancelled++;
+                        allActions.add(new ActionItem(ts, event,
+                                sanitizeToken(obj.optString("tool", "")), "CANCELLED"));
                     }
-                    String event = sanitizeToken(obj.optString("event", ""));
-                    if (event.isEmpty()) {
-                        continue;
+                    case "trusted_path.deferred" -> {
+                        trustedPathDeferred++;
+                        allActions.add(new ActionItem(ts, event,
+                                sanitizeToken(obj.optString("tool", "")), "DEFERRED"));
                     }
-                    totalEvents++;
-                    switch (event) {
-                        case "tool.call" -> {
-                            String tool = sanitizeToken(obj.optString("tool", "unknown"));
-                            String status = sanitizeToken(obj.optString("status", ""));
-                            if ("VERIFIED".equals(status)) {
-                                verifiedTools++;
-                                verifiedByTool.merge(tool, 1, Integer::sum);
-                            } else if ("UNVERIFIED".equals(status)) {
-                                unverifiedTools++;
-                            } else if ("FAILED".equals(status)) {
-                                failedTools++;
-                            }
-                            allActions.add(new ActionItem(ts, event, tool, status));
-                        }
-                        case "trusted_path.dispatched" -> {
-                            trustedPathDispatched++;
-                            allActions.add(new ActionItem(ts, event,
-                                    sanitizeToken(obj.optString("tool", "")), "DISPATCHED"));
-                        }
-                        case "trusted_path.cancelled" -> {
-                            trustedPathCancelled++;
-                            allActions.add(new ActionItem(ts, event,
-                                    sanitizeToken(obj.optString("tool", "")), "CANCELLED"));
-                        }
-                        case "trusted_path.deferred" -> {
-                            trustedPathDeferred++;
-                            allActions.add(new ActionItem(ts, event,
-                                    sanitizeToken(obj.optString("tool", "")), "DEFERRED"));
-                        }
-                        case "undo.verified" -> {
-                            undoActions++;
-                            allActions.add(new ActionItem(ts, event, "undo", "VERIFIED"));
-                        }
-                        case "mode.changed", "mode.transition" -> {
-                            modeChanges++;
-                            allActions.add(new ActionItem(ts, event, "mode",
-                                    sanitizeToken(obj.optString("to", ""))));
-                        }
-                        case "binder.unauthorized", "typed.reply_refused",
-                                "origin.unauthorized", "resend.wake_unauthorized" -> {
-                            securityRefusals++;
-                            allActions.add(new ActionItem(ts, event, "", "REFUSED"));
-                        }
-                        default -> {
-                            // Other internal lifecycle events still count in totalEvents.
-                        }
+                    case "undo.verified" -> {
+                        undoActions++;
+                        allActions.add(new ActionItem(ts, event, "undo", "VERIFIED"));
+                    }
+                    case "mode.changed" -> {
+                        modeChanges++;
+                        allActions.add(new ActionItem(ts, event, "mode",
+                                sanitizeToken(obj.optString("to", ""))));
+                    }
+                    case "binder.unauthorized", "typed.reply_refused",
+                            "origin.denied", "origin.turn_refused",
+                            "mode.refused", "mode.change_refused", "mode.paused_refused",
+                            "resend.wake_unauthorized" -> {
+                        securityRefusals++;
+                        allActions.add(new ActionItem(ts, event, "", "REFUSED"));
+                    }
+                    default -> {
+                        // Other internal lifecycle events still count in totalEvents.
                     }
                 }
             }
@@ -236,24 +312,6 @@ public final class AuditSummaryReader {
         List<ActionItem> recent = allActions.size() <= MAX_RECENT_ACTIONS
                 ? List.copyOf(allActions)
                 : List.copyOf(allActions.subList(allActions.size() - MAX_RECENT_ACTIONS, allActions.size()));
-
-        boolean chainChecked = false;
-        boolean chainOk = false;
-        int chainBreaks = 0;
-        int chainRecords = 0;
-        if (verifyChain) {
-            if (!auditFile.exists() || auditFile.length() <= MAX_VERIFY_BYTES) {
-                try {
-                    AuditChain.Result res = AuditChain.verify(auditFile, expectedHead.get());
-                    chainChecked = true;
-                    chainOk = res.ok();
-                    chainBreaks = res.breaks.size();
-                    chainRecords = res.records;
-                } catch (IOException ignored) {
-                    chainChecked = false;
-                }
-            }
-        }
 
         String spoken = buildSpokenSummary(
                 clampedHours,
@@ -266,6 +324,10 @@ public final class AuditSummaryReader {
                 trustedPathDeferred,
                 undoActions,
                 securityRefusals,
+                truncatedScan,
+                fileMissing,
+                readError,
+                chainTooLarge,
                 chainChecked,
                 chainOk,
                 chainBreaks);
@@ -285,6 +347,9 @@ public final class AuditSummaryReader {
                 securityRefusals,
                 skippedLines,
                 truncatedScan,
+                fileMissing,
+                readError,
+                chainTooLarge,
                 chainChecked,
                 chainOk,
                 chainBreaks,
@@ -304,17 +369,36 @@ public final class AuditSummaryReader {
             int tpDeferred,
             int undoActions,
             int securityRefusals,
+            boolean truncatedScan,
+            boolean fileMissing,
+            boolean readError,
+            boolean chainTooLarge,
             boolean chainChecked,
             boolean chainOk,
             int chainBreaks) {
+        if (fileMissing) {
+            return "No audit log file exists yet.";
+        }
+        if (readError) {
+            return "I couldn't read the audit log.";
+        }
         String windowLabel = hours == 24 ? "in the last 24 hours" : "in the last " + hours + " hours";
+        String scopePrefix = truncatedScan ? "In the recent tail of the log (" + windowLabel + "): " : "";
         int totalNotable = verifiedTools + unverifiedTools + failedTools + tpDispatched
                 + tpCancelled + tpDeferred + undoActions + securityRefusals;
         StringBuilder sb = new StringBuilder();
         if (totalNotable == 0) {
-            sb.append("I haven't run any actions ").append(windowLabel).append('.');
+            if (truncatedScan) {
+                sb.append("No matching actions in the recent tail of the log (").append(windowLabel).append(").");
+            } else {
+                sb.append("I haven't run any actions ").append(windowLabel).append('.');
+            }
         } else {
-            sb.append("Here is what I did ").append(windowLabel).append(": ");
+            if (truncatedScan) {
+                sb.append(scopePrefix);
+            } else {
+                sb.append("Here is what I did ").append(windowLabel).append(": ");
+            }
             sb.append(verifiedTools).append(verifiedTools == 1 ? " verified action" : " verified actions");
             if (!verifiedByTool.isEmpty()) {
                 sb.append(" (");
@@ -357,7 +441,9 @@ public final class AuditSummaryReader {
             }
             sb.append('.');
         }
-        if (chainChecked) {
+        if (chainTooLarge) {
+            sb.append(" Audit file is too large to verify inline.");
+        } else if (chainChecked) {
             if (chainOk) {
                 sb.append(" Audit chain verified intact.");
             } else {
@@ -368,13 +454,13 @@ public final class AuditSummaryReader {
         return sb.toString();
     }
 
-    private record TailRead(String text, boolean truncated) { }
+    private record TailRead(String text, boolean truncated, boolean readError) { }
 
     private static TailRead readBoundedTail(File file, long maxBytes) {
         try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
             long len = raf.length();
             if (len == 0L) {
-                return new TailRead("", false);
+                return new TailRead("", false, false);
             }
             boolean truncated = len > maxBytes;
             long start = truncated ? len - maxBytes : 0L;
@@ -388,9 +474,9 @@ public final class AuditSummaryReader {
                 int nl = text.indexOf('\n');
                 text = nl >= 0 ? text.substring(nl + 1) : "";
             }
-            return new TailRead(text, truncated);
+            return new TailRead(text, truncated, false);
         } catch (IOException e) {
-            return new TailRead("", false);
+            return new TailRead("", false, true);
         }
     }
 
