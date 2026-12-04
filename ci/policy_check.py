@@ -11,6 +11,7 @@ Usage: python3 -I ci/policy_check.py --root . [--gitleaks auto|required|off]
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -407,6 +408,132 @@ def check_deps(module, coords, group_prefixes):
         for prefix in group_prefixes:
             if group == prefix or group.startswith(prefix + "."):
                 fails.append(f"{module}: dependency {coord} is forbidden ({prefix})")
+    return fails
+
+
+# ---------------------------------------------------------------------------------------------
+# Architectural Decision Records (ADR-0001)
+# ---------------------------------------------------------------------------------------------
+
+ADR_VALID_STATUSES = frozenset({"Proposed", "Accepted", "Superseded", "Deprecated"})
+_ADR_FILE_RE = re.compile(r"^(\d{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+_ADR_H1_RE = re.compile(r"^# ADR-(\d{4}):\s+\S.*$", re.M)
+_ADR_STATUS_RE = re.compile(r"^- \*\*Status:\*\*\s*(\S+)\s*$", re.M)
+_ADR_DATE_RE = re.compile(r"^- \*\*Date:\*\*\s*(\d{4}-\d{2}-\d{2})\s*$", re.M)
+_ADR_SUPERSEDED_BY_RE = re.compile(r"^- \*\*Superseded-by:\*\*\s*ADR-(\d{4})\b", re.M)
+_ADR_INDEX_ROW_RE = re.compile(
+    r"^\|\s*ADR-(\d{4})\s*\|\s*(.+?)\s*\|\s*(\S+)\s*\|\s*(\d{4}-\d{2}-\d{2})\s*\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|$"
+)
+
+
+def check_adrs(root):
+    """Validate docs/adr/ numbering, required metadata/sections, supersession links, and index parity."""
+    root = Path(root)
+    adr_dir = root / "docs" / "adr"
+    if not adr_dir.is_dir():
+        return ["adr: missing docs/adr/ directory"]
+    index_path = adr_dir / "README.md"
+    if not index_path.is_file():
+        return ["adr: missing docs/adr/README.md index"]
+
+    fails = []
+    md_files = sorted(p for p in adr_dir.iterdir() if p.is_file() and p.suffix == ".md" and p.name != "README.md")
+    if not md_files:
+        return ["adr: no ADR files found under docs/adr/"]
+
+    by_num = {}  # int -> (filename, status, date_str, superseded_by_num_or_None)
+    for p in md_files:
+        m = _ADR_FILE_RE.match(p.name)
+        if not m:
+            fails.append(f"adr: {p.name} does not match NNNN-kebab-case.md")
+            continue
+        num_str = m.group(1)
+        num = int(num_str)
+        if num in by_num:
+            fails.append(f"adr: duplicate ADR number ADR-{num_str} ({by_num[num][0]} and {p.name})")
+            continue
+        text = p.read_text(encoding="utf-8")
+
+        h1 = _ADR_H1_RE.search(text)
+        if not h1 or h1.group(1) != num_str:
+            fails.append(f"adr: {p.name} missing '# ADR-{num_str}: <Title>' heading")
+
+        sm = _ADR_STATUS_RE.search(text)
+        status = sm.group(1) if sm else None
+        if status not in ADR_VALID_STATUSES:
+            fails.append(f"adr: {p.name} has invalid or missing Status ({status!r}); "
+                         f"want one of {sorted(ADR_VALID_STATUSES)}")
+
+        dm = _ADR_DATE_RE.search(text)
+        date_str = dm.group(1) if dm else None
+        if not date_str:
+            fails.append(f"adr: {p.name} missing '- **Date:** YYYY-MM-DD'")
+        else:
+            try:
+                datetime.date.fromisoformat(date_str)
+            except ValueError:
+                fails.append(f"adr: {p.name} has invalid calendar date {date_str!r}")
+
+        for sec in ("## Context", "## Decision", "## Consequences"):
+            if not re.search(rf"^{re.escape(sec)}\s*$", text, re.M):
+                fails.append(f"adr: {p.name} missing required section '{sec}'")
+
+        sup_num = None
+        if status == "Superseded":
+            supm = _ADR_SUPERSEDED_BY_RE.search(text)
+            if not supm:
+                fails.append(f"adr: {p.name} has Status Superseded but lacks '- **Superseded-by:** ADR-MMMM'")
+            else:
+                sup_num = int(supm.group(1))
+                if sup_num == num:
+                    fails.append(f"adr: {p.name} cannot supersede itself (ADR-{num_str})")
+
+        by_num[num] = (p.name, status, date_str, sup_num)
+
+    # Sequential 1..N numbering check.
+    expected_nums = list(range(1, len(by_num) + 1))
+    actual_nums = sorted(by_num)
+    if actual_nums != expected_nums:
+        fails.append(f"adr: numbers must be sequential 0001..{len(by_num):04d}, found "
+                     f"{[f'{n:04d}' for n in actual_nums]}")
+
+    # Validate Superseded-by targets exist.
+    for num, (fname, _status, _date, sup_num) in sorted(by_num.items()):
+        if sup_num is not None and sup_num not in by_num:
+            fails.append(f"adr: {fname} references nonexistent Superseded-by ADR-{sup_num:04d}")
+
+    # Validate docs/adr/README.md index table parity.
+    indexed = {}
+    for line in index_path.read_text(encoding="utf-8").splitlines():
+        rm = _ADR_INDEX_ROW_RE.match(line.strip())
+        if not rm:
+            continue
+        idx_num = int(rm.group(1))
+        idx_status = rm.group(3)
+        idx_date = rm.group(4)
+        idx_target = rm.group(6)
+        if idx_num in indexed:
+            fails.append(f"adr: docs/adr/README.md lists ADR-{idx_num:04d} more than once")
+            continue
+        indexed[idx_num] = (idx_target, idx_status, idx_date)
+
+    for num, (fname, status, date_str, _) in sorted(by_num.items()):
+        if num not in indexed:
+            fails.append(f"adr: {fname} is missing from docs/adr/README.md index")
+            continue
+        idx_target, idx_status, idx_date = indexed[num]
+        if idx_target != fname:
+            fails.append(f"adr: docs/adr/README.md links ADR-{num:04d} to {idx_target!r}, want {fname!r}")
+        if status is not None and idx_status != status:
+            fails.append(f"adr: docs/adr/README.md has Status {idx_status!r} for ADR-{num:04d}, "
+                         f"file has {status!r}")
+        if date_str is not None and idx_date != date_str:
+            fails.append(f"adr: docs/adr/README.md has Date {idx_date!r} for ADR-{num:04d}, "
+                         f"file has {date_str!r}")
+
+    for extra in sorted(set(indexed) - set(by_num)):
+        fails.append(f"adr: docs/adr/README.md lists stale entry ADR-{extra:04d} with no matching file")
+
     return fails
 
 
@@ -961,6 +1088,12 @@ def main(argv=None):
             )
     print(f"checked {cap_map_path.relative_to(root)}: {len(priv_list)} privileged permissions mapped to tests "
           f"across {len(overlay_xmls)} overlay allowlist(s) + Tier P APK manifest parity")
+
+    adr_fails = check_adrs(root)
+    fails += adr_fails
+    adr_count = len([p for p in (root / "docs" / "adr").glob("*.md") if p.name != "README.md"]) \
+        if (root / "docs" / "adr").is_dir() else 0
+    print(f"checked docs/adr/: {adr_count} ADR(s) validated against index and schema")
 
     files = repo_files(root)
     texts = retired_scan_texts(root, files)

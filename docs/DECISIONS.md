@@ -1,6 +1,8 @@
 # VOS decisions log
 
-Records the M0 platform and audio decisions (TARGET-PLAN §6 M0-04, M0-05). Each entry names its evidence in `docs/spikes/` and its date. An entry stays **PENDING** until its spikes have results; nothing here is decided by default.
+Records the M0 hardware spike gates (TARGET-PLAN §6 M0-04, M0-05). Each entry names its evidence in `docs/spikes/` and its date. An entry stays **PENDING** until its spikes have results; nothing here is decided by default.
+
+> **Project-wide Architectural Decision Records (ADRs):** All governance, architecture, security, and milestone-scope decisions live in [`docs/adr/`](adr/README.md) (`ADR-0001` onward) and are validated in CI by `ci/policy_check.py`.
 
 ## D-M0-04 — Platform: VOS Image on the Graphene OTA, or the Tier F build path (#129)
 

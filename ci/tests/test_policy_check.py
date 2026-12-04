@@ -678,6 +678,86 @@ class PrivappAllowlistRules(unittest.TestCase):
         self.assertTrue(any("expected <permissions>" in f for f in fails_root), fails_root)
 
 
+class AdrValidation(unittest.TestCase):
+    def test_shipped_adrs_pass(self):
+        self.assertEqual([], pc.check_adrs(CI.parent))
+
+    def _make_valid_adr_tree(self, tmp):
+        adr_dir = Path(tmp) / "docs" / "adr"
+        adr_dir.mkdir(parents=True)
+        (adr_dir / "0001-first-decision.md").write_text(
+            "# ADR-0001: First Decision\n\n"
+            "- **Status:** Accepted\n"
+            "- **Date:** 2026-12-04\n\n"
+            "## Context\nCtx.\n\n## Decision\nDec.\n\n## Consequences\nCons.\n",
+            encoding="utf-8",
+        )
+        (adr_dir / "README.md").write_text(
+            "# ADRs\n\n| ID | Title | Status | Date | File |\n|---|---|---|---|---|\n"
+            "| ADR-0001 | First Decision | Accepted | 2026-12-04 | [0001-first-decision.md](0001-first-decision.md) |\n",
+            encoding="utf-8",
+        )
+        return adr_dir
+
+    def test_missing_index_entry_and_status_drift_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adr_dir = self._make_valid_adr_tree(tmp)
+            self.assertEqual([], pc.check_adrs(tmp))
+            # Status mismatch between file and README index fails.
+            (adr_dir / "README.md").write_text(
+                "| ADR-0001 | First Decision | Proposed | 2026-12-04 | [0001-first-decision.md](0001-first-decision.md) |\n",
+                encoding="utf-8",
+            )
+            fails = pc.check_adrs(tmp)
+            self.assertTrue(any("Status 'Proposed'" in f for f in fails), fails)
+
+            # Unlisted ADR file fails index parity.
+            (adr_dir / "0002-second.md").write_text(
+                "# ADR-0002: Second\n\n- **Status:** Proposed\n- **Date:** 2026-12-04\n\n"
+                "## Context\nC.\n\n## Decision\nD.\n\n## Consequences\nE.\n",
+                encoding="utf-8",
+            )
+            fails2 = pc.check_adrs(tmp)
+            self.assertTrue(any("0002-second.md is missing from docs/adr/README.md" in f for f in fails2), fails2)
+
+    def test_non_sequential_numbering_missing_section_and_bad_supersession_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adr_dir = self._make_valid_adr_tree(tmp)
+            # Gap in numbering (0001 -> 0003), missing ## Consequences, Superseded without Superseded-by.
+            (adr_dir / "0003-gap.md").write_text(
+                "# ADR-0003: Gap\n\n- **Status:** Superseded\n- **Date:** 2026-12-04\n\n"
+                "## Context\nC.\n\n## Decision\nD.\n",
+                encoding="utf-8",
+            )
+            (adr_dir / "README.md").write_text(
+                "| ADR-0001 | First Decision | Accepted | 2026-12-04 | [0001-first-decision.md](0001-first-decision.md) |\n"
+                "| ADR-0003 | Gap | Superseded | 2026-12-04 | [0003-gap.md](0003-gap.md) |\n",
+                encoding="utf-8",
+            )
+            fails = pc.check_adrs(tmp)
+            self.assertTrue(any("sequential" in f for f in fails), fails)
+            self.assertTrue(any("missing required section '## Consequences'" in f for f in fails), fails)
+            self.assertTrue(any("Superseded-by" in f for f in fails), fails)
+
+    def test_dangling_superseded_by_target_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adr_dir = self._make_valid_adr_tree(tmp)
+            (adr_dir / "0001-first-decision.md").write_text(
+                "# ADR-0001: First Decision\n\n"
+                "- **Status:** Superseded\n"
+                "- **Date:** 2026-12-04\n"
+                "- **Superseded-by:** ADR-0099\n\n"
+                "## Context\nCtx.\n\n## Decision\nDec.\n\n## Consequences\nCons.\n",
+                encoding="utf-8",
+            )
+            (adr_dir / "README.md").write_text(
+                "| ADR-0001 | First Decision | Superseded | 2026-12-04 | [0001-first-decision.md](0001-first-decision.md) |\n",
+                encoding="utf-8",
+            )
+            fails = pc.check_adrs(tmp)
+            self.assertTrue(any("nonexistent Superseded-by ADR-0099" in f for f in fails), fails)
+
+
 class RetiredNames(unittest.TestCase):
     def setUp(self):
         self.names = pc.read_list(CI / "retired-names.txt")

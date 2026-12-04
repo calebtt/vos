@@ -66,7 +66,8 @@ eval/m3/ui-vault-smoke.sh
 - [docs/TARGET-PLAN.md](docs/TARGET-PLAN.md) — the target plan (architecture, platform, security, milestones, spike register).
 - [docs/AUDIO-DUPLEX-RESEARCH.md](docs/AUDIO-DUPLEX-RESEARCH.md) — research behind the AudioPlane and app-assistant duplex.
 - [docs/TRACKING.md](docs/TRACKING.md) — how milestones, spikes, and labels map onto GitHub issues.
-- [docs/DECISIONS.md](docs/DECISIONS.md) — M0 platform and audio decisions (pending spikes).
+- [docs/DECISIONS.md](docs/DECISIONS.md) — M0 platform and audio spike gates (pending spikes).
+- [docs/adr/README.md](docs/adr/README.md) — Version-controlled Architectural Decision Records (ADR-0001+, CI-validated).
 - [docs/DEVICES.md](docs/DEVICES.md) — device enrollment (M0-06).
 - [docs/spikes/](docs/spikes/) — spike report templates (S-01, S-02, S-03, S-07, S-08, S-27a).
 - [docs/runbooks/DAY0.md](docs/runbooks/DAY0.md) — Day 0 setup runbook.
