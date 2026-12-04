@@ -240,6 +240,28 @@ public final class AuditChain {
             return head;
         }
 
+        /**
+         * Captures an atomic snapshot of the audit file bytes and live chain {@link #head()} under
+         * this writer's lock so concurrent appends cannot race with {@link #verify(byte[], String)}.
+         */
+        public synchronized Snapshot snapshot(long maxBytes) {
+            File f = file.file();
+            if (!f.exists()) {
+                return new Snapshot(new byte[0], head, true, false, false);
+            }
+            if (!f.isFile()) {
+                return new Snapshot(null, head, false, false, true);
+            }
+            if (f.length() > maxBytes) {
+                return new Snapshot(null, head, false, true, false);
+            }
+            try {
+                return new Snapshot(Files.readAllBytes(f.toPath()), head, false, false, false);
+            } catch (IOException e) {
+                return new Snapshot(null, head, false, false, true);
+            }
+        }
+
         private boolean appendOne(JSONObject o, List<String> written) throws IOException {
             if (head == null) {
                 head = recoverHead(file.file());
@@ -262,6 +284,9 @@ public final class AuditChain {
             return torn;
         }
     }
+
+    /** Atomic snapshot of an audit file and its chain head captured under {@link Writer}'s lock. */
+    public record Snapshot(byte[] bytes, String head, boolean missing, boolean tooLarge, boolean readError) { }
 
     /** One place the chain does not hold. */
     public static final class Break {

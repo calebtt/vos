@@ -9,6 +9,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import com.vos.actuator.a11y.ScreenReaderCoexistencePolicy;
 import com.vos.actuator.a11y.ScreenReaderSmokeEvaluator;
+import com.vos.actuator.audit.AuditSummaryReader;
 import com.vos.actuator.audio.PlaybackCaptureRingBuffer;
 import com.vos.actuator.comms.NotificationReader;
 import com.vos.actuator.comms.NotificationReplier;
@@ -295,6 +296,7 @@ public final class ActuatorApp extends Application {
     private UiAgentBridge uiAgentBridge;
     private AndroidSettingsPlatform settingsPlatform;
     private UndoJournal undoJournal;
+    private AuditSummaryReader auditSummaryReader;
     private ScreenControl screenControl;
     private OwnerMemory ownerMemory;
     private NotificationReader notificationReader;
@@ -696,6 +698,15 @@ public final class ActuatorApp extends Application {
         return otaChannelPolicy;
     }
 
+    /** Owner-facing "what did you do today" audit summary reader (M2 epic #2). */
+    public synchronized AuditSummaryReader auditSummaryReader() {
+        if (auditSummaryReader == null) {
+            File auditFile = new File(new File(getFilesDir(), "audit"), "audit.jsonl");
+            auditSummaryReader = new AuditSummaryReader(auditFile, audit::snapshot, System::currentTimeMillis);
+        }
+        return auditSummaryReader;
+    }
+
     /** Unified M2..M5 tool bridge dispatched by {@link TurnService} and {@link TypedChat}. */
     synchronized M2ToolBridge m2ToolBridge() {
         if (m2ToolBridge == null) {
@@ -714,6 +725,7 @@ public final class ActuatorApp extends Application {
                     null,
                     audit::writable,
                     lockedCommandGate())
+                    .withAuditSummaryReader(auditSummaryReader())
                     .withExtendedModules(new M2ToolBridge.ExtendedModules(
                             scratchpad(), typedDataQueryEngine(), null, vtbRuntimeBridge()));
         }

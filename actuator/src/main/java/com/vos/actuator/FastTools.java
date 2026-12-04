@@ -1,5 +1,6 @@
 package com.vos.actuator;
 
+import com.vos.actuator.undo.ReversibleSetting;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -106,17 +107,28 @@ public final class FastTools {
         };
     }
 
-    /** One tool result: its status plus fields for the model and the audit line. */
+    /** One tool result: its status, JSON payload for the model/audit, and optional reversible setting for UndoJournal. */
     public static final class Result {
         public final Status status;
         public final JSONObject json;
+        /** Non-null when a reversible volume change was applied and should be recorded in UndoJournal (#155). */
+        public final ReversibleSetting undoRecord;
 
         Result(Status status, JSONObject json) {
+            this(status, json, null);
+        }
+
+        Result(Status status, JSONObject json, ReversibleSetting undoRecord) {
             this.status = status;
             this.json = json;
+            this.undoRecord = undoRecord;
         }
 
         static Result of(Status s, Object... kv) {
+            return ofWithUndo(s, null, kv);
+        }
+
+        static Result ofWithUndo(Status s, ReversibleSetting undoRecord, Object... kv) {
             JSONObject o = new JSONObject();
             try {
                 o.put("status", s.name());
@@ -126,7 +138,7 @@ public final class FastTools {
             } catch (JSONException e) {
                 throw new IllegalStateException(e);
             }
-            return new Result(s, o);
+            return new Result(s, o, undoRecord);
         }
     }
 
@@ -392,7 +404,10 @@ public final class FastTools {
         }
         int after = platform.streamVolume(stream);
         Status s = after == target ? Status.VERIFIED : Status.UNVERIFIED;
-        return Result.of(s, "stream", streamName, "percent_before", percent(before, min, max),
+        ReversibleSetting undo = (before >= 0 && after >= 0 && after != before)
+                ? ReversibleSetting.volume(stream, before, after)
+                : null;
+        return Result.ofWithUndo(s, undo, "stream", streamName, "percent_before", percent(before, min, max),
                 "percent_requested", step ? args.optString("direction") : args.opt("percent"),
                 "percent", percent(after, min, max),
                 "detail", s == Status.VERIFIED ? "read back" : "the phone set " + percent(after, min, max) + "% instead");

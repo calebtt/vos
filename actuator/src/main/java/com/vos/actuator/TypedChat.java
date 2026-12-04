@@ -329,6 +329,9 @@ final class TypedChat {
                 r = app.m2ToolBridge().run(ctx, name, argsJson);
             } else {
                 r = app.fastTools().run(name, argsJson, FastTools.MediaIntent.NONE); // no summon: nothing to restore
+                if (r.undoRecord != null) {
+                    app.undoJournal().record(turnId, r.undoRecord);
+                }
             }
         } finally {
             if (acts) {

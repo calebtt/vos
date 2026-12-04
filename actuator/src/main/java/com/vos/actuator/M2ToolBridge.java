@@ -1,5 +1,6 @@
 package com.vos.actuator;
 
+import com.vos.actuator.audit.AuditSummaryReader;
 import com.vos.actuator.comms.NotificationReader;
 import com.vos.actuator.comms.NotificationReplier;
 import com.vos.actuator.locked.LockedCommandGate;
@@ -55,6 +56,7 @@ public final class M2ToolBridge {
             "timer_list",
             "memory_lookup",
             "notifications_read",
+            "audit_today",
             "scratchpad_read",
             "device_query",
             "camera_look",
@@ -69,6 +71,7 @@ public final class M2ToolBridge {
             "screen_brightness",
             "screen_auto_brightness",
             "screen_timeout",
+            "dnd_set",
             "undo_last",
             "undo_count",
             "timer_set",
@@ -129,6 +132,7 @@ public final class M2ToolBridge {
     private final BooleanSupplier auditWritable;
     private final LockedCommandGate lockedCommandGate;
     private volatile ExtendedModules extended = ExtendedModules.EMPTY;
+    private volatile AuditSummaryReader auditSummaryReader;
 
     public M2ToolBridge(
             ModeController modeController,
@@ -188,6 +192,12 @@ public final class M2ToolBridge {
         return this;
     }
 
+    /** Attaches the owner-facing audit summary reader ("what did you do today", M2 epic #2). */
+    public M2ToolBridge withAuditSummaryReader(AuditSummaryReader reader) {
+        this.auditSummaryReader = reader;
+        return this;
+    }
+
     public static boolean knows(String name) {
         return name != null && (READ_TOOLS.contains(name) || STATE_TOOLS.contains(name));
     }
@@ -244,8 +254,10 @@ public final class M2ToolBridge {
                 case "screen_brightness" -> handleBrightness(ctx, args);
                 case "screen_auto_brightness" -> handleAutoBrightness(ctx, args);
                 case "screen_timeout" -> handleScreenTimeout(ctx, args);
+                case "dnd_set" -> handleDndSet(ctx, args);
                 case "undo_last" -> handleUndoLast(ctx, args);
                 case "undo_count" -> handleUndoCount(ctx, args);
+                case "audit_today" -> handleAuditToday(args);
                 case "timer_set" -> handleTimerSet(args);
                 case "timer_alarm" -> handleTimerAlarm(args);
                 case "timer_cancel" -> handleTimerCancel(args);
@@ -379,6 +391,92 @@ public final class M2ToolBridge {
         long timeoutMs = requireLong(args, "timeout_ms");
         ScreenControl.Outcome out = screenControl.setScreenTimeoutMs(ctx.turnId(), timeoutMs);
         return FastTools.Result.of(out.status(), "detail", out.detail(), "timeout_ms", timeoutMs);
+    }
+
+    // ---- Do Not Disturb (M2-UNDO-01 #155) ----
+
+    private FastTools.Result handleDndSet(CallContext ctx, JSONObject args) throws BadArgs {
+        allowOnly(args, "mode");
+        if (settingsPlatform == null) {
+            return unavailable("dnd");
+        }
+        String mode = requireNonBlank(args, "mode").trim().toLowerCase(Locale.ROOT);
+        int target = switch (mode) {
+            case "off", "all" -> 1; // NotificationManager.INTERRUPTION_FILTER_ALL
+            case "on", "priority" -> 2; // NotificationManager.INTERRUPTION_FILTER_PRIORITY
+            case "none", "total_silence" -> 3; // NotificationManager.INTERRUPTION_FILTER_NONE
+            case "alarms", "alarms_only" -> 4; // NotificationManager.INTERRUPTION_FILTER_ALARMS
+            default -> throw new BadArgs("mode must be off, all, on, priority, none, or alarms");
+        };
+        final int before;
+        try {
+            before = settingsPlatform.getInterruptionFilter();
+        } catch (SecurityException e) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "notification policy access not granted");
+        } catch (SettingsPlatform.UnobservableException e) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "interruption filter unreadable");
+        }
+        try {
+            settingsPlatform.setInterruptionFilter(target);
+        } catch (SecurityException e) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "notification policy access not granted");
+        } catch (SettingsPlatform.UnobservableException e) {
+            return FastTools.Result.of(FastTools.Status.FAILED, "detail", "interruption filter unavailable");
+        }
+        final int after;
+        try {
+            after = settingsPlatform.getInterruptionFilter();
+        } catch (SecurityException | SettingsPlatform.UnobservableException e) {
+            return FastTools.Result.of(FastTools.Status.UNVERIFIED,
+                    "mode", mode,
+                    "filter_before", before,
+                    "detail", "DND set but readback unavailable");
+        }
+        if (before >= 1 && before <= 4 && after >= 1 && after <= 4 && after != before && undoJournal != null) {
+            undoJournal.record(ctx.turnId(), ReversibleSetting.dnd(before, after));
+        }
+        FastTools.Status st = after == target ? FastTools.Status.VERIFIED : FastTools.Status.UNVERIFIED;
+        return FastTools.Result.of(st,
+                "mode", mode,
+                "filter_before", before,
+                "filter_after", after,
+                "detail", st == FastTools.Status.VERIFIED ? "read back" : "readback mismatch");
+    }
+
+    // ---- "What Did You Do Today" Audit Summary (M2 epic #2) ----
+
+    private FastTools.Result handleAuditToday(JSONObject args) throws BadArgs {
+        allowOnly(args, "since_hours", "verify_chain");
+        AuditSummaryReader reader = this.auditSummaryReader;
+        if (reader == null) {
+            return unavailable("audit_summary");
+        }
+        int sinceHours = args.has("since_hours")
+                ? requireInt(args, "since_hours")
+                : AuditSummaryReader.DEFAULT_WINDOW_HOURS;
+        if (sinceHours < AuditSummaryReader.MIN_WINDOW_HOURS
+                || sinceHours > AuditSummaryReader.MAX_WINDOW_HOURS) {
+            throw new BadArgs("since_hours must be between " + AuditSummaryReader.MIN_WINDOW_HOURS
+                    + " and " + AuditSummaryReader.MAX_WINDOW_HOURS);
+        }
+        boolean verifyChain = !args.has("verify_chain") || requireBool(args, "verify_chain");
+        AuditSummaryReader.Summary s = reader.summarize(sinceHours, verifyChain);
+        return FastTools.Result.of(s.readError() ? FastTools.Status.FAILED : FastTools.Status.VERIFIED,
+                "window_hours", s.windowHours(),
+                "total_events", s.totalEvents(),
+                "verified_tools", s.verifiedTools(),
+                "unverified_tools", s.unverifiedTools(),
+                "failed_tools", s.failedTools(),
+                "trusted_path_dispatched", s.trustedPathDispatched(),
+                "trusted_path_cancelled", s.trustedPathCancelled(),
+                "trusted_path_deferred", s.trustedPathDeferred(),
+                "undo_actions", s.undoActions(),
+                "security_refusals", s.securityRefusals(),
+                "chain_checked", s.chainChecked(),
+                "chain_ok", s.chainOk(),
+                "chain_breaks", s.chainBreaks(),
+                "spoken_summary", s.spokenSummary(),
+                "summary", s.toJson());
     }
 
     // ---- UndoJournal ----

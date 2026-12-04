@@ -119,6 +119,11 @@ public final class JsonlAudit implements BinderGuard.Audit {
         return chain.head();
     }
 
+    /** Atomic snapshot of the audit file bytes and live chain head under the writer's lock. */
+    public AuditChain.Snapshot snapshot(long maxBytes) {
+        return chain.snapshot(maxBytes);
+    }
+
     @Override
     public void unauthorized(String service, int uid, String[] packages, String reason) {
         JSONObject o = new JSONObject();

@@ -51,8 +51,10 @@ public class FastToolsSchemaParityTest {
         bridge("screen_brightness", keys("percent", "temporary_duration_ms"), keys("percent"));
         bridge("screen_auto_brightness", keys("enabled"), keys("enabled"));
         bridge("screen_timeout", keys("timeout_ms"), keys("timeout_ms"));
+        bridge("dnd_set", keys("mode"), keys("mode"));
         bridge("undo_last", keys(), keys());
         bridge("undo_count", keys("count"), keys("count"));
+        bridge("audit_today", keys("since_hours", "verify_chain"), keys());
         bridge("timer_set", keys("duration_ms", "label"), keys("duration_ms"));
         bridge("timer_alarm", keys("at_wall_ms", "label"), keys("at_wall_ms"));
         bridge("timer_cancel", keys("id"), keys("id"));
@@ -78,10 +80,11 @@ public class FastToolsSchemaParityTest {
 
     static {
         for (String k : keys("duration_ms", "temporary_duration_ms", "percent", "timeout_ms", "count",
-                "at_wall_ms", "from_ms", "to_ms", "since_ms")) {
+                "at_wall_ms", "from_ms", "to_ms", "since_ms", "since_hours")) {
             TYPES.put(k, "integer");
         }
         TYPES.put("enabled", "boolean");
+        TYPES.put("verify_chain", "boolean");
         for (String k : keys("reason", "label", "id", "action", "fact", "query", "filter", "sender", "body",
                 "goal_id", "kind", "text", "mode", "target_object", "tool_id")) {
             TYPES.put(k, "string");
@@ -135,7 +138,7 @@ public class FastToolsSchemaParityTest {
     public void advertisesExactlyTheM1AndSessionCallableBridgeTools() {
         Set<String> expected = new TreeSet<>(M1_TOOLS);
         expected.addAll(BRIDGE.keySet());
-        assertEquals(34, expected.size());
+        assertEquals(36, expected.size());
         assertEquals(expected, new TreeSet<>(byName().keySet()));
     }
 
@@ -176,6 +179,7 @@ public class FastToolsSchemaParityTest {
                 "bluetooth_state", "storage_free", "photos_count", "installed_apps", "sms_count");
         assertEnum("camera_look", "mode", "read", "describe", "find", "guide_framing");
         assertEnum("stopwatch", "action", "start", "pause", "resume", "lap", "reset", "read");
+        assertEnum("dnd_set", "mode", "off", "all", "on", "priority", "none", "alarms");
         JSONObject percent = prop("screen_brightness", "percent");
         assertEquals(0, percent.getInt("minimum"));
         assertEquals(100, percent.getInt("maximum"));
