@@ -120,10 +120,19 @@ public final class FailedTextResendManager {
 
     private volatile TrustedPath trustedPath;
 
+    private static final class ActiveDispatch {
+        final ResendRecord record;
+        volatile boolean claimed;
+
+        ActiveDispatch(ResendRecord record) {
+            this.record = record;
+        }
+    }
+
     private final Map<String, Candidate> candidates = new LinkedHashMap<>();
     private final Set<String> inFlightWakeIds = ConcurrentHashMap.newKeySet();
     private final Set<String> notifiedDeferredIds = ConcurrentHashMap.newKeySet();
-    private final Map<String, ResendRecord> activeDispatchByArgsSha = new ConcurrentHashMap<>();
+    private final Map<String, ActiveDispatch> activeDispatchByArgsSha = new ConcurrentHashMap<>();
     private final Map<String, String> preDispatchSkipReasons = new ConcurrentHashMap<>();
 
     public FailedTextResendManager(
@@ -498,7 +507,8 @@ public final class FailedTextResendManager {
         CanonicalArgs.FrozenAct expected = CanonicalArgs.freeze(
                 "comms.send", args, false, false, false, false, typedMode);
 
-        activeDispatchByArgsSha.put(expected.argsSha256(), record);
+        ActiveDispatch active = new ActiveDispatch(record);
+        activeDispatchByArgsSha.put(expected.argsSha256(), active);
         preDispatchSkipReasons.remove(resendId);
         TrustedPath.Outcome outcome;
         try {
@@ -512,7 +522,7 @@ public final class FailedTextResendManager {
                     false,
                     false);
         } finally {
-            activeDispatchByArgsSha.remove(expected.argsSha256(), record);
+            activeDispatchByArgsSha.remove(expected.argsSha256(), active);
         }
 
         String lateSkip = preDispatchSkipReasons.remove(resendId);
@@ -533,22 +543,47 @@ public final class FailedTextResendManager {
             return new WakeResult(WakeStatus.UNAUTHORIZED_WAKE, outcome.detail());
         }
 
-        // Ensure terminal cleanup (dispatchApproved already removed the record before calling sendSink;
-        // this handles CANCELLED in guard window where dispatchApproved was never reached).
-        store.remove(resendId);
-        jobScheduler.cancelJob(resendId);
-        notifiedDeferredIds.remove(resendId);
-
         if (outcome.status() == TrustedPath.Status.VERIFIED) {
             notifier.notifyOutcome(resendId, "sent",
                     "Resent your text to " + record.displayRecipient() + ".");
             return new WakeResult(WakeStatus.DISPATCHED_VERIFIED, "sent");
         }
         if (outcome.status() == TrustedPath.Status.CANCELLED) {
+            // Presence lapsing during the guard window is NOT an owner cancellation: keep the
+            // approved resend armed for the next owner turn rather than silently deleting it.
+            if (outcome.detail() != null && outcome.detail().startsWith("aborted before dispatch:")) {
+                auditEvent("resend.deferred_presence", baseRecordAudit(record));
+                if (notifiedDeferredIds.add(resendId)) {
+                    notifier.notifyOutcome(resendId, "deferred",
+                            "Waiting until you're present to resend your text to "
+                                    + record.displayRecipient() + ".");
+                }
+                return new WakeResult(WakeStatus.DEFERRED_AWAITING_OWNER, outcome.detail());
+            }
+            store.remove(resendId);
+            jobScheduler.cancelJob(resendId);
+            notifiedDeferredIds.remove(resendId);
             notifier.notifyOutcome(resendId, "cancelled",
                     "Cancelled resending your text to " + record.displayRecipient() + ".");
             return new WakeResult(WakeStatus.CANCELLED_IN_GUARD, outcome.detail());
         }
+
+        // Pre-dispatch abort inside TrustedPath (e.g. audit became unwritable, TTS/VAD unavailable)
+        // never claimed or sent the job: keep the approved resend armed instead of deleting it.
+        if (!active.claimed) {
+            if (store.get(resendId) == null) {
+                // Already removed concurrently (e.g. owner cancel or late sentIntent during guard).
+                return new WakeResult(WakeStatus.DISPATCH_FAILED, outcome.status() + ": " + outcome.detail());
+            }
+            if (!auditGate.writable()
+                    || (outcome.detail() != null && outcome.detail().contains("unwritable"))) {
+                return new WakeResult(WakeStatus.AUDIT_UNWRITABLE,
+                        "audit log unwritable during dispatch; resend stays armed");
+            }
+            auditEvent("resend.deferred_pre_dispatch", baseRecordAudit(record));
+            return new WakeResult(WakeStatus.DEFERRED_AWAITING_OWNER, outcome.detail());
+        }
+
         notifier.notifyOutcome(resendId, "failed",
                 "Could not resend your text to " + record.displayRecipient() + ".");
         return new WakeResult(WakeStatus.DISPATCH_FAILED, outcome.status() + ": " + outcome.detail());
@@ -567,10 +602,11 @@ public final class FailedTextResendManager {
         if (frozenAct == null || !"comms.send".equals(frozenAct.toolName())) {
             return FastTools.Status.FAILED;
         }
-        ResendRecord record = activeDispatchByArgsSha.get(frozenAct.argsSha256());
-        if (record == null) {
+        ActiveDispatch active = activeDispatchByArgsSha.get(frozenAct.argsSha256());
+        if (active == null) {
             return FastTools.Status.FAILED;
         }
+        ResendRecord record = active.record;
         final JSONObject args;
         try {
             args = new JSONObject(frozenAct.canonicalArgsJson());
@@ -602,12 +638,16 @@ public final class FailedTextResendManager {
             auditEvent("resend.claim_failed", baseRecordAudit(record));
             return FastTools.Status.FAILED;
         }
+        active.claimed = true;
         jobScheduler.cancelJob(record.resendId());
         notifiedDeferredIds.remove(record.resendId());
 
         ResendPlatform.SendResult res = sendSink.sendSms(
                 record.recipientAddress(), record.body(), record.multipart(), record.resendId());
         boolean ok = res != null && res.ok();
+        if (ok && !record.originalSendId().isEmpty()) {
+            store.addCompletedVosSendId(record.originalSendId());
+        }
         Map<String, Object> line = baseRecordAudit(record);
         line.put("ok", ok);
         line.put("outcome", ok ? "ok" : "sink_failed");

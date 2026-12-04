@@ -112,6 +112,7 @@ public final class ResendStore {
     }
 
     private void loadFromDisk() {
+        sweepOrphanedTempFiles();
         if (!file.isFile()) {
             return;
         }
@@ -151,6 +152,20 @@ public final class ResendStore {
         } catch (IOException | JSONException e) {
             // Fail safe to empty (never sends a corrupt job), and audit the corruption.
             auditStoreIssue("store_corrupt_" + e.getClass().getSimpleName(), 0);
+        }
+    }
+
+    private void sweepOrphanedTempFiles() {
+        File parent = file.getParentFile();
+        if (parent == null || !parent.isDirectory()) {
+            return;
+        }
+        String prefix = file.getName() + ".";
+        File[] orphans = parent.listFiles((dir, name) -> name.startsWith(prefix) && name.endsWith(".tmp"));
+        if (orphans != null) {
+            for (File orphan : orphans) {
+                orphan.delete();
+            }
         }
     }
 

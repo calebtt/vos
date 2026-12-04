@@ -566,4 +566,55 @@ public class FailedTextResendManagerTest {
             assertFalse(line.toString().contains(RECIPIENT));
         }
     }
+
+    @Test
+    public void preDispatchAbortsKeepJobArmedAndCompletedResendDedupesReplayAndSweepsOrphanTmp() throws Exception {
+        // 1) Presence lapsing during the guard window must NOT delete the owner's armed resend job.
+        File dir1 = tmp.newFolder("h10a");
+        Harness h1 = new Harness(dir1);
+        var d1 = h1.manager.onVosSendFailed("send-pres", RECIPIENT, "Alex", BODY, h1.clock.get(), "no_service");
+        String t1 = h1.openOwnerTurn();
+        String id1 = h1.manager.approveResend(t1, CALLER_UID, d1.candidate().candidateId()).record().resendId();
+        h1.cellularInService.set(true);
+        h1.onGuardStart = () -> h1.clock.addAndGet(120_000L);
+        assertEquals(FailedTextResendManager.WakeStatus.DEFERRED_AWAITING_OWNER,
+                h1.manager.onJobWake(id1, t1, CALLER_UID).status());
+        assertEquals("Job must remain armed after pre-dispatch presence lapse", 1, h1.store.size());
+        assertTrue(h1.sent.isEmpty());
+        assertFalse("Owner must NOT be told 'cancelled' on presence lapse", h1.outcomeCodes.contains("cancelled"));
+
+        // 2) Audit flipping unwritable during the guard window must NOT delete the armed resend job.
+        File dir2 = tmp.newFolder("h10b");
+        Harness h2 = new Harness(dir2);
+        var d2 = h2.manager.onVosSendFailed("send-aud", RECIPIENT, "Alex", BODY, h2.clock.get(), "no_service");
+        String t2 = h2.openOwnerTurn();
+        String id2 = h2.manager.approveResend(t2, CALLER_UID, d2.candidate().candidateId()).record().resendId();
+        h2.cellularInService.set(true);
+        h2.onGuardStart = () -> h2.auditWritable.set(false);
+        assertEquals(FailedTextResendManager.WakeStatus.AUDIT_UNWRITABLE,
+                h2.manager.onJobWake(id2, t2, CALLER_UID).status());
+        assertEquals("Job must remain armed when audit flips unwritable inside TrustedPath", 1, h2.store.size());
+        assertTrue(h2.sent.isEmpty());
+
+        // Recovery once audit is writable again succeeds, and a replayed failure for the same
+        // originalSendId is deduped via persisted completed_vos_send_ids.
+        h2.onGuardStart = () -> { };
+        h2.auditWritable.set(true);
+        String t2b = h2.openOwnerTurn();
+        assertEquals(FailedTextResendManager.WakeStatus.DISPATCHED_VERIFIED,
+                h2.manager.onJobWake(id2, t2b, CALLER_UID).status());
+        assertEquals(1, h2.sent.size());
+        assertEquals(0, h2.store.size());
+
+        // 3) Orphaned *.tmp file left from a prior crash is swept on store startup, and
+        // completed_vos_send_ids survives reboot to block replayed onVosSendFailed.
+        File orphan = new File(dir2, "resend_jobs.json.crash123.tmp");
+        Files.write(orphan.toPath(), "{\"partial\":true}".getBytes(StandardCharsets.UTF_8));
+        assertTrue(orphan.isFile());
+        Harness rebooted = new Harness(dir2);
+        assertFalse("Orphaned temp file must be swept on startup", orphan.exists());
+        var replay = rebooted.manager.onVosSendFailed("send-aud", RECIPIENT, "Alex", BODY, h2.clock.get(), "no_service");
+        assertEquals(FailedTextResendManager.DetectionOutcome.IGNORED, replay.outcome());
+        assertEquals("already_succeeded", replay.detail());
+    }
 }
