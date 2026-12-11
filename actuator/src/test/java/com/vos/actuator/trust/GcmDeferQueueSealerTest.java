@@ -476,4 +476,323 @@ public class GcmDeferQueueSealerTest {
         assertEquals(1, reloaded.size());
         assertEquals(eq.item().deferId(), reloaded.raiseForOwnerTurn().get(0).deferId());
     }
+
+    @Test
+    public void transientStorageReadIoExceptionPreservesSealedFileAndMergesOnRecovery()
+            throws Exception {
+        File queueFile = new File(tmp.newFolder("trust-storage-io"), "defer_queue.enc");
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        // 1) Write a real sealed queue with one deferred item.
+        DeferQueue initial = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-70", sealer);
+        CanonicalArgs.FrozenAct originalAct = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Alex").put("body", "original-storage-secret-body"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult firstRes = initial.enqueue(originalAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, firstRes.status());
+        String originalDeferId = firstRes.item().deferId();
+        byte[] originalCiphertext = Files.readAllBytes(queueFile.toPath());
+
+        // 2) Reopen while file read throws a transient IOException (sealer itself is healthy).
+        audits.clear();
+        AtomicBoolean storageReadable = new AtomicBoolean(false);
+        DeferQueue.FileReader flakyReader = path -> {
+            if (!storageReadable.get()) {
+                throw new IOException("simulated transient storage EIO at " + path);
+            }
+            return Files.readAllBytes(path);
+        };
+        DeferQueue reopened = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-70", sealer, flakyReader);
+        assertTrue(reopened.isLoadPending());
+        assertEquals(0, reopened.size());
+        assertTrue(reopened.raiseForOwnerTurn().isEmpty());
+        assertNull(reopened.peek(originalDeferId));
+        assertNull(reopened.consume(originalDeferId));
+        assertTrue(reopened.isLoadPending());
+        assertArrayEquals(originalCiphertext, Files.readAllBytes(queueFile.toPath()));
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event"))
+                        && "StorageUnavailableException".equals(m.get("error"))));
+        assertFalse(audits.toString().contains("simulated transient storage EIO"));
+        assertFalse(audits.toString().contains("defer_queue.enc"));
+        assertFalse(audits.toString().contains("original-storage-secret-body"));
+
+        // 3) Enqueue while storage read is still failing -> PERSIST_FAILED, file bytes unchanged.
+        audits.clear();
+        CanonicalArgs.FrozenAct secondAct = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Pat").put("body", "second-storage-secret-body"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult failedEnqueue = reopened.enqueue(secondAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.PERSIST_FAILED, failedEnqueue.status());
+        assertNull(failedEnqueue.item());
+        assertTrue(reopened.isLoadPending());
+        assertArrayEquals(originalCiphertext, Files.readAllBytes(queueFile.toPath()));
+        assertFalse(new File(queueFile.getParentFile(), queueFile.getName() + ".tmp").exists());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.persist_failed".equals(m.get("event"))
+                        && "StorageUnavailableException".equals(m.get("error"))));
+        assertFalse(audits.stream().anyMatch(m -> "defer.enqueued".equals(m.get("event"))));
+
+        // 4) Reader recovers -> subsequent enqueue loads original item, merges, and persists both.
+        audits.clear();
+        storageReadable.set(true);
+        DeferQueue.EnqueueResult mergedEnqueue = reopened.enqueue(secondAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, mergedEnqueue.status());
+        assertFalse(reopened.isLoadPending());
+        assertEquals(2, reopened.size());
+        List<DeferQueue.DeferredItem> raised = reopened.raiseForOwnerTurn();
+        assertEquals(2, raised.size());
+        assertTrue(raised.stream().anyMatch(i -> originalDeferId.equals(i.deferId())));
+        assertTrue(raised.stream().anyMatch(i -> mergedEnqueue.item().deferId().equals(i.deferId())));
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_recovered".equals(m.get("event")) && Integer.valueOf(1).equals(m.get("count"))));
+        assertFalse(audits.toString().contains("original-storage-secret-body"));
+        assertFalse(audits.toString().contains("second-storage-secret-body"));
+        assertFalse(audits.toString().contains("defer_queue.enc"));
+
+        // 5) Clean reopen via default Files::readAllBytes sees both persisted items.
+        DeferQueue verified = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-70", sealer);
+        assertFalse(verified.isLoadPending());
+        assertEquals(2, verified.size());
+        assertTrue(verified.peek(originalDeferId) != null);
+        assertTrue(verified.peek(mergedEnqueue.item().deferId()) != null);
+    }
+
+    @Test
+    public void transientStorageReadRecoversSizeAndRespectsBootIdTtlAndMaxEntries() throws Exception {
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        // A) size() returns 0 while pending (silently) and recovers to the true count once readable.
+        File sizeFile = new File(tmp.newFolder("trust-storage-size"), "defer_queue.enc");
+        DeferQueue seed = new DeferQueue(
+                sizeFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-80", sealer);
+        CanonicalArgs.FrozenAct act1 = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Lee").put("body", "body-1"),
+                false, false, false, false, true);
+        CanonicalArgs.FrozenAct act2 = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Sam").put("body", "body-2"),
+                false, false, false, false, true);
+        String id1 = seed.enqueue(act1, "absent_presence").item().deferId();
+        seed.enqueue(act2, "absent_presence");
+
+        AtomicBoolean readable = new AtomicBoolean(false);
+        DeferQueue.FileReader flakyReader = path -> {
+            if (!readable.get()) {
+                throw new IOException("transient read error");
+            }
+            return Files.readAllBytes(path);
+        };
+        audits.clear();
+        DeferQueue pending = new DeferQueue(
+                sizeFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-80", sealer, flakyReader);
+        assertTrue(pending.isLoadPending());
+        assertEquals(1, audits.stream().filter(m -> "defer.load_failed".equals(m.get("event"))).count());
+
+        // size() silently retries without spamming defer.load_failed while pending.
+        audits.clear();
+        assertEquals(0, pending.size());
+        assertTrue(pending.isLoadPending());
+        assertTrue(audits.isEmpty());
+
+        readable.set(true);
+        assertEquals(2, pending.size());
+        assertFalse(pending.isLoadPending());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_recovered".equals(m.get("event")) && Integer.valueOf(2).equals(m.get("count"))));
+
+        // B) Boot-id drop on storage-read recovery.
+        AtomicBoolean bootReadable = new AtomicBoolean(false);
+        audits.clear();
+        DeferQueue afterReboot = new DeferQueue(
+                sizeFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-81", sealer,
+                path -> {
+                    if (!bootReadable.get()) {
+                        throw new IOException("transient boot read error");
+                    }
+                    return Files.readAllBytes(path);
+                });
+        assertTrue(afterReboot.isLoadPending());
+        bootReadable.set(true);
+        CanonicalArgs.FrozenAct postBoot = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Kim").put("body", "post-boot"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED,
+                afterReboot.enqueue(postBoot, "absent_presence").status());
+        assertFalse(afterReboot.isLoadPending());
+        assertEquals(1, afterReboot.size());
+        assertNull(afterReboot.peek(id1));
+        assertTrue(audits.stream().anyMatch(m -> "defer.dropped_on_reboot".equals(m.get("event"))));
+
+        // C) TTL expiry on storage-read recovery.
+        File ttlFile = new File(tmp.newFolder("trust-storage-ttl"), "defer_queue.enc");
+        DeferQueue ttlSeed = new DeferQueue(
+                ttlFile, clock::get, audits::add, DeferQueue.MIN_TTL_MS, "boot-82", sealer);
+        String expiringId = ttlSeed.enqueue(act1, "absent_presence").item().deferId();
+        AtomicBoolean ttlReadable = new AtomicBoolean(false);
+        DeferQueue ttlQueue = new DeferQueue(
+                ttlFile, clock::get, audits::add, DeferQueue.MIN_TTL_MS, "boot-82", sealer,
+                path -> {
+                    if (!ttlReadable.get()) {
+                        throw new IOException("transient ttl read error");
+                    }
+                    return Files.readAllBytes(path);
+                });
+        assertTrue(ttlQueue.isLoadPending());
+        clock.addAndGet(DeferQueue.MIN_TTL_MS + 1L);
+        ttlReadable.set(true);
+        assertTrue(ttlQueue.raiseForOwnerTurn().isEmpty());
+        assertFalse(ttlQueue.isLoadPending());
+        assertNull(ttlQueue.peek(expiringId));
+
+        // D) MAX_ENTRIES enforcement on storage-read recovery.
+        File fullFile = new File(tmp.newFolder("trust-storage-full"), "defer_queue.enc");
+        DeferQueue fullSeed = new DeferQueue(
+                fullFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-83", sealer);
+        for (int i = 0; i < DeferQueue.MAX_ENTRIES; i++) {
+            CanonicalArgs.FrozenAct item = CanonicalArgs.freeze(
+                    "comms.send",
+                    new JSONObject().put("recipient", "User-" + i).put("body", "msg-" + i),
+                    false, false, false, false, true);
+            assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, fullSeed.enqueue(item, "absent").status());
+        }
+        AtomicBoolean fullReadable = new AtomicBoolean(false);
+        DeferQueue fullQueue = new DeferQueue(
+                fullFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-83", sealer,
+                path -> {
+                    if (!fullReadable.get()) {
+                        throw new IOException("transient full read error");
+                    }
+                    return Files.readAllBytes(path);
+                });
+        assertTrue(fullQueue.isLoadPending());
+        fullReadable.set(true);
+        CanonicalArgs.FrozenAct overflow = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Overflow").put("body", "msg-overflow"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.QUEUE_FULL,
+                fullQueue.enqueue(overflow, "absent").status());
+        assertFalse(fullQueue.isLoadPending());
+        assertEquals(DeferQueue.MAX_ENTRIES, fullQueue.size());
+    }
+
+    @Test
+    public void sealerUnsealPlainIoExceptionStillFailsClosedToEmptyAndNotPending() throws Exception {
+        File queueFile = new File(tmp.newFolder("trust-unseal-io"), "defer_queue.enc");
+        Files.write(queueFile.toPath(), new byte[] {1, 12, 3, 4, 5, 6});
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+
+        DeferQueue.Sealer authFailingSealer = new DeferQueue.Sealer() {
+            @Override public byte[] seal(byte[] plaintext) { return plaintext; }
+            @Override public byte[] unseal(byte[] ciphertext) throws IOException {
+                throw new IOException("defer queue unseal failed");
+            }
+        };
+
+        DeferQueue queue = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-90", authFailingSealer);
+        assertFalse(queue.isLoadPending());
+        assertEquals(0, queue.size());
+        DeferQueue.PeekResult lookup = queue.lookup("def_any");
+        assertNull(lookup.item());
+        assertFalse(lookup.loadPending());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event")) && "IOException".equals(m.get("error"))));
+
+        CanonicalArgs.FrozenAct fresh = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Taylor").put("body", "fresh-after-auth-fail"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, queue.enqueue(fresh, "absent_presence").status());
+        assertEquals(1, queue.size());
+    }
+
+    @Test
+    public void atomicLookupAndReplayDeferredDistinguishPendingFromMissingOrExpired() throws Exception {
+        File queueFile = new File(tmp.newFolder("trust-atomic-lookup"), "defer_queue.enc");
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        DeferQueue seed = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.MIN_TTL_MS, "boot-95", sealer);
+        CanonicalArgs.FrozenAct act = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Jordan").put("body", "lookup-body"),
+                false, false, false, false, true);
+        String deferId = seed.enqueue(act, "absent_presence").item().deferId();
+
+        AtomicBoolean readable = new AtomicBoolean(false);
+        DeferQueue queue = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.MIN_TTL_MS, "boot-95", sealer,
+                path -> {
+                    if (!readable.get()) {
+                        throw new IOException("storage temporarily busy");
+                    }
+                    return Files.readAllBytes(path);
+                });
+
+        OriginGate gate = new OriginGate(audits::add);
+        OwnerPresence presence = new OwnerPresence(clock::get, audits::add);
+        TrustedPath tp = new TrustedPath(
+                gate, presence, queue, () -> true, audits::add,
+                null, null, null, null, ignored -> com.vos.actuator.FastTools.Status.VERIFIED,
+                TrustedPath.VerifiedEarcon.NOOP);
+        OriginGate.Turn turn = gate.openOwnerTurn(
+                OriginGate.TurnChannel.TYPED, false, 1001, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
+
+        // While storage read is failing, atomic lookup reports loadPending=true and replayDeferred says unavailable.
+        DeferQueue.PeekResult pendingLookup = queue.lookup(deferId);
+        assertNull(pendingLookup.item());
+        assertTrue(pendingLookup.loadPending());
+
+        DeferQueue.PeekResult blankPending = queue.lookup("  ");
+        assertNull(blankPending.item());
+        assertTrue(blankPending.loadPending());
+
+        TrustedPath.Outcome pendingOutcome = tp.replayDeferred(turn.turnId(), 1001, deferId);
+        assertEquals(TrustedPath.Status.FAILED, pendingOutcome.status());
+        assertEquals("defer queue temporarily unavailable", pendingOutcome.detail());
+
+        // Once readable, lookup distinguishes genuinely missing from present atomically.
+        readable.set(true);
+        DeferQueue.PeekResult missingLookup = queue.lookup("def_missing");
+        assertNull(missingLookup.item());
+        assertFalse(missingLookup.loadPending());
+
+        TrustedPath.Outcome missingOutcome = tp.replayDeferred(turn.turnId(), 1001, "def_missing");
+        assertEquals(TrustedPath.Status.FAILED, missingOutcome.status());
+        assertEquals("deferred item not found or expired", missingOutcome.detail());
+
+        DeferQueue.PeekResult foundLookup = queue.lookup(deferId);
+        assertTrue(foundLookup.item() != null);
+        assertEquals(deferId, foundLookup.item().deferId());
+        assertFalse(foundLookup.loadPending());
+
+        // After TTL expiry, lookup reports item=null, loadPending=false and replayDeferred says not found or expired.
+        clock.addAndGet(DeferQueue.MIN_TTL_MS + 1L);
+        DeferQueue.PeekResult expiredLookup = queue.lookup(deferId);
+        assertNull(expiredLookup.item());
+        assertFalse(expiredLookup.loadPending());
+
+        TrustedPath.Outcome expiredOutcome = tp.replayDeferred(turn.turnId(), 1001, deferId);
+        assertEquals(TrustedPath.Status.FAILED, expiredOutcome.status());
+        assertEquals("deferred item not found or expired", expiredOutcome.detail());
+    }
 }
