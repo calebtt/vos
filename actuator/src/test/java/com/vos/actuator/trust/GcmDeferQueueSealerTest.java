@@ -13,13 +13,19 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.security.GeneralSecurityException;
 import java.security.ProviderException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.json.JSONObject;
@@ -794,5 +800,293 @@ public class GcmDeferQueueSealerTest {
         TrustedPath.Outcome expiredOutcome = tp.replayDeferred(turn.turnId(), 1001, deferId);
         assertEquals(TrustedPath.Status.FAILED, expiredOutcome.status());
         assertEquals("deferred item not found or expired", expiredOutcome.detail());
+    }
+
+    @Test
+    public void pendingLoadSurvivesIsFileFalseAndMergesWhenStatRecovers() throws Exception {
+        File realFile = new File(tmp.newFolder("trust-stat-eio"), "defer_queue.enc");
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        // 1) Seed a sealed queue with one deferred item.
+        DeferQueue seed = new DeferQueue(
+                realFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-100", sealer);
+        CanonicalArgs.FrozenAct originalAct = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Alex").put("body", "stat-eio-original-body"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult firstRes = seed.enqueue(originalAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, firstRes.status());
+        String originalDeferId = firstRes.item().deferId();
+        byte[] originalCiphertext = Files.readAllBytes(realFile.toPath());
+
+        // 2) Reopen: first read fails with transient IOException so loadPending becomes true.
+        AtomicBoolean statOk = new AtomicBoolean(true);
+        AtomicBoolean storageReadable = new AtomicBoolean(false);
+        File flakyStatFile = new File(realFile.getPath()) {
+            @Override
+            public boolean isFile() {
+                return statOk.get() && super.isFile();
+            }
+        };
+        DeferQueue.FileReader flakyReader = path -> {
+            if (!storageReadable.get()) {
+                throw new IOException("simulated stat+read EIO");
+            }
+            return Files.readAllBytes(path);
+        };
+        audits.clear();
+        DeferQueue reopened = new DeferQueue(
+                flakyStatFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-100",
+                sealer, flakyReader);
+        assertTrue(reopened.isLoadPending());
+
+        // 3) Simulate stat failing (isFile() == false) while the sealed ciphertext is still on disk.
+        statOk.set(false);
+        assertFalse(flakyStatFile.isFile());
+        assertTrue(Files.exists(realFile.toPath()));
+
+        audits.clear();
+        CanonicalArgs.FrozenAct secondAct = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Pat").put("body", "stat-eio-second-body"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult failedEnqueue = reopened.enqueue(secondAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.PERSIST_FAILED, failedEnqueue.status());
+        assertNull(failedEnqueue.item());
+        assertTrue(reopened.isLoadPending());
+        assertEquals(0, reopened.size());
+        assertTrue(reopened.isLoadPending());
+        assertTrue(reopened.raiseForOwnerTurn().isEmpty());
+        assertTrue(reopened.isLoadPending());
+        assertArrayEquals(originalCiphertext, Files.readAllBytes(realFile.toPath()));
+        assertFalse(new File(realFile.getParentFile(), realFile.getName() + ".tmp").exists());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event"))
+                        && "StorageUnavailableException".equals(m.get("error"))));
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.persist_failed".equals(m.get("event"))
+                        && "StorageUnavailableException".equals(m.get("error"))));
+        assertFalse(audits.stream().anyMatch(m -> "defer.enqueued".equals(m.get("event"))));
+        assertFalse(audits.toString().contains("simulated stat+read EIO"));
+        assertFalse(audits.toString().contains("defer_queue.enc"));
+
+        // 4) Once isFile() and storage reads recover, the next enqueue merges the original item.
+        audits.clear();
+        statOk.set(true);
+        storageReadable.set(true);
+        assertTrue(flakyStatFile.isFile());
+        DeferQueue.EnqueueResult mergedEnqueue = reopened.enqueue(secondAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, mergedEnqueue.status());
+        assertFalse(reopened.isLoadPending());
+        assertEquals(2, reopened.size());
+        List<DeferQueue.DeferredItem> raised = reopened.raiseForOwnerTurn();
+        assertEquals(2, raised.size());
+        assertTrue(raised.stream().anyMatch(i -> originalDeferId.equals(i.deferId())));
+        assertTrue(raised.stream().anyMatch(i -> mergedEnqueue.item().deferId().equals(i.deferId())));
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_recovered".equals(m.get("event")) && Integer.valueOf(1).equals(m.get("count"))));
+
+        // 5) Fresh reopen confirms both merged items are durably sealed on disk.
+        DeferQueue verified = new DeferQueue(
+                realFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-100", sealer);
+        assertFalse(verified.isLoadPending());
+        assertEquals(2, verified.size());
+        assertTrue(verified.peek(originalDeferId) != null);
+        assertTrue(verified.peek(mergedEnqueue.item().deferId()) != null);
+    }
+
+    @Test
+    public void pendingLoadClearsOnNoSuchFileExceptionAndAllowsLaterEnqueue() throws Exception {
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        // Case A: Real file deleted after a transient read IOException -> Files.readAllBytes throws
+        // NoSuchFileException on retry even though isFile() is false; loadPending clears and later
+        // enqueue succeeds.
+        File realFile = new File(tmp.newFolder("trust-nosuchfile-real"), "defer_queue.enc");
+        DeferQueue seed = new DeferQueue(
+                realFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-101", sealer);
+        CanonicalArgs.FrozenAct originalAct = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Alex").put("body", "gone-original-body"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, seed.enqueue(originalAct, "absent_presence").status());
+
+        AtomicBoolean readerOnline = new AtomicBoolean(false);
+        DeferQueue reopened = new DeferQueue(
+                realFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-101", sealer,
+                path -> {
+                    if (!readerOnline.get()) {
+                        throw new IOException("initial transient EIO");
+                    }
+                    return Files.readAllBytes(path);
+                });
+        assertTrue(reopened.isLoadPending());
+
+        // Delete the file and bring the reader back online so retry sees genuine NoSuchFileException.
+        assertTrue(realFile.delete());
+        assertFalse(realFile.isFile());
+        readerOnline.set(true);
+        audits.clear();
+
+        assertTrue(reopened.raiseForOwnerTurn().isEmpty());
+        assertFalse(reopened.isLoadPending());
+        assertEquals(0, reopened.size());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event"))
+                        && "NoSuchFileException".equals(m.get("error"))));
+        assertFalse(audits.toString().contains("defer_queue.enc"));
+
+        CanonicalArgs.FrozenAct freshAct = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Taylor").put("body", "fresh-after-nosuchfile"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult afterGone = reopened.enqueue(freshAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, afterGone.status());
+        assertFalse(reopened.isLoadPending());
+        assertEquals(1, reopened.size());
+
+        DeferQueue reloaded = new DeferQueue(
+                realFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-101", sealer);
+        assertFalse(reloaded.isLoadPending());
+        assertEquals(1, reloaded.size());
+        assertEquals(afterGone.item().deferId(), reloaded.raiseForOwnerTurn().get(0).deferId());
+
+        // Case B: Reader explicitly throws NoSuchFileException directly during an enqueue retry
+        // while isFile() returns false -> clears loadPending, audits NoSuchFileException, and enqueues.
+        File secondFile = new File(tmp.newFolder("trust-nosuchfile-enqueue"), "defer_queue.enc");
+        DeferQueue seed2 = new DeferQueue(
+                secondFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-102", sealer);
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, seed2.enqueue(originalAct, "absent_presence").status());
+
+        AtomicBoolean statOk2 = new AtomicBoolean(true);
+        AtomicInteger readAttempt = new AtomicInteger(0);
+        File flakyStatFile2 = new File(secondFile.getPath()) {
+            @Override
+            public boolean isFile() {
+                return statOk2.get() && super.isFile();
+            }
+        };
+        audits.clear();
+        DeferQueue reopened2 = new DeferQueue(
+                flakyStatFile2, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-102", sealer,
+                path -> {
+                    if (readAttempt.getAndIncrement() == 0) {
+                        throw new IOException("first read EIO");
+                    }
+                    throw new NoSuchFileException("simulated-missing-queue-path");
+                });
+        assertTrue(reopened2.isLoadPending());
+
+        statOk2.set(false);
+        audits.clear();
+        DeferQueue.EnqueueResult directEnqueue = reopened2.enqueue(freshAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, directEnqueue.status());
+        assertFalse(reopened2.isLoadPending());
+        assertEquals(1, reopened2.size());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event"))
+                        && "NoSuchFileException".equals(m.get("error"))));
+        assertFalse(audits.toString().contains("simulated-missing-queue-path"));
+        assertFalse(audits.toString().contains("defer_queue.enc"));
+    }
+
+    @Test
+    public void replayDeferredUsesSingleAtomicLookupSnapshotUnderConcurrentRecovery() throws Exception {
+        File queueFile = new File(tmp.newFolder("trust-atomic-replay-race"), "defer_queue.enc");
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = Collections.synchronizedList(new ArrayList<>());
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        DeferQueue seed = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-110", sealer);
+        CanonicalArgs.FrozenAct act = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Jordan").put("body", "concurrent-recovery-body"),
+                false, false, false, false, true);
+        String deferId = seed.enqueue(act, "absent_presence").item().deferId();
+
+        OriginGate gate = new OriginGate(audits::add);
+        OwnerPresence presence = new OwnerPresence(clock::get, audits::add);
+        OriginGate.Turn turn = gate.openOwnerTurn(
+                OriginGate.TurnChannel.TYPED, false, 1001, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
+
+        // With DeferQueue's fair lock, queueing the recovery thread on queue.size() before the
+        // lookup exits guarantees FIFO handoff: if replayDeferred were split back into
+        // peek(deferId) + isLoadPending(), the recovery thread clears loadPending before
+        // isLoadPending() acquires the lock and replayDeferred wrongly reports
+        // "deferred item not found or expired".
+        final int trials = 8;
+        for (int trial = 0; trial < trials; trial++) {
+            AtomicBoolean readable = new AtomicBoolean(false);
+            AtomicBoolean armRecovery = new AtomicBoolean(false);
+            AtomicBoolean callingSize = new AtomicBoolean(false);
+            CountDownLatch t2Ready = new CountDownLatch(1);
+            CountDownLatch inLookup = new CountDownLatch(1);
+            AtomicReference<Thread> recoveryThreadRef = new AtomicReference<>();
+
+            DeferQueue queue = new DeferQueue(
+                    queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-110", sealer,
+                    path -> {
+                        if (armRecovery.compareAndSet(true, false)) {
+                            inLookup.countDown();
+                            Thread t2 = recoveryThreadRef.get();
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (t2 != null && t2.isAlive()
+                                    && !(callingSize.get() && t2.getState() == Thread.State.WAITING)
+                                    && System.nanoTime() < deadline) {
+                                Thread.onSpinWait();
+                            }
+                            assertTrue("recovery thread did not park on DeferQueue lock",
+                                    callingSize.get() && t2 != null && t2.getState() == Thread.State.WAITING);
+                            readable.set(true);
+                            throw new IOException("transient read failure during lookup");
+                        }
+                        if (!readable.get()) {
+                            throw new IOException("initial transient read failure");
+                        }
+                        return Files.readAllBytes(path);
+                    });
+            assertTrue(queue.isLoadPending());
+
+            TrustedPath tp = new TrustedPath(
+                    gate, presence, queue, () -> true, audits::add,
+                    null, null, null, null, ignored -> com.vos.actuator.FastTools.Status.VERIFIED,
+                    TrustedPath.VerifiedEarcon.NOOP);
+
+            AtomicInteger recoveredSize = new AtomicInteger(-1);
+            AtomicReference<Throwable> t2Error = new AtomicReference<>();
+            Thread recoveryThread = new Thread(() -> {
+                try {
+                    t2Ready.countDown();
+                    assertTrue(inLookup.await(5, TimeUnit.SECONDS));
+                    callingSize.set(true);
+                    recoveredSize.set(queue.size());
+                } catch (Throwable t) {
+                    t2Error.set(t);
+                }
+            }, "defer-queue-recovery-" + trial);
+            recoveryThread.setDaemon(true);
+            recoveryThreadRef.set(recoveryThread);
+            recoveryThread.start();
+            assertTrue(t2Ready.await(5, TimeUnit.SECONDS));
+
+            armRecovery.set(true);
+            TrustedPath.Outcome outcome = tp.replayDeferred(turn.turnId(), 1001, deferId);
+
+            recoveryThread.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse("recovery thread did not finish in time", recoveryThread.isAlive());
+            assertNull("unexpected error on recovery thread: " + t2Error.get(), t2Error.get());
+            assertEquals(1, recoveredSize.get());
+            assertFalse(queue.isLoadPending());
+            assertEquals(TrustedPath.Status.FAILED, outcome.status());
+            assertEquals("defer queue temporarily unavailable", outcome.detail());
+        }
     }
 }
