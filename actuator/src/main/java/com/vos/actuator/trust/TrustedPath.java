@@ -290,9 +290,10 @@ public final class TrustedPath {
             return new Outcome(Status.UNAUTHORIZED, "replay requires an open owner turn: " + gate.reason(), null, null);
         }
 
-        DeferQueue.DeferredItem peeked = deferQueue.peek(deferId);
+        DeferQueue.PeekResult lookup = deferQueue.lookup(deferId);
+        DeferQueue.DeferredItem peeked = lookup.item();
         if (peeked == null) {
-            if (deferQueue.isLoadPending()) {
+            if (lookup.loadPending()) {
                 return new Outcome(Status.FAILED, "defer queue temporarily unavailable", null, null);
             }
             return new Outcome(Status.FAILED, "deferred item not found or expired", null, null);
