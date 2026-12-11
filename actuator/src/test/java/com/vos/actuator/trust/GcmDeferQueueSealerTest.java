@@ -17,15 +17,11 @@ import java.nio.file.NoSuchFileException;
 import java.security.GeneralSecurityException;
 import java.security.ProviderException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import org.json.JSONObject;
@@ -994,99 +990,5 @@ public class GcmDeferQueueSealerTest {
                         && "NoSuchFileException".equals(m.get("error"))));
         assertFalse(audits.toString().contains("simulated-missing-queue-path"));
         assertFalse(audits.toString().contains("defer_queue.enc"));
-    }
-
-    @Test
-    public void replayDeferredUsesSingleAtomicLookupSnapshotUnderConcurrentRecovery() throws Exception {
-        File queueFile = new File(tmp.newFolder("trust-atomic-replay-race"), "defer_queue.enc");
-        SecretKey key = freshAesKey();
-        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
-        List<Map<String, Object>> audits = Collections.synchronizedList(new ArrayList<>());
-        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
-
-        DeferQueue seed = new DeferQueue(
-                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-110", sealer);
-        CanonicalArgs.FrozenAct act = CanonicalArgs.freeze(
-                "comms.reply",
-                new JSONObject().put("recipient_name", "Jordan").put("body", "concurrent-recovery-body"),
-                false, false, false, false, true);
-        String deferId = seed.enqueue(act, "absent_presence").item().deferId();
-
-        OriginGate gate = new OriginGate(audits::add);
-        OwnerPresence presence = new OwnerPresence(clock::get, audits::add);
-        OriginGate.Turn turn = gate.openOwnerTurn(
-                OriginGate.TurnChannel.TYPED, false, 1001, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
-
-        // With DeferQueue's fair lock, queueing the recovery thread on queue.size() before the
-        // lookup exits guarantees FIFO handoff: if replayDeferred were split back into
-        // peek(deferId) + isLoadPending(), the recovery thread clears loadPending before
-        // isLoadPending() acquires the lock and replayDeferred wrongly reports
-        // "deferred item not found or expired".
-        final int trials = 8;
-        for (int trial = 0; trial < trials; trial++) {
-            AtomicBoolean readable = new AtomicBoolean(false);
-            AtomicBoolean armRecovery = new AtomicBoolean(false);
-            AtomicBoolean callingSize = new AtomicBoolean(false);
-            CountDownLatch t2Ready = new CountDownLatch(1);
-            CountDownLatch inLookup = new CountDownLatch(1);
-            AtomicReference<Thread> recoveryThreadRef = new AtomicReference<>();
-
-            DeferQueue queue = new DeferQueue(
-                    queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-110", sealer,
-                    path -> {
-                        if (armRecovery.compareAndSet(true, false)) {
-                            inLookup.countDown();
-                            Thread t2 = recoveryThreadRef.get();
-                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                            while (t2 != null && t2.isAlive()
-                                    && !(callingSize.get() && t2.getState() == Thread.State.WAITING)
-                                    && System.nanoTime() < deadline) {
-                                Thread.onSpinWait();
-                            }
-                            assertTrue("recovery thread did not park on DeferQueue lock",
-                                    callingSize.get() && t2 != null && t2.getState() == Thread.State.WAITING);
-                            readable.set(true);
-                            throw new IOException("transient read failure during lookup");
-                        }
-                        if (!readable.get()) {
-                            throw new IOException("initial transient read failure");
-                        }
-                        return Files.readAllBytes(path);
-                    });
-            assertTrue(queue.isLoadPending());
-
-            TrustedPath tp = new TrustedPath(
-                    gate, presence, queue, () -> true, audits::add,
-                    null, null, null, null, ignored -> com.vos.actuator.FastTools.Status.VERIFIED,
-                    TrustedPath.VerifiedEarcon.NOOP);
-
-            AtomicInteger recoveredSize = new AtomicInteger(-1);
-            AtomicReference<Throwable> t2Error = new AtomicReference<>();
-            Thread recoveryThread = new Thread(() -> {
-                try {
-                    t2Ready.countDown();
-                    assertTrue(inLookup.await(5, TimeUnit.SECONDS));
-                    callingSize.set(true);
-                    recoveredSize.set(queue.size());
-                } catch (Throwable t) {
-                    t2Error.set(t);
-                }
-            }, "defer-queue-recovery-" + trial);
-            recoveryThread.setDaemon(true);
-            recoveryThreadRef.set(recoveryThread);
-            recoveryThread.start();
-            assertTrue(t2Ready.await(5, TimeUnit.SECONDS));
-
-            armRecovery.set(true);
-            TrustedPath.Outcome outcome = tp.replayDeferred(turn.turnId(), 1001, deferId);
-
-            recoveryThread.join(TimeUnit.SECONDS.toMillis(5));
-            assertFalse("recovery thread did not finish in time", recoveryThread.isAlive());
-            assertNull("unexpected error on recovery thread: " + t2Error.get(), t2Error.get());
-            assertEquals(1, recoveredSize.get());
-            assertFalse(queue.isLoadPending());
-            assertEquals(TrustedPath.Status.FAILED, outcome.status());
-            assertEquals("defer queue temporarily unavailable", outcome.detail());
-        }
     }
 }

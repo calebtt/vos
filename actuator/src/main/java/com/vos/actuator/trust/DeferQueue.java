@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import org.json.JSONArray;
@@ -130,7 +129,6 @@ public final class DeferQueue {
     private final String currentBootId;
     private final Sealer sealer;
     private final FileReader fileReader;
-    private final ReentrantLock lock = new ReentrantLock(true);
     private final List<DeferredItem> items = new ArrayList<>();
     private long ttlMs;
     private boolean loadPending;
@@ -184,31 +182,16 @@ public final class DeferQueue {
      * disk is kept untouched, reads are not authoritative empty results, and later operations
      * retry loading before reading or persisting.
      */
-    public boolean isLoadPending() {
-        lock.lock();
-        try {
-            return loadPending;
-        } finally {
-            lock.unlock();
-        }
+    public synchronized boolean isLoadPending() {
+        return loadPending;
     }
 
-    public long ttlMs() {
-        lock.lock();
-        try {
-            return ttlMs;
-        } finally {
-            lock.unlock();
-        }
+    public synchronized long ttlMs() {
+        return ttlMs;
     }
 
-    public void setTtlMs(long newTtlMs) {
-        lock.lock();
-        try {
-            this.ttlMs = clampTtl(newTtlMs);
-        } finally {
-            lock.unlock();
-        }
+    public synchronized void setTtlMs(long newTtlMs) {
+        this.ttlMs = clampTtl(newTtlMs);
     }
 
     /**
@@ -219,80 +202,70 @@ public final class DeferQueue {
      * empty queue from a pending load must check {@link #isLoadPending()} or use
      * {@link #lookup(String)}.
      */
-    public int size() {
-        lock.lock();
-        try {
-            if (!ensureLoadedLocked(false)) {
-                return 0;
-            }
-            pruneExpiredLocked(clockMs.getAsLong());
-            return items.size();
-        } finally {
-            lock.unlock();
+    public synchronized int size() {
+        if (!ensureLoadedLocked(false)) {
+            return 0;
         }
+        pruneExpiredLocked(clockMs.getAsLong());
+        return items.size();
     }
 
     /** Enqueues a deferred irreversible act; never silently evicts existing entries when full. */
-    public EnqueueResult enqueue(CanonicalArgs.FrozenAct act, String reason) {
+    public synchronized EnqueueResult enqueue(CanonicalArgs.FrozenAct act, String reason) {
         Objects.requireNonNull(act, "act");
-        lock.lock();
-        try {
-            if (act.containsSecret()) {
-                auditEvent("defer.refused_secret", Map.of(
-                        "tool", act.toolName(),
-                        "args_sha256", act.argsSha256()));
-                return new EnqueueResult(EnqueueStatus.REFUSED_SECRET, null, "secret-bearing acts are never deferred");
-            }
-            if (!ensureLoadedLocked(true)) {
-                auditEvent("defer.persist_failed", Map.of("error", pendingLoadErrorName()));
-                return new EnqueueResult(EnqueueStatus.PERSIST_FAILED, null, "could not persist defer queue");
-            }
-            long now = clockMs.getAsLong();
-            pruneExpiredLocked(now);
-
-            for (DeferredItem existing : items) {
-                if (existing.toolName().equals(act.toolName()) && existing.argsSha256().equals(act.argsSha256())) {
-                    return new EnqueueResult(EnqueueStatus.DEDUPLICATED, existing, "already deferred");
-                }
-            }
-            if (items.size() >= MAX_ENTRIES) {
-                auditEvent("defer.queue_full", Map.of(
-                        "tool", act.toolName(),
-                        "args_sha256", act.argsSha256(),
-                        "capacity", MAX_ENTRIES));
-                return new EnqueueResult(EnqueueStatus.QUEUE_FULL, null, "defer queue is full (" + MAX_ENTRIES + ")");
-            }
-
-            DeferredItem item = new DeferredItem(
-                    "def_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
-                    act.toolName(),
-                    act.tier(),
-                    act.canonicalArgsJson(),
-                    act.argsSha256(),
-                    act.announcementText(),
-                    act.announcementSha256(),
-                    act.isUiTap(),
-                    now,
-                    now + ttlMs,
-                    reason == null ? "absent_presence" : reason);
-            items.add(item);
-            if (!persistLocked()) {
-                items.remove(items.size() - 1);
-                return new EnqueueResult(EnqueueStatus.PERSIST_FAILED, null, "could not persist defer queue");
-            }
-            Map<String, Object> fields = new LinkedHashMap<>();
-            fields.put("defer_id", item.deferId());
-            fields.put("tool", item.toolName());
-            fields.put("tier", item.tier().name());
-            fields.put("args_sha256", item.argsSha256());
-            fields.put("announcement_sha256", item.announcementSha256());
-            fields.put("replan_required", item.replanRequired());
-            fields.put("reason", item.reason());
-            auditEvent("defer.enqueued", fields);
-            return new EnqueueResult(EnqueueStatus.ENQUEUED, item, "deferred until next owner turn");
-        } finally {
-            lock.unlock();
+        if (act.containsSecret()) {
+            auditEvent("defer.refused_secret", Map.of(
+                    "tool", act.toolName(),
+                    "args_sha256", act.argsSha256()));
+            return new EnqueueResult(EnqueueStatus.REFUSED_SECRET, null, "secret-bearing acts are never deferred");
         }
+        if (!ensureLoadedLocked(true)) {
+            auditEvent("defer.persist_failed", Map.of("error", pendingLoadErrorName()));
+            return new EnqueueResult(EnqueueStatus.PERSIST_FAILED, null, "could not persist defer queue");
+        }
+        long now = clockMs.getAsLong();
+        pruneExpiredLocked(now);
+
+        for (DeferredItem existing : items) {
+            if (existing.toolName().equals(act.toolName()) && existing.argsSha256().equals(act.argsSha256())) {
+                return new EnqueueResult(EnqueueStatus.DEDUPLICATED, existing, "already deferred");
+            }
+        }
+        if (items.size() >= MAX_ENTRIES) {
+            auditEvent("defer.queue_full", Map.of(
+                    "tool", act.toolName(),
+                    "args_sha256", act.argsSha256(),
+                    "capacity", MAX_ENTRIES));
+            return new EnqueueResult(EnqueueStatus.QUEUE_FULL, null, "defer queue is full (" + MAX_ENTRIES + ")");
+        }
+
+        DeferredItem item = new DeferredItem(
+                "def_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
+                act.toolName(),
+                act.tier(),
+                act.canonicalArgsJson(),
+                act.argsSha256(),
+                act.announcementText(),
+                act.announcementSha256(),
+                act.isUiTap(),
+                now,
+                now + ttlMs,
+                reason == null ? "absent_presence" : reason);
+        items.add(item);
+        if (!persistLocked()) {
+            items.remove(items.size() - 1);
+            return new EnqueueResult(EnqueueStatus.PERSIST_FAILED, null, "could not persist defer queue");
+        }
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("defer_id", item.deferId());
+        fields.put("tool", item.toolName());
+        fields.put("tier", item.tier().name());
+        fields.put("args_sha256", item.argsSha256());
+        fields.put("announcement_sha256", item.announcementSha256());
+        fields.put("replan_required", item.replanRequired());
+        fields.put("reason", item.reason());
+        auditEvent("defer.enqueued", fields);
+        return new EnqueueResult(EnqueueStatus.ENQUEUED, item, "deferred until next owner turn");
     }
 
     /**
@@ -304,21 +277,16 @@ public final class DeferQueue {
      * {@code defer.load_failed}, leaves {@link #isLoadPending()} {@code true}, and returns an
      * empty list without touching the file.
      */
-    public List<DeferredItem> raiseForOwnerTurn() {
-        lock.lock();
-        try {
-            if (!ensureLoadedLocked(true)) {
-                return List.of();
-            }
-            long now = clockMs.getAsLong();
-            boolean pruned = pruneExpiredLocked(now);
-            if (pruned && !persistListLocked(items)) {
-                auditEvent("defer.prune_persist_failed", Map.of("remaining", items.size()));
-            }
-            return List.copyOf(items);
-        } finally {
-            lock.unlock();
+    public synchronized List<DeferredItem> raiseForOwnerTurn() {
+        if (!ensureLoadedLocked(true)) {
+            return List.of();
         }
+        long now = clockMs.getAsLong();
+        boolean pruned = pruneExpiredLocked(now);
+        if (pruned && !persistListLocked(items)) {
+            auditEvent("defer.prune_persist_failed", Map.of("remaining", items.size()));
+        }
+        return List.copyOf(items);
     }
 
     /**
@@ -326,32 +294,27 @@ public final class DeferQueue {
      * matching item (or {@code null} if missing, expired, or unreadable) and whether
      * {@link #isLoadPending()} remained {@code true} after any retry.
      */
-    public PeekResult lookup(String deferId) {
-        lock.lock();
-        try {
-            if (deferId == null || deferId.isBlank()) {
-                return new PeekResult(null, loadPending);
-            }
-            if (!ensureLoadedLocked(true)) {
-                return new PeekResult(null, true);
-            }
-            pruneExpiredLocked(clockMs.getAsLong());
-            for (DeferredItem item : items) {
-                if (item.deferId().equals(deferId)) {
-                    return new PeekResult(item, false);
-                }
-            }
-            return new PeekResult(null, false);
-        } finally {
-            lock.unlock();
+    public synchronized PeekResult lookup(String deferId) {
+        if (deferId == null || deferId.isBlank()) {
+            return new PeekResult(null, loadPending);
         }
+        if (!ensureLoadedLocked(true)) {
+            return new PeekResult(null, true);
+        }
+        pruneExpiredLocked(clockMs.getAsLong());
+        for (DeferredItem item : items) {
+            if (item.deferId().equals(deferId)) {
+                return new PeekResult(item, false);
+            }
+        }
+        return new PeekResult(null, false);
     }
 
     /**
      * Returns an active deferred item without removing it, or {@code null} if missing, expired, or
      * if the sealed queue is still unreadable ({@link #isLoadPending()}).
      */
-    public DeferredItem peek(String deferId) {
+    public synchronized DeferredItem peek(String deferId) {
         return lookup(deferId).item();
     }
 
@@ -361,49 +324,44 @@ public final class DeferQueue {
      * expired, unreadable ({@link #isLoadPending()}), or if durable persistence failed (fail
      * closed).
      */
-    public DeferredItem consume(String deferId) {
-        lock.lock();
-        try {
-            if (deferId == null || deferId.isBlank()) {
-                return null;
-            }
-            if (!ensureLoadedLocked(true)) {
-                return null;
-            }
-            long now = clockMs.getAsLong();
-            pruneExpiredLocked(now);
-            int foundIdx = -1;
-            for (int i = 0; i < items.size(); i++) {
-                if (items.get(i).deferId().equals(deferId)) {
-                    foundIdx = i;
-                    break;
-                }
-            }
-            if (foundIdx < 0) {
-                return null;
-            }
-            DeferredItem target = items.get(foundIdx);
-            List<DeferredItem> remaining = new ArrayList<>(items.size() - 1);
-            for (int i = 0; i < items.size(); i++) {
-                if (i != foundIdx) {
-                    remaining.add(items.get(i));
-                }
-            }
-            if (!persistListLocked(remaining)) {
-                auditEvent("defer.consume_persist_failed", Map.of(
-                        "defer_id", target.deferId(),
-                        "tool", target.toolName()));
-                return null;
-            }
-            items.remove(foundIdx);
-            auditEvent("defer.consumed", Map.of(
-                    "defer_id", target.deferId(),
-                    "tool", target.toolName(),
-                    "args_sha256", target.argsSha256()));
-            return target;
-        } finally {
-            lock.unlock();
+    public synchronized DeferredItem consume(String deferId) {
+        if (deferId == null || deferId.isBlank()) {
+            return null;
         }
+        if (!ensureLoadedLocked(true)) {
+            return null;
+        }
+        long now = clockMs.getAsLong();
+        pruneExpiredLocked(now);
+        int foundIdx = -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).deferId().equals(deferId)) {
+                foundIdx = i;
+                break;
+            }
+        }
+        if (foundIdx < 0) {
+            return null;
+        }
+        DeferredItem target = items.get(foundIdx);
+        List<DeferredItem> remaining = new ArrayList<>(items.size() - 1);
+        for (int i = 0; i < items.size(); i++) {
+            if (i != foundIdx) {
+                remaining.add(items.get(i));
+            }
+        }
+        if (!persistListLocked(remaining)) {
+            auditEvent("defer.consume_persist_failed", Map.of(
+                    "defer_id", target.deferId(),
+                    "tool", target.toolName()));
+            return null;
+        }
+        items.remove(foundIdx);
+        auditEvent("defer.consumed", Map.of(
+                "defer_id", target.deferId(),
+                "tool", target.toolName(),
+                "args_sha256", target.argsSha256()));
+        return target;
     }
 
     private boolean pruneExpiredLocked(long now) {
