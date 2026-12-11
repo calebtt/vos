@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.util.Arrays;
+import java.util.Objects;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -25,17 +26,30 @@ public final class KeystoreSealer implements Sealer {
     private static final int IV_BYTES = 12;
     private static final int TAG_BITS = 128;
 
-    private final String alias;
+    interface KeyProvider {
+        SecretKey get() throws GeneralSecurityException, IOException;
+    }
+
+    private final KeyProvider keyProvider;
 
     public KeystoreSealer(String alias) {
-        this.alias = alias;
+        String nonNullAlias = Objects.requireNonNull(alias, "alias");
+        this.keyProvider = () -> keystoreKey(nonNullAlias);
+    }
+
+    KeystoreSealer(KeyProvider keyProvider) {
+        this.keyProvider = Objects.requireNonNull(keyProvider, "keyProvider");
     }
 
     @Override
     public byte[] seal(byte[] plain) throws IOException {
         try {
+            SecretKey secretKey = keyProvider.get();
+            if (secretKey == null) {
+                throw new IOException("memory seal failed");
+            }
             Cipher c = Cipher.getInstance(TRANSFORM);
-            c.init(Cipher.ENCRYPT_MODE, key()); // the Keystore picks a fresh random IV
+            c.init(Cipher.ENCRYPT_MODE, secretKey); // the Keystore picks a fresh random IV
             byte[] iv = c.getIV();
             if (iv == null || iv.length != IV_BYTES) {
                 throw new IOException("unexpected IV length");
@@ -44,8 +58,8 @@ public final class KeystoreSealer implements Sealer {
             byte[] out = Arrays.copyOf(iv, IV_BYTES + body.length);
             System.arraycopy(body, 0, out, IV_BYTES, body.length);
             return out;
-        } catch (GeneralSecurityException e) {
-            throw new IOException("seal failed: " + e.getClass().getSimpleName(), e);
+        } catch (GeneralSecurityException | RuntimeException e) {
+            throw new IOException("memory seal failed", e);
         }
     }
 
@@ -55,15 +69,19 @@ public final class KeystoreSealer implements Sealer {
             throw new IOException("sealed store too short");
         }
         try {
+            SecretKey secretKey = keyProvider.get();
+            if (secretKey == null) {
+                throw new IOException("memory open failed");
+            }
             Cipher c = Cipher.getInstance(TRANSFORM);
-            c.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(TAG_BITS, sealed, 0, IV_BYTES));
+            c.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(TAG_BITS, sealed, 0, IV_BYTES));
             return c.doFinal(sealed, IV_BYTES, sealed.length - IV_BYTES);
-        } catch (GeneralSecurityException e) {
-            throw new IOException("open failed: " + e.getClass().getSimpleName(), e);
+        } catch (GeneralSecurityException | RuntimeException e) {
+            throw new IOException("memory open failed", e);
         }
     }
 
-    private SecretKey key() throws GeneralSecurityException, IOException {
+    private static SecretKey keystoreKey(String alias) throws GeneralSecurityException, IOException {
         KeyStore ks = KeyStore.getInstance(STORE);
         ks.load(null);
         KeyStore.Entry entry = ks.getEntry(alias, null);

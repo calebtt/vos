@@ -9,6 +9,8 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.ProviderException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -231,5 +233,80 @@ public class OwnerVaultTest {
                                 VaultEntry.Sensitivity.LOGIN_SECRET)
                         .secretField("password", "abc")
                         .build());
+    }
+
+    @Test
+    public void aesGcmVaultSealerConvertsKeySupplierRuntimeExceptionsAndDoesNotSwallowError() {
+        byte[] plain = "vault-secret-marker".getBytes(StandardCharsets.UTF_8);
+        byte[] aad = "vos.vault:spotify".getBytes(StandardCharsets.UTF_8);
+        byte[] dummySealed = new byte[48];
+        dummySealed[0] = 1;
+        dummySealed[1] = 12;
+
+        AesGcmVaultSealer providerFailing = new AesGcmVaultSealer(() -> {
+            throw new ProviderException("strongbox hardware busy");
+        });
+        GeneralSecurityException sealProv = assertThrows(
+                GeneralSecurityException.class, () -> providerFailing.seal(plain, aad));
+        GeneralSecurityException openProv = assertThrows(
+                GeneralSecurityException.class, () -> providerFailing.open(dummySealed, aad));
+        assertEquals("vault seal failed", sealProv.getMessage());
+        assertEquals("vault open failed", openProv.getMessage());
+
+        AesGcmVaultSealer illegalStateFailing = new AesGcmVaultSealer(() -> {
+            throw new IllegalStateException("cannot load actuator vault keystore key");
+        });
+        assertThrows(GeneralSecurityException.class, () -> illegalStateFailing.seal(plain, aad));
+        assertThrows(GeneralSecurityException.class, () -> illegalStateFailing.open(dummySealed, aad));
+
+        AesGcmVaultSealer nullKeySealer = new AesGcmVaultSealer(() -> null);
+        assertThrows(GeneralSecurityException.class, () -> nullKeySealer.seal(plain, aad));
+        assertThrows(GeneralSecurityException.class, () -> nullKeySealer.open(dummySealed, aad));
+
+        AesGcmVaultSealer errorSealer = new AesGcmVaultSealer(() -> {
+            throw new AssertionError("fatal key error");
+        });
+        assertThrows(AssertionError.class, () -> errorSealer.seal(plain, aad));
+        assertThrows(AssertionError.class, () -> errorSealer.open(dummySealed, aad));
+    }
+
+    @Test
+    public void ownerVaultFailsClosedWhenKeystoreSupplierThrowsRuntimeException() throws Exception {
+        vault.put(spotifyLogin(), "settings");
+        auditLines.clear();
+
+        OwnerVault brokenKeyVault = new OwnerVault(
+                vaultDir,
+                new AesGcmVaultSealer(() -> {
+                    throw new ProviderException("strongbox unavailable");
+                }),
+                auditLines::add,
+                auditWritable::get,
+                () -> 59_000L);
+
+        // listDirectory must not crash: skips unreadable entry and records vault.unreadable.
+        List<VaultEntry.Handle> handles = brokenKeyVault.listDirectory();
+        assertTrue(handles.isEmpty());
+        assertTrue(auditLines.stream().anyMatch(m ->
+                "vault.unreadable".equals(m.get("event"))
+                        && "spotify".equals(m.get("id"))
+                        && "GeneralSecurityException".equals(m.get("error"))));
+
+        // resolveForFill must not crash: vetoes as unreadable and records vault.fill_vetoed.
+        OwnerVault.FillRequest req = new OwnerVault.FillRequest(
+                "vault://login/spotify", "password", "owner_turn:t1", true, false,
+                Set.of("com.spotify.music"), "com.spotify.music", null,
+                true, true, false);
+        try (OwnerVault.FillResolution res = brokenKeyVault.resolveForFill(req)) {
+            assertFalse(res.allowed);
+            assertEquals("permission_denied", res.vetoReason);
+            assertEquals("vault entry unreadable", res.detail);
+            assertNull(res.valueChars());
+        }
+        assertTrue(auditLines.stream().anyMatch(m -> "vault.fill_vetoed".equals(m.get("event"))));
+        assertFalse(auditLines.toString().contains("Sup3r-S3cret-Pass!"));
+
+        // put converts the unchecked Keystore error to its declared GeneralSecurityException.
+        assertThrows(GeneralSecurityException.class, () -> brokenKeyVault.put(spotifyLogin(), "settings"));
     }
 }
