@@ -30,6 +30,7 @@ import com.vos.actuator.timer.TimerScheduler;
 import com.vos.actuator.tools.Scratchpad;
 import com.vos.actuator.trust.ActuatorTrustCoordinator;
 import com.vos.actuator.trust.DeferQueue;
+import com.vos.actuator.trust.GcmDeferQueueSealer;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.trust.TrustedPath;
 import com.vos.actuator.ui.AppMemory;
@@ -514,27 +515,9 @@ public final class ActuatorApp extends Application {
             } catch (Settings.SettingNotFoundException | RuntimeException e) {
                 bootId = "boot-proc-" + android.os.Process.myPid();
             }
-            AesGcmVaultSealer gcm = new AesGcmVaultSealer(ActuatorKeystoreKeys::vaultWrapper);
-            byte[] aad = "vos.defer_queue.v1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            DeferQueue.Sealer deferSealer = new DeferQueue.Sealer() {
-                @Override
-                public byte[] seal(byte[] plaintext) throws java.io.IOException {
-                    try {
-                        return gcm.seal(plaintext, aad);
-                    } catch (java.security.GeneralSecurityException e) {
-                        throw new java.io.IOException("defer queue seal failed", e);
-                    }
-                }
-
-                @Override
-                public byte[] unseal(byte[] ciphertext) throws java.io.IOException {
-                    try {
-                        return gcm.open(ciphertext, aad);
-                    } catch (java.security.GeneralSecurityException e) {
-                        throw new java.io.IOException("defer queue unseal failed", e);
-                    }
-                }
-            };
+            DeferQueue.Sealer deferSealer = new GcmDeferQueueSealer(
+                    new AesGcmVaultSealer(ActuatorKeystoreKeys::vaultWrapper),
+                    "vos.defer_queue.v1".getBytes(java.nio.charset.StandardCharsets.UTF_8));
             DeferQueue deferQueue = new DeferQueue(
                     new File(getFilesDir(), "trust/defer_queue.enc"),
                     System::currentTimeMillis,

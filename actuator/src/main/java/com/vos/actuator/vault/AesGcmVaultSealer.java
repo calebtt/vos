@@ -3,6 +3,7 @@ package com.vos.actuator.vault;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.function.Supplier;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
@@ -22,22 +23,34 @@ public final class AesGcmVaultSealer implements VaultSealer {
     private final Supplier<SecretKey> key;
 
     public AesGcmVaultSealer(Supplier<SecretKey> key) {
-        this.key = key;
+        this.key = Objects.requireNonNull(key, "key");
     }
 
     @Override
     public byte[] seal(byte[] plain, byte[] aad) throws GeneralSecurityException {
-        Cipher c = Cipher.getInstance(TRANSFORM);
-        c.init(Cipher.ENCRYPT_MODE, key.get());
-        c.updateAAD(aad);
-        byte[] ct = c.doFinal(plain);
-        byte[] iv = c.getIV();
-        return ByteBuffer.allocate(2 + iv.length + ct.length)
-                .put(VERSION)
-                .put((byte) iv.length)
-                .put(iv)
-                .put(ct)
-                .array();
+        try {
+            SecretKey secretKey = key.get();
+            if (secretKey == null) {
+                throw new GeneralSecurityException(
+                        "vault seal failed", new IllegalStateException("vault key unavailable"));
+            }
+            Cipher c = Cipher.getInstance(TRANSFORM);
+            c.init(Cipher.ENCRYPT_MODE, secretKey);
+            c.updateAAD(aad);
+            byte[] ct = c.doFinal(plain);
+            byte[] iv = c.getIV();
+            if (iv == null || iv.length < 12 || iv.length > 255) {
+                throw new GeneralSecurityException("vault seal failed");
+            }
+            return ByteBuffer.allocate(2 + iv.length + ct.length)
+                    .put(VERSION)
+                    .put((byte) iv.length)
+                    .put(iv)
+                    .put(ct)
+                    .array();
+        } catch (RuntimeException e) {
+            throw new GeneralSecurityException("vault seal failed", e);
+        }
     }
 
     @Override
@@ -49,10 +62,19 @@ public final class AesGcmVaultSealer implements VaultSealer {
         if (ivLen < 12 || sealed.length < 2 + ivLen + 16) {
             throw new GeneralSecurityException("truncated vault sealed data");
         }
-        Cipher c = Cipher.getInstance(TRANSFORM);
-        c.init(Cipher.DECRYPT_MODE, key.get(),
-                new GCMParameterSpec(128, Arrays.copyOfRange(sealed, 2, 2 + ivLen)));
-        c.updateAAD(aad);
-        return c.doFinal(sealed, 2 + ivLen, sealed.length - 2 - ivLen);
+        try {
+            SecretKey secretKey = key.get();
+            if (secretKey == null) {
+                throw new GeneralSecurityException(
+                        "vault open failed", new IllegalStateException("vault key unavailable"));
+            }
+            Cipher c = Cipher.getInstance(TRANSFORM);
+            c.init(Cipher.DECRYPT_MODE, secretKey,
+                    new GCMParameterSpec(128, Arrays.copyOfRange(sealed, 2, 2 + ivLen)));
+            c.updateAAD(aad);
+            return c.doFinal(sealed, 2 + ivLen, sealed.length - 2 - ivLen);
+        } catch (RuntimeException e) {
+            throw new GeneralSecurityException("vault open failed", e);
+        }
     }
 }

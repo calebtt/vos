@@ -64,6 +64,22 @@ public final class DeferQueue {
             long expiresAtMs,
             String reason) { }
 
+    /**
+     * Signals that the at-rest {@link Sealer} backend (e.g. Android Keystore / StrongBox) is
+     * temporarily unavailable rather than the sealed queue file being tampered or malformed.
+     * {@link DeferQueue} keeps the existing file untouched and retries unsealing before any later
+     * read or persist.
+     */
+    public static final class SealerUnavailableException extends IOException {
+        public SealerUnavailableException(String message) {
+            super(message);
+        }
+
+        public SealerUnavailableException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /** Optional at-rest encryption seam (Android Keystore AES-GCM on device; passthrough in JVM tests). */
     public interface Sealer {
         byte[] seal(byte[] plaintext) throws IOException;
@@ -85,6 +101,7 @@ public final class DeferQueue {
     private final Sealer sealer;
     private final List<DeferredItem> items = new ArrayList<>();
     private long ttlMs;
+    private boolean loadPending;
 
     /** In-memory constructor for unit tests (no disk persistence). */
     public DeferQueue(LongSupplier clockMs, Consumer<Map<String, Object>> audit) {
@@ -113,7 +130,17 @@ public final class DeferQueue {
         }
         this.currentBootId = trimmedBoot;
         this.sealer = sealer == null ? Sealer.PASSTHROUGH : sealer;
-        loadFromDisk();
+        loadFromDisk(true);
+    }
+
+    /**
+     * Returns {@code true} while an existing sealed queue file could not be unsealed due to a
+     * transient {@link Sealer} backend failure. While {@code true}, the file on disk is kept
+     * untouched, reads are not authoritative empty results, and later operations retry unsealing
+     * before reading or persisting.
+     */
+    public synchronized boolean isLoadPending() {
+        return loadPending;
     }
 
     public synchronized long ttlMs() {
@@ -125,6 +152,9 @@ public final class DeferQueue {
     }
 
     public synchronized int size() {
+        if (!ensureLoadedLocked(false)) {
+            return 0;
+        }
         pruneExpiredLocked(clockMs.getAsLong());
         return items.size();
     }
@@ -137,6 +167,10 @@ public final class DeferQueue {
                     "tool", act.toolName(),
                     "args_sha256", act.argsSha256()));
             return new EnqueueResult(EnqueueStatus.REFUSED_SECRET, null, "secret-bearing acts are never deferred");
+        }
+        if (!ensureLoadedLocked(true)) {
+            auditEvent("defer.persist_failed", Map.of("error", SealerUnavailableException.class.getSimpleName()));
+            return new EnqueueResult(EnqueueStatus.PERSIST_FAILED, null, "could not persist defer queue");
         }
         long now = clockMs.getAsLong();
         pruneExpiredLocked(now);
@@ -186,8 +220,15 @@ public final class DeferQueue {
     /**
      * Prunes expired entries and returns all pending deferred acts to raise at the next owner turn.
      * Raising an item NEVER dispatches it automatically.
+     *
+     * <p>If an earlier load failed with {@link SealerUnavailableException}, retries unsealing
+     * first; if still unavailable, audits {@code defer.load_failed}, leaves
+     * {@link #isLoadPending()} {@code true}, and returns an empty list without touching the file.
      */
     public synchronized List<DeferredItem> raiseForOwnerTurn() {
+        if (!ensureLoadedLocked(true)) {
+            return List.of();
+        }
         long now = clockMs.getAsLong();
         boolean pruned = pruneExpiredLocked(now);
         if (pruned && !persistListLocked(items)) {
@@ -196,9 +237,15 @@ public final class DeferQueue {
         return List.copyOf(items);
     }
 
-    /** Returns an active deferred item without removing it, or {@code null} if missing/expired. */
+    /**
+     * Returns an active deferred item without removing it, or {@code null} if missing, expired, or
+     * if the sealed queue is still unreadable ({@link #isLoadPending()}).
+     */
     public synchronized DeferredItem peek(String deferId) {
         if (deferId == null || deferId.isBlank()) {
+            return null;
+        }
+        if (!ensureLoadedLocked(true)) {
             return null;
         }
         pruneExpiredLocked(clockMs.getAsLong());
@@ -213,10 +260,14 @@ public final class DeferQueue {
     /**
      * Removes a deferred item by ID ONLY after the updated queue is durably synced to disk, so a
      * consumed item can never resurrect after an actuator restart. Returns {@code null} if missing,
-     * expired, or if durable persistence failed (fail closed).
+     * expired, unreadable ({@link #isLoadPending()}), or if durable persistence failed (fail
+     * closed).
      */
     public synchronized DeferredItem consume(String deferId) {
         if (deferId == null || deferId.isBlank()) {
+            return null;
+        }
+        if (!ensureLoadedLocked(true)) {
             return null;
         }
         long now = clockMs.getAsLong();
@@ -268,13 +319,26 @@ public final class DeferQueue {
         return removedAny;
     }
 
-    private void loadFromDisk() {
-        if (file == null || !file.isFile()) {
-            return;
+    private boolean ensureLoadedLocked(boolean auditUnavailable) {
+        if (!loadPending) {
+            return true;
         }
+        return loadFromDisk(auditUnavailable);
+    }
+
+    private boolean loadFromDisk(boolean auditUnavailable) {
+        if (file == null || !file.isFile()) {
+            loadPending = false;
+            return true;
+        }
+        boolean wasPending = loadPending;
         try {
             byte[] sealed = Files.readAllBytes(file.toPath());
-            String raw = new String(sealer.unseal(sealed), StandardCharsets.UTF_8);
+            byte[] plain = sealer.unseal(sealed);
+            if (plain == null) {
+                throw new SealerUnavailableException("defer queue unseal failed");
+            }
+            String raw = new String(plain, StandardCharsets.UTF_8);
             JSONObject root = new JSONObject(raw);
             String storedBootId = root.optString("bootId", "");
             if (!currentBootId.equals(storedBootId)) {
@@ -283,19 +347,21 @@ public final class DeferQueue {
                         "stored_boot_id", storedBootId,
                         "current_boot_id", currentBootId));
                 items.clear();
+                loadPending = false;
                 persistLocked();
-                return;
+                return true;
             }
             JSONArray arr = root.getJSONArray("items");
             long now = clockMs.getAsLong();
-            for (int i = 0; i < arr.length() && items.size() < MAX_ENTRIES; i++) {
+            List<DeferredItem> loaded = new ArrayList<>();
+            for (int i = 0; i < arr.length() && loaded.size() < MAX_ENTRIES; i++) {
                 JSONObject o = arr.getJSONObject(i);
                 long created = o.getLong("createdAtMs");
                 long expires = o.getLong("expiresAtMs");
                 if (now >= expires || now < created) {
                     continue;
                 }
-                items.add(new DeferredItem(
+                loaded.add(new DeferredItem(
                         o.getString("deferId"),
                         o.getString("toolName"),
                         OriginGate.ActionTier.valueOf(o.getString("tier")),
@@ -308,9 +374,27 @@ public final class DeferQueue {
                         expires,
                         o.optString("reason", "absent_presence")));
             }
-        } catch (IOException | JSONException | IllegalArgumentException e) {
-            auditEvent("defer.load_failed", Map.of("error", e.getClass().getSimpleName()));
             items.clear();
+            items.addAll(loaded);
+            loadPending = false;
+            if (wasPending) {
+                auditEvent("defer.load_recovered", Map.of("count", items.size()));
+            }
+            return true;
+        } catch (SealerUnavailableException e) {
+            // Transient Keystore/sealer error: keep the existing sealed file untouched and retry later.
+            items.clear();
+            loadPending = true;
+            if (auditUnavailable) {
+                auditEvent("defer.load_failed", Map.of("error", e.getClass().getSimpleName()));
+            }
+            return false;
+        } catch (IOException | JSONException | IllegalArgumentException e) {
+            // Auth, wire-format, or JSON parse failure: fail closed to an empty queue.
+            items.clear();
+            loadPending = false;
+            auditEvent("defer.load_failed", Map.of("error", e.getClass().getSimpleName()));
+            return true;
         }
     }
 
@@ -321,6 +405,10 @@ public final class DeferQueue {
     private boolean persistListLocked(List<DeferredItem> snapshot) {
         if (file == null) {
             return true;
+        }
+        if (loadPending) {
+            auditEvent("defer.persist_failed", Map.of("error", SealerUnavailableException.class.getSimpleName()));
+            return false;
         }
         try {
             JSONArray arr = new JSONArray();
@@ -343,6 +431,9 @@ public final class DeferQueue {
             root.put("bootId", currentBootId);
             root.put("items", arr);
             byte[] payload = sealer.seal(root.toString().getBytes(StandardCharsets.UTF_8));
+            if (payload == null) {
+                throw new SealerUnavailableException("defer queue seal failed");
+            }
             File dir = file.getParentFile();
             if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
                 throw new IOException("cannot create " + dir);
