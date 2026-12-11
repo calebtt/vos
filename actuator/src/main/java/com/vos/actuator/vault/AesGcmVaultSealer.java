@@ -31,7 +31,8 @@ public final class AesGcmVaultSealer implements VaultSealer {
         try {
             SecretKey secretKey = key.get();
             if (secretKey == null) {
-                throw new GeneralSecurityException("vault seal failed");
+                throw new GeneralSecurityException(
+                        "vault seal failed", new IllegalStateException("vault key unavailable"));
             }
             Cipher c = Cipher.getInstance(TRANSFORM);
             c.init(Cipher.ENCRYPT_MODE, secretKey);
@@ -64,7 +65,8 @@ public final class AesGcmVaultSealer implements VaultSealer {
         try {
             SecretKey secretKey = key.get();
             if (secretKey == null) {
-                throw new GeneralSecurityException("vault open failed");
+                throw new GeneralSecurityException(
+                        "vault open failed", new IllegalStateException("vault key unavailable"));
             }
             Cipher c = Cipher.getInstance(TRANSFORM);
             c.init(Cipher.DECRYPT_MODE, secretKey,

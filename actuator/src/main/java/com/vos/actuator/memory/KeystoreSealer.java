@@ -18,7 +18,9 @@ import javax.crypto.spec.GCMParameterSpec;
  * tag and {@link #open} throws, so OwnerMemory fails closed. The key never leaves the Keystore and
  * is not a cloud credential (decision 19's "no keys in the actuator" is about vendor API keys).
  *
- * <p>Not exercised by the JVM tests (no Keystore there); they use {@link Sealer#PASSTHROUGH}.
+ * <p>JVM tests exercise {@link #seal} and {@link #open} directly via the package-private
+ * {@link KeyProvider} constructor (Android Keystore itself is not on the JVM classpath; broader
+ * {@link OwnerMemory} JVM tests use {@link Sealer#PASSTHROUGH}).
  */
 public final class KeystoreSealer implements Sealer {
     private static final String STORE = "AndroidKeyStore";

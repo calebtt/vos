@@ -292,6 +292,9 @@ public final class TrustedPath {
 
         DeferQueue.DeferredItem peeked = deferQueue.peek(deferId);
         if (peeked == null) {
+            if (deferQueue.isLoadPending()) {
+                return new Outcome(Status.FAILED, "defer queue temporarily unavailable", null, null);
+            }
             return new Outcome(Status.FAILED, "deferred item not found or expired", null, null);
         }
         if (peeked.replanRequired()) {

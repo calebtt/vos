@@ -18,6 +18,7 @@ import java.security.ProviderException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -53,17 +54,19 @@ public class GcmDeferQueueSealerTest {
         assertFalse(new String(sealed, StandardCharsets.ISO_8859_1).contains("sensitive-body"));
         assertArrayEquals(plain, sealer.unseal(sealed));
 
-        // Different AAD must fail with a generic IOException message.
+        // Different AAD must fail with a generic plain IOException (not SealerUnavailableException).
         GcmDeferQueueSealer wrongAad = new GcmDeferQueueSealer(
                 gcm, "vos.other.v1".getBytes(StandardCharsets.UTF_8));
         IOException aadEx = assertThrows(IOException.class, () -> wrongAad.unseal(sealed));
         assertEquals("defer queue unseal failed", aadEx.getMessage());
+        assertFalse(aadEx instanceof DeferQueue.SealerUnavailableException);
 
-        // Flipped ciphertext byte fails with IOException.
+        // Flipped ciphertext byte fails with plain IOException (auth failure, not unavailable).
         byte[] tampered = sealed.clone();
         tampered[tampered.length - 1] ^= 0x01;
         IOException tamperEx = assertThrows(IOException.class, () -> sealer.unseal(tampered));
         assertEquals("defer queue unseal failed", tamperEx.getMessage());
+        assertFalse(tamperEx instanceof DeferQueue.SealerUnavailableException);
     }
 
     @Test
@@ -83,8 +86,10 @@ public class GcmDeferQueueSealerTest {
             }
         };
         GcmDeferQueueSealer providerSealer = new GcmDeferQueueSealer(providerThrowing, AAD);
-        IOException sealProv = assertThrows(IOException.class, () -> providerSealer.seal(plain));
-        IOException openProv = assertThrows(IOException.class, () -> providerSealer.unseal(dummySealed));
+        IOException sealProv = assertThrows(
+                DeferQueue.SealerUnavailableException.class, () -> providerSealer.seal(plain));
+        IOException openProv = assertThrows(
+                DeferQueue.SealerUnavailableException.class, () -> providerSealer.unseal(dummySealed));
         assertEquals("defer queue seal failed", sealProv.getMessage());
         assertEquals("defer queue unseal failed", openProv.getMessage());
         assertFalse(sealProv.getMessage().contains("strongbox"));
@@ -96,12 +101,20 @@ public class GcmDeferQueueSealerTest {
                     throw new IllegalStateException("cannot load actuator vault keystore key");
                 }),
                 AAD);
-        IOException sealIse = assertThrows(IOException.class, () -> illegalStateSealer.seal(plain));
-        IOException openIse = assertThrows(IOException.class, () -> illegalStateSealer.unseal(dummySealed));
+        IOException sealIse = assertThrows(
+                DeferQueue.SealerUnavailableException.class, () -> illegalStateSealer.seal(plain));
+        IOException openIse = assertThrows(
+                DeferQueue.SealerUnavailableException.class, () -> illegalStateSealer.unseal(dummySealed));
         assertEquals("defer queue seal failed", sealIse.getMessage());
         assertEquals("defer queue unseal failed", openIse.getMessage());
 
-        // 3) Checked GeneralSecurityException from a VaultSealer delegate.
+        // 2b) Null key from AesGcmVaultSealer supplier -> SealerUnavailableException.
+        GcmDeferQueueSealer nullKeySealer = new GcmDeferQueueSealer(
+                new AesGcmVaultSealer(() -> null), AAD);
+        assertThrows(DeferQueue.SealerUnavailableException.class, () -> nullKeySealer.seal(plain));
+        assertThrows(DeferQueue.SealerUnavailableException.class, () -> nullKeySealer.unseal(dummySealed));
+
+        // 3) Checked GeneralSecurityException (auth/format, no RuntimeException cause) -> plain IOException.
         VaultSealer gseThrowing = new VaultSealer() {
             @Override public byte[] seal(byte[] p, byte[] a) throws GeneralSecurityException {
                 throw new GeneralSecurityException("cipher failed");
@@ -113,17 +126,19 @@ public class GcmDeferQueueSealerTest {
         GcmDeferQueueSealer gseSealer = new GcmDeferQueueSealer(gseThrowing, AAD);
         IOException sealGse = assertThrows(IOException.class, () -> gseSealer.seal(plain));
         IOException openGse = assertThrows(IOException.class, () -> gseSealer.unseal(dummySealed));
+        assertFalse(sealGse instanceof DeferQueue.SealerUnavailableException);
+        assertFalse(openGse instanceof DeferQueue.SealerUnavailableException);
         assertEquals("defer queue seal failed", sealGse.getMessage());
         assertEquals("defer queue unseal failed", openGse.getMessage());
 
-        // 4) Null return from delegate fails closed with IOException.
+        // 4) Null return from delegate fails closed with SealerUnavailableException.
         VaultSealer nullReturning = new VaultSealer() {
             @Override public byte[] seal(byte[] p, byte[] a) { return null; }
             @Override public byte[] open(byte[] s, byte[] a) { return null; }
         };
         GcmDeferQueueSealer nullSealer = new GcmDeferQueueSealer(nullReturning, AAD);
-        assertThrows(IOException.class, () -> nullSealer.seal(plain));
-        assertThrows(IOException.class, () -> nullSealer.unseal(dummySealed));
+        assertThrows(DeferQueue.SealerUnavailableException.class, () -> nullSealer.seal(plain));
+        assertThrows(DeferQueue.SealerUnavailableException.class, () -> nullSealer.unseal(dummySealed));
     }
 
     @Test
@@ -172,15 +187,18 @@ public class GcmDeferQueueSealerTest {
                 }),
                 AAD);
 
-        // Startup load must not throw: starts empty and records defer.load_failed (class name only).
+        // Startup load must not throw: marks load pending and records defer.load_failed (class name only).
         DeferQueue queue = new DeferQueue(
                 queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-42", throwingSealer);
+        assertTrue(queue.isLoadPending());
         assertEquals(0, queue.size());
         assertTrue(queue.raiseForOwnerTurn().isEmpty());
+        assertTrue(queue.isLoadPending());
         assertTrue(audits.stream().anyMatch(m ->
-                "defer.load_failed".equals(m.get("event")) && "IOException".equals(m.get("error"))));
+                "defer.load_failed".equals(m.get("event"))
+                        && "SealerUnavailableException".equals(m.get("error"))));
 
-        // Enqueue must fail closed with PERSIST_FAILED, fire defer.persist_failed, and never claim success.
+        // Enqueue must fail closed with PERSIST_FAILED, keep existing bytes untouched, and never claim success.
         audits.clear();
         CanonicalArgs.FrozenAct act = CanonicalArgs.freeze(
                 "comms.reply",
@@ -189,11 +207,273 @@ public class GcmDeferQueueSealerTest {
         DeferQueue.EnqueueResult result = queue.enqueue(act, "absent_presence");
         assertEquals(DeferQueue.EnqueueStatus.PERSIST_FAILED, result.status());
         assertNull(result.item());
+        assertTrue(queue.isLoadPending());
         assertEquals(0, queue.size());
+        assertArrayEquals(existingCiphertext, Files.readAllBytes(queueFile.toPath()));
         assertTrue(audits.stream().anyMatch(m ->
-                "defer.persist_failed".equals(m.get("event")) && "IOException".equals(m.get("error"))));
+                "defer.persist_failed".equals(m.get("event"))
+                        && "SealerUnavailableException".equals(m.get("error"))));
         assertFalse(audits.stream().anyMatch(m -> "defer.enqueued".equals(m.get("event"))));
         assertFalse(audits.toString().contains("never-leak-this-reply"));
         assertFalse(audits.toString().contains("strongbox hardware failure"));
+    }
+
+    @Test
+    public void transientKeystoreFailurePreservesSealedFileAndMergesOriginalItemsOnRecovery()
+            throws Exception {
+        File queueFile = new File(tmp.newFolder("trust-recover"), "defer_queue.enc");
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+
+        // 1) Write a real sealed queue with one deferred item.
+        DeferQueue initial = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-99",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD));
+        CanonicalArgs.FrozenAct originalAct = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Alex").put("body", "original-secret-reply-body"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult firstRes = initial.enqueue(originalAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, firstRes.status());
+        String originalDeferId = firstRes.item().deferId();
+        byte[] originalCiphertext = Files.readAllBytes(queueFile.toPath());
+
+        // 2) Reopen while Keystore throws ProviderException; keep failing through reads and enqueue.
+        audits.clear();
+        AtomicBoolean keyAvailable = new AtomicBoolean(false);
+        GcmDeferQueueSealer flakySealer = new GcmDeferQueueSealer(
+                new AesGcmVaultSealer(() -> {
+                    if (!keyAvailable.get()) {
+                        throw new ProviderException("strongbox transiently busy");
+                    }
+                    return key;
+                }),
+                AAD);
+        DeferQueue reopened = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-99", flakySealer);
+        assertTrue(reopened.isLoadPending());
+        assertEquals(0, reopened.size());
+        assertTrue(reopened.raiseForOwnerTurn().isEmpty());
+        assertNull(reopened.peek(originalDeferId));
+        assertNull(reopened.consume(originalDeferId));
+        assertTrue(reopened.isLoadPending());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event"))
+                        && "SealerUnavailableException".equals(m.get("error"))));
+
+        // Enqueue while unseal is still failing -> PERSIST_FAILED, file bytes unchanged.
+        audits.clear();
+        CanonicalArgs.FrozenAct secondAct = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Pat").put("body", "second-secret-send-body"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult failedEnqueue = reopened.enqueue(secondAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.PERSIST_FAILED, failedEnqueue.status());
+        assertNull(failedEnqueue.item());
+        assertTrue(reopened.isLoadPending());
+        assertArrayEquals(originalCiphertext, Files.readAllBytes(queueFile.toPath()));
+        assertFalse(new File(queueFile.getParentFile(), queueFile.getName() + ".tmp").exists());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.persist_failed".equals(m.get("event"))
+                        && "SealerUnavailableException".equals(m.get("error"))));
+
+        // 3) Keystore recovers and returns the same SecretKey -> enqueue unseals, merges, and persists.
+        audits.clear();
+        keyAvailable.set(true);
+        DeferQueue.EnqueueResult mergedEnqueue = reopened.enqueue(secondAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, mergedEnqueue.status());
+        assertFalse(reopened.isLoadPending());
+        assertEquals(2, reopened.size());
+        List<DeferQueue.DeferredItem> raised = reopened.raiseForOwnerTurn();
+        assertEquals(2, raised.size());
+        assertTrue(raised.stream().anyMatch(i -> originalDeferId.equals(i.deferId())));
+        assertTrue(raised.stream().anyMatch(i -> mergedEnqueue.item().deferId().equals(i.deferId())));
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_recovered".equals(m.get("event")) && Integer.valueOf(1).equals(m.get("count"))));
+        assertFalse(audits.toString().contains("original-secret-reply-body"));
+        assertFalse(audits.toString().contains("second-secret-send-body"));
+        assertFalse(audits.toString().contains("strongbox transiently busy"));
+
+        // 4) Reopen from disk cleanly to verify both items were durably persisted.
+        DeferQueue verified = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-99",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD));
+        assertFalse(verified.isLoadPending());
+        assertEquals(2, verified.size());
+        assertTrue(verified.peek(originalDeferId) != null);
+        assertTrue(verified.peek(mergedEnqueue.item().deferId()) != null);
+    }
+
+    @Test
+    public void transientKeystoreFailureRecoversOnReadAndRespectsBootIdTtlAndMaxEntries()
+            throws Exception {
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+
+        // A) Read-path recovery (raiseForOwnerTurn + TrustedPath.replayDeferred unavailable message).
+        File readFile = new File(tmp.newFolder("trust-read-recover"), "defer_queue.enc");
+        DeferQueue seed = new DeferQueue(
+                readFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-10",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD));
+        CanonicalArgs.FrozenAct act = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Lee").put("body", "reply-body"),
+                false, false, false, false, true);
+        String deferId = seed.enqueue(act, "absent_presence").item().deferId();
+
+        AtomicBoolean available = new AtomicBoolean(false);
+        DeferQueue pendingQueue = new DeferQueue(
+                readFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-10",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> {
+                    if (!available.get()) {
+                        throw new ProviderException("keystore unavailable");
+                    }
+                    return key;
+                }), AAD));
+        OriginGate gate = new OriginGate(audits::add);
+        OwnerPresence presence = new OwnerPresence(clock::get, audits::add);
+        TrustedPath tp = new TrustedPath(
+                gate, presence, pendingQueue, () -> true, audits::add,
+                null, null, null, null, ignored -> com.vos.actuator.FastTools.Status.VERIFIED,
+                TrustedPath.VerifiedEarcon.NOOP);
+        OriginGate.Turn turn = gate.openOwnerTurn(
+                OriginGate.TurnChannel.TYPED, false, 1001, OwnerPresence.SummonSource.PHONE_UNLOCKED, null);
+        TrustedPath.Outcome unavailableReplay = tp.replayDeferred(turn.turnId(), 1001, deferId);
+        assertEquals(TrustedPath.Status.FAILED, unavailableReplay.status());
+        assertEquals("defer queue temporarily unavailable", unavailableReplay.detail());
+        assertTrue(pendingQueue.isLoadPending());
+
+        available.set(true);
+        List<DeferQueue.DeferredItem> recovered = pendingQueue.raiseForOwnerTurn();
+        assertFalse(pendingQueue.isLoadPending());
+        assertEquals(1, recovered.size());
+        assertEquals(deferId, recovered.get(0).deferId());
+
+        // B) Boot-id drop on recovery: pre-reboot item must NOT be merged.
+        AtomicBoolean bootAvailable = new AtomicBoolean(false);
+        audits.clear();
+        DeferQueue afterReboot = new DeferQueue(
+                readFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-11",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> {
+                    if (!bootAvailable.get()) {
+                        throw new ProviderException("keystore busy after boot");
+                    }
+                    return key;
+                }), AAD));
+        assertTrue(afterReboot.isLoadPending());
+        bootAvailable.set(true);
+        CanonicalArgs.FrozenAct postBootAct = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Kim").put("body", "post-boot"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED,
+                afterReboot.enqueue(postBootAct, "absent_presence").status());
+        assertFalse(afterReboot.isLoadPending());
+        assertEquals(1, afterReboot.size());
+        assertNull(afterReboot.peek(deferId));
+        assertTrue(audits.stream().anyMatch(m -> "defer.dropped_on_reboot".equals(m.get("event"))));
+
+        // C) TTL expiry on recovery: expired item is not resurrected.
+        File ttlFile = new File(tmp.newFolder("trust-ttl-recover"), "defer_queue.enc");
+        DeferQueue ttlSeed = new DeferQueue(
+                ttlFile, clock::get, audits::add, DeferQueue.MIN_TTL_MS, "boot-20",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD));
+        String expiringId = ttlSeed.enqueue(act, "absent_presence").item().deferId();
+        AtomicBoolean ttlAvailable = new AtomicBoolean(false);
+        DeferQueue ttlQueue = new DeferQueue(
+                ttlFile, clock::get, audits::add, DeferQueue.MIN_TTL_MS, "boot-20",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> {
+                    if (!ttlAvailable.get()) {
+                        throw new ProviderException("keystore busy");
+                    }
+                    return key;
+                }), AAD));
+        assertTrue(ttlQueue.isLoadPending());
+        clock.addAndGet(DeferQueue.MIN_TTL_MS + 1L);
+        ttlAvailable.set(true);
+        assertTrue(ttlQueue.raiseForOwnerTurn().isEmpty());
+        assertFalse(ttlQueue.isLoadPending());
+        assertNull(ttlQueue.peek(expiringId));
+
+        // D) MAX_ENTRIES enforcement on recovery: full original queue refuses overflow without dropping items.
+        File fullFile = new File(tmp.newFolder("trust-full-recover"), "defer_queue.enc");
+        DeferQueue fullSeed = new DeferQueue(
+                fullFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-30",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD));
+        for (int i = 0; i < DeferQueue.MAX_ENTRIES; i++) {
+            CanonicalArgs.FrozenAct item = CanonicalArgs.freeze(
+                    "comms.send",
+                    new JSONObject().put("recipient", "User-" + i).put("body", "msg-" + i),
+                    false, false, false, false, true);
+            assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, fullSeed.enqueue(item, "absent").status());
+        }
+        AtomicBoolean fullAvailable = new AtomicBoolean(false);
+        DeferQueue fullQueue = new DeferQueue(
+                fullFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-30",
+                new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> {
+                    if (!fullAvailable.get()) {
+                        throw new ProviderException("keystore busy");
+                    }
+                    return key;
+                }), AAD));
+        assertTrue(fullQueue.isLoadPending());
+        fullAvailable.set(true);
+        CanonicalArgs.FrozenAct overflow = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Overflow").put("body", "msg-overflow"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.QUEUE_FULL,
+                fullQueue.enqueue(overflow, "absent").status());
+        assertFalse(fullQueue.isLoadPending());
+        assertEquals(DeferQueue.MAX_ENTRIES, fullQueue.size());
+    }
+
+    @Test
+    public void tamperedFileAuthFailureStillYieldsEmptyQueueBehavior() throws Exception {
+        File queueFile = new File(tmp.newFolder("trust-tamper"), "defer_queue.enc");
+        SecretKey key = freshAesKey();
+        AtomicLong clock = new AtomicLong(1_800_000_000_000L);
+        List<Map<String, Object>> audits = new ArrayList<>();
+        GcmDeferQueueSealer sealer = new GcmDeferQueueSealer(new AesGcmVaultSealer(() -> key), AAD);
+
+        DeferQueue initial = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-50", sealer);
+        CanonicalArgs.FrozenAct originalAct = CanonicalArgs.freeze(
+                "comms.reply",
+                new JSONObject().put("recipient_name", "Sam").put("body", "tampered-original"),
+                false, false, false, false, true);
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED,
+                initial.enqueue(originalAct, "absent_presence").status());
+
+        // Flip a byte in the sealed ciphertext so AES-GCM authentication fails (AEADBadTagException).
+        byte[] bytes = Files.readAllBytes(queueFile.toPath());
+        bytes[bytes.length - 1] ^= 0x01;
+        Files.write(queueFile.toPath(), bytes);
+
+        audits.clear();
+        DeferQueue reopened = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-50", sealer);
+        assertFalse(reopened.isLoadPending());
+        assertEquals(0, reopened.size());
+        assertTrue(reopened.raiseForOwnerTurn().isEmpty());
+        assertTrue(audits.stream().anyMatch(m ->
+                "defer.load_failed".equals(m.get("event")) && "IOException".equals(m.get("error"))));
+
+        // Auth failure is not sticky: a subsequent enqueue succeeds and replaces the tampered file.
+        CanonicalArgs.FrozenAct freshAct = CanonicalArgs.freeze(
+                "comms.send",
+                new JSONObject().put("recipient", "Taylor").put("body", "fresh-after-tamper"),
+                false, false, false, false, true);
+        DeferQueue.EnqueueResult eq = reopened.enqueue(freshAct, "absent_presence");
+        assertEquals(DeferQueue.EnqueueStatus.ENQUEUED, eq.status());
+        assertEquals(1, reopened.size());
+
+        DeferQueue reloaded = new DeferQueue(
+                queueFile, clock::get, audits::add, DeferQueue.DEFAULT_TTL_MS, "boot-50", sealer);
+        assertFalse(reloaded.isLoadPending());
+        assertEquals(1, reloaded.size());
+        assertEquals(eq.item().deferId(), reloaded.raiseForOwnerTurn().get(0).deferId());
     }
 }
