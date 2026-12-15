@@ -50,7 +50,8 @@
     <string name="confirm_catastrophic_subtitle">High-impact action. Confirm only if you requested it.</string>
     <string name="confirm_countdown_seconds">Proceeding in %1$d s…</string>
     <string name="confirm_countdown_completing">Completing…</string>
-    <string name="confirm_catastrophic_instruction">Type \"yes\" below within 30 seconds to confirm, or tap Cancel.</string>
+    <string name="confirm_catastrophic_instruction">Type \"yes\" below within %1$d s to confirm, or tap Cancel.</string>
+    <string name="confirm_catastrophic_instruction_no_seconds">Type \"yes\" below to confirm, or tap Cancel.</string>
     <string name="confirm_type_yes_hint">Type yes to confirm</string>
     <string name="confirm_cancel">Cancel</string>
     <string name="confirm_submit">Confirm</string>

@@ -18,10 +18,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.inputmethod.CompletionInfo;
 import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.HandwritingGesture;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.TextAttribute;
 import android.widget.Button;
 import android.widget.EditText;
@@ -33,7 +36,11 @@ import android.window.OnBackInvokedDispatcher;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.trust.TrustedPath;
 import com.vos.actuator.trust.TypedConfirmationController;
+import com.vos.actuator.trust.TypedYesEditorTracker;
 import com.vos.actuator.trust.TypedYesInputGuard;
+import java.util.concurrent.Executor;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
 
 /**
  * Actuator-owned trusted-path confirmation card ({@code docs/TARGET-PLAN.md} §5.5 step 6b,
@@ -76,6 +83,7 @@ public final class TrustedConfirmActivity extends Activity {
     private TypedYesEditText yesInput;
     private Button submitButton;
     private TypedYesInputGuard typedYesGuard;
+    private TypedYesEditorTracker typedYesTracker;
     private Runnable countdownTicker;
 
     private boolean resumed;
@@ -86,23 +94,49 @@ public final class TrustedConfirmActivity extends Activity {
     private boolean backCallbackRegistered;
     private long lastDisplayedSeconds = -1L;
 
-    /** Builds the real Android {@link TypedConfirmationController.CardLauncher} from app context. */
-    public static TypedConfirmationController.CardLauncher launcher(Context context) {
+    /**
+     * Builds the real Android {@link TypedConfirmationController.CardLauncher} from app context.
+     *
+     * <p>Fails closed fast with {@code "background_start_not_allowed"} when
+     * {@code hasResumedForegroundActivity} is false so background callers do not wait for
+     * {@code show_timeout} after Android silently drops {@code startActivity}.
+     */
+    public static TypedConfirmationController.CardLauncher launcher(
+            Context context, BooleanSupplier hasResumedForegroundActivity) {
         Context appContext = context.getApplicationContext();
-        return sid -> {
-            if (sid == null || sid.isBlank()) {
-                return false;
+        return new TypedConfirmationController.CardLauncher() {
+            @Override
+            public boolean launch(String sid) {
+                return launchDetailed(sid).launched();
             }
-            try {
-                Intent intent = new Intent(appContext, TrustedConfirmActivity.class);
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                        | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
-                intent.putExtra(EXTRA_SESSION_ID, sid);
-                appContext.startActivity(intent);
-                return true;
-            } catch (RuntimeException e) {
-                Log.w(TAG, "confirm card launch failed: " + e.getClass().getSimpleName());
-                return false;
+
+            @Override
+            public TypedConfirmationController.LaunchResult launchDetailed(String sid) {
+                if (sid == null || sid.isBlank()) {
+                    return TypedConfirmationController.LaunchResult.failed("launch_failed");
+                }
+                boolean foreground;
+                try {
+                    foreground = hasResumedForegroundActivity != null
+                            && hasResumedForegroundActivity.getAsBoolean();
+                } catch (RuntimeException e) {
+                    foreground = false;
+                }
+                if (!foreground) {
+                    Log.w(TAG, "confirm card launch refused: background_start_not_allowed");
+                    return TypedConfirmationController.LaunchResult.failed("background_start_not_allowed");
+                }
+                try {
+                    Intent intent = new Intent(appContext, TrustedConfirmActivity.class);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+                    intent.putExtra(EXTRA_SESSION_ID, sid);
+                    appContext.startActivity(intent);
+                    return TypedConfirmationController.LaunchResult.OK;
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "confirm card launch failed: " + e.getClass().getSimpleName());
+                    return TypedConfirmationController.LaunchResult.failed("launch_failed");
+                }
             }
         };
     }
@@ -182,7 +216,13 @@ public final class TrustedConfirmActivity extends Activity {
         statusView.setPadding(0, gap, 0, gap);
         statusView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         if (c.catastrophicRequiresTypedYes()) {
-            statusView.setText(R.string.confirm_catastrophic_instruction);
+            long timeoutMs = controller.sessionTimeoutMs(sessionId);
+            if (timeoutMs > 0L) {
+                long timeoutSeconds = Math.max(1L, (timeoutMs + 999L) / 1_000L);
+                statusView.setText(getString(R.string.confirm_catastrophic_instruction, timeoutSeconds));
+            } else {
+                statusView.setText(R.string.confirm_catastrophic_instruction_no_seconds);
+            }
         } else {
             long initialSeconds = Math.max(1L, (c.guardCountdownMs() + 999L) / 1_000L);
             statusView.setText(getString(R.string.confirm_countdown_seconds, initialSeconds));
@@ -312,11 +352,19 @@ public final class TrustedConfirmActivity extends Activity {
             }
             return true;
         }
-        // Catastrophic mode: if the confirm input does not hold focus, still taint on printable KeyEvents.
-        if (yesInput != null && !yesInput.hasFocus() && typedYesGuard != null) {
-            String printable = printableTextFromKeyEvent(event);
-            if (printable != null) {
-                typedYesGuard.onKeyEventText(printable);
+        // Catastrophic mode: printable KeyEvents (hardware keyboard / adb input text) immediately
+        // cancel the session instead of leaving the card open with injected letters.
+        String printable = printableTextFromKeyEvent(event);
+        if (printable != null) {
+            if (typedYesTracker != null) {
+                typedYesTracker.onKeyEventText(printable);
+                if (typedYesTracker.isCancelledByKeyEvent()) {
+                    cancelByKeyEvent();
+                    return true;
+                }
+            } else {
+                cancelByKeyEvent();
+                return true;
             }
         }
         return super.dispatchKeyEvent(event);
@@ -339,8 +387,9 @@ public final class TrustedConfirmActivity extends Activity {
         }
         if (card.catastrophicRequiresTypedYes()) {
             typedYesGuard = new TypedYesInputGuard(card.announcementSha256(), shownAt);
+            typedYesTracker = new TypedYesEditorTracker(typedYesGuard);
             if (yesInput != null) {
-                yesInput.setGuard(typedYesGuard);
+                yesInput.setTracker(typedYesTracker, this::cancelByKeyEvent);
                 yesInput.setEnabled(true);
                 yesInput.requestFocus();
             }
@@ -406,12 +455,22 @@ public final class TrustedConfirmActivity extends Activity {
         finishIfAlive();
     }
 
+    private void cancelByKeyEvent() {
+        failClosedAndFinish("key_event_cancelled");
+    }
+
     private void submitTypedYes() {
-        if (verdictDelivered || controller == null || sessionId == null || typedYesGuard == null) {
+        if (verdictDelivered || controller == null || sessionId == null || typedYesTracker == null) {
+            return;
+        }
+        if (typedYesTracker.isCancelledByKeyEvent()) {
+            cancelByKeyEvent();
             return;
         }
         verdictDelivered = true;
-        TrustedPath.TypedYesProof proof = typedYesGuard.submit(windowObscured, SystemClock.uptimeMillis());
+        CharSequence fieldText = yesInput == null ? null : yesInput.getText();
+        TrustedPath.TypedYesProof proof =
+                typedYesTracker.submit(fieldText, windowObscured, SystemClock.uptimeMillis());
         controller.submitTypedYes(sessionId, proof);
         finishIfAlive();
     }
@@ -424,8 +483,9 @@ public final class TrustedConfirmActivity extends Activity {
         verdictDelivered = true;
         stopCountdownTicker();
         if (card.catastrophicRequiresTypedYes()) {
-            TrustedPath.TypedYesProof proof = typedYesGuard != null
-                    ? typedYesGuard.submit(true, SystemClock.uptimeMillis())
+            CharSequence fieldText = yesInput == null ? null : yesInput.getText();
+            TrustedPath.TypedYesProof proof = typedYesTracker != null
+                    ? typedYesTracker.submit(fieldText, true, SystemClock.uptimeMillis())
                     : new TrustedPath.TypedYesProof(
                             "",
                             card.announcementSha256(),
@@ -520,11 +580,13 @@ public final class TrustedConfirmActivity extends Activity {
 
     /**
      * Actuator-owned catastrophic confirmation input (§5.5 step 6b). Wraps its
-     * {@link InputConnection} and input hooks into {@link TypedYesInputGuard} so only clean
-     * single-character IME commits can produce an acceptable {@link TrustedPath.TypedYesProof}.
+     * {@link InputConnection} and input hooks into {@link TypedYesEditorTracker} and
+     * {@link TypedYesInputGuard} so only clean single-character IME commits at the end of the text
+     * can produce an acceptable {@link TrustedPath.TypedYesProof}.
      */
     static final class TypedYesEditText extends EditText {
-        private TypedYesInputGuard guard;
+        private TypedYesEditorTracker tracker;
+        private Runnable onKeyEventCancelled;
         private boolean initialized;
 
         TypedYesEditText(Context context) {
@@ -537,8 +599,49 @@ public final class TrustedConfirmActivity extends Activity {
             initialized = true;
         }
 
-        void setGuard(TypedYesInputGuard guard) {
-            this.guard = guard;
+        void setTracker(TypedYesEditorTracker tracker, Runnable onKeyEventCancelled) {
+            this.tracker = tracker;
+            this.onKeyEventCancelled = onKeyEventCancelled;
+        }
+
+        private int currentTextLength() {
+            CharSequence t = getText();
+            return t == null ? 0 : t.length();
+        }
+
+        private boolean handleContextMenuAction(int id) {
+            TypedYesEditorTracker t = tracker;
+            if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                if (t != null) {
+                    t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.PASTE);
+                }
+                return true;
+            }
+            if (id == android.R.id.autofill) {
+                if (t != null) {
+                    t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.AUTOFILL);
+                }
+                return true;
+            }
+            if (id == android.R.id.cut) {
+                if (t != null) {
+                    t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.CUT);
+                }
+                return false;
+            }
+            if (id == android.R.id.undo) {
+                if (t != null) {
+                    t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.UNDO);
+                }
+                return false;
+            }
+            if (id == android.R.id.redo) {
+                if (t != null) {
+                    t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.REDO);
+                }
+                return false;
+            }
+            return false;
         }
 
         @Override
@@ -550,45 +653,49 @@ public final class TrustedConfirmActivity extends Activity {
             return new InputConnectionWrapper(base, false) {
                 @Override
                 public boolean commitText(CharSequence text, int newCursorPosition) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null) {
-                        g.onImeCommitText(text);
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onCommitText(text, getSelectionStart(), getSelectionEnd(), currentTextLength());
                     }
                     return super.commitText(text, newCursorPosition);
                 }
 
                 @Override
                 public boolean commitText(CharSequence text, int newCursorPosition, TextAttribute textAttribute) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null) {
-                        g.onImeCommitText(text);
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onCommitText(text, getSelectionStart(), getSelectionEnd(), currentTextLength());
                     }
                     return super.commitText(text, newCursorPosition, textAttribute);
                 }
 
                 @Override
                 public boolean deleteSurroundingText(int beforeLength, int afterLength) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null && beforeLength == 1 && afterLength == 0) {
-                        g.onImeBackspace();
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onDeleteSurroundingText(
+                                beforeLength, afterLength, false,
+                                getSelectionStart(), getSelectionEnd(), currentTextLength());
                     }
                     return super.deleteSurroundingText(beforeLength, afterLength);
                 }
 
                 @Override
                 public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null && beforeLength == 1 && afterLength == 0) {
-                        g.onImeBackspace();
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onDeleteSurroundingText(
+                                beforeLength, afterLength, true,
+                                getSelectionStart(), getSelectionEnd(), currentTextLength());
                     }
                     return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
                 }
 
                 @Override
                 public boolean setComposingText(CharSequence text, int newCursorPosition) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null && text != null && text.length() > 0) {
-                        g.onPaste(text);
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onSetComposingText(text, getSelectionStart(), getSelectionEnd(), currentTextLength());
                     }
                     return super.setComposingText(text, newCursorPosition);
                 }
@@ -596,44 +703,100 @@ public final class TrustedConfirmActivity extends Activity {
                 @Override
                 public boolean setComposingText(
                         CharSequence text, int newCursorPosition, TextAttribute textAttribute) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null && text != null && text.length() > 0) {
-                        g.onPaste(text);
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onSetComposingText(text, getSelectionStart(), getSelectionEnd(), currentTextLength());
                     }
                     return super.setComposingText(text, newCursorPosition, textAttribute);
                 }
 
                 @Override
+                public boolean setComposingRegion(int start, int end) {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onSetComposingRegion(start, end);
+                    }
+                    return super.setComposingRegion(start, end);
+                }
+
+                @Override
+                public boolean setComposingRegion(int start, int end, TextAttribute textAttribute) {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onSetComposingRegion(start, end);
+                    }
+                    return super.setComposingRegion(start, end, textAttribute);
+                }
+
+                @Override
+                public boolean finishComposingText() {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onFinishComposingText();
+                    }
+                    return super.finishComposingText();
+                }
+
+                @Override
+                public boolean replaceText(
+                        int start, int end, CharSequence text, int newCursorPosition, TextAttribute textAttribute) {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onReplaceText();
+                    }
+                    return super.replaceText(start, end, text, newCursorPosition, textAttribute);
+                }
+
+                @Override
                 public boolean commitCorrection(CorrectionInfo correctionInfo) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null && correctionInfo != null
-                            && correctionInfo.getNewText() != null
-                            && correctionInfo.getNewText().length() > 0) {
-                        g.onPaste(correctionInfo.getNewText());
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onCommitCorrection();
                     }
                     return super.commitCorrection(correctionInfo);
                 }
 
                 @Override
-                public boolean sendKeyEvent(KeyEvent event) {
-                    TypedYesInputGuard g = guard;
-                    if (g != null && event != null
-                            && event.getAction() == KeyEvent.ACTION_DOWN
-                            && event.getKeyCode() == KeyEvent.KEYCODE_DEL) {
-                        g.onImeBackspace();
+                public boolean commitCompletion(CompletionInfo text) {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onCommitCompletion();
                     }
-                    return super.sendKeyEvent(event);
+                    return super.commitCompletion(text);
+                }
+
+                @Override
+                public boolean commitContent(InputContentInfo inputContentInfo, int flags, Bundle opts) {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onCommitContent();
+                    }
+                    return super.commitContent(inputContentInfo, flags, opts);
+                }
+
+                @Override
+                public void performHandwritingGesture(
+                        HandwritingGesture gesture, Executor executor, IntConsumer consumer) {
+                    TypedYesEditorTracker t = tracker;
+                    if (t != null) {
+                        t.onHandwritingGesture();
+                    }
+                    super.performHandwritingGesture(gesture, executor, consumer);
+                }
+
+                @Override
+                public boolean performContextMenuAction(int id) {
+                    if (handleContextMenuAction(id)) {
+                        return true;
+                    }
+                    return super.performContextMenuAction(id);
                 }
             };
         }
 
         @Override
         public boolean onTextContextMenuItem(int id) {
-            if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
-                TypedYesInputGuard g = guard;
-                if (g != null) {
-                    g.onPaste("paste");
-                }
+            if (handleContextMenuAction(id)) {
                 return true;
             }
             return super.onTextContextMenuItem(id);
@@ -641,11 +804,34 @@ public final class TrustedConfirmActivity extends Activity {
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent event) {
-            TypedYesInputGuard g = guard;
-            if (g != null) {
+            TypedYesEditorTracker t = tracker;
+            if (t != null && event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
                 String printable = printableTextFromKeyEvent(event);
                 if (printable != null) {
-                    g.onKeyEventText(printable);
+                    t.onKeyEventText(printable);
+                    if (t.isCancelledByKeyEvent()) {
+                        Runnable cancel = onKeyEventCancelled;
+                        if (cancel != null) {
+                            cancel.run();
+                        }
+                        return true;
+                    }
+                } else if (event.getKeyCode() == KeyEvent.KEYCODE_DEL) {
+                    t.onKeyDelete(!event.hasNoModifiers(), getSelectionStart(), getSelectionEnd(), currentTextLength());
+                } else if (event.getKeyCode() == KeyEvent.KEYCODE_FORWARD_DEL) {
+                    t.onKeyForwardDelete();
+                } else if (event.isCtrlPressed() || event.isMetaPressed()) {
+                    int code = event.getKeyCode();
+                    if (code == KeyEvent.KEYCODE_V) {
+                        t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.PASTE);
+                        return true;
+                    } else if (code == KeyEvent.KEYCODE_X) {
+                        t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.CUT);
+                    } else if (code == KeyEvent.KEYCODE_Z) {
+                        t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.UNDO);
+                    } else if (code == KeyEvent.KEYCODE_Y) {
+                        t.onContextMenuAction(TypedYesEditorTracker.EditorMenuAction.REDO);
+                    }
                 }
             }
             return super.dispatchKeyEvent(event);
@@ -657,9 +843,9 @@ public final class TrustedConfirmActivity extends Activity {
                 CharSequence text = arguments == null
                         ? ""
                         : arguments.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
-                TypedYesInputGuard g = guard;
-                if (g != null) {
-                    g.onActionSetText(text == null ? "" : text);
+                TypedYesEditorTracker t = tracker;
+                if (t != null) {
+                    t.onActionSetText(text == null ? "" : text);
                 }
                 return false;
             }
@@ -669,9 +855,9 @@ public final class TrustedConfirmActivity extends Activity {
         @Override
         public void setText(CharSequence text, BufferType type) {
             if (initialized) {
-                TypedYesInputGuard g = guard;
-                if (g != null) {
-                    g.onActionSetText(text == null ? "" : text);
+                TypedYesEditorTracker t = tracker;
+                if (t != null) {
+                    t.onActionSetText(text == null ? "" : text);
                 }
             }
             super.setText(text, type);

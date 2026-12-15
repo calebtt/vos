@@ -31,6 +31,13 @@ import java.util.function.LongSupplier;
  *   <li><b>Redacted audit:</b> audit records carry event name, session ID, mode, outcome/reason,
  *       and {@code announcement_sha256} only — never announcement text, typed text, or args.</li>
  * </ul>
+ *
+ * <p><b>Foreground launch limitation:</b> On Android, {@code TrustedConfirmActivity} currently
+ * shows only when an actuator activity (for example {@code ChatActivity} typed chat) is already
+ * resumed in the foreground. Typed/Quiet confirmations started while another app is in front fail
+ * closed fast ({@code launch_failed} / {@code background_start_not_allowed}) until a sanctioned
+ * background launch path is chosen; {@code showTimeoutMs} remains as a backstop if Android still
+ * suppresses a foreground launch.
  */
 public final class TypedConfirmationController implements TrustedPath.TypedConfirmationUi {
     /** Default bounded wait for the launched card Activity to become visible and focused. */
@@ -38,6 +45,15 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
 
     private static final int SESSION_ID_BYTES = 16;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+
+    /** Result of a card launch attempt, carrying an optional sanitized failure reason for audit. */
+    public record LaunchResult(boolean launched, String failureReason) {
+        public static final LaunchResult OK = new LaunchResult(true, null);
+
+        public static LaunchResult failed(String reason) {
+            return new LaunchResult(false, reason);
+        }
+    }
 
     /** Launches the actuator confirmation card UI carrying only the opaque {@code sessionId}. */
     @FunctionalInterface
@@ -48,6 +64,14 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
          * @return {@code true} if launch succeeded; {@code false} (or throwing) fails closed.
          */
         boolean launch(String sessionId);
+
+        /**
+         * Detailed variant allowing the launcher to report a specific failure reason (for example
+         * {@code "background_start_not_allowed"}) while remaining a functional interface.
+         */
+        default LaunchResult launchDetailed(String sessionId) {
+            return launch(sessionId) ? LaunchResult.OK : LaunchResult.failed("launch_failed");
+        }
     }
 
     private enum Mode {
@@ -66,6 +90,7 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
         final TrustedPath.ConfirmationCard card;
         final Mode mode;
         final long launchedAtMs;
+        final long timeoutMs;
 
         boolean shown;
         long shownAtMs = -1L;
@@ -73,13 +98,20 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
         TrustedPath.TypedGuardOutcome countdownOutcome;
         TrustedPath.TypedYesProof typedYesProof;
         String outcomeReason;
+        String launchFailureReason;
         Runnable dismissCallback;
 
-        Session(String sessionId, TrustedPath.ConfirmationCard card, Mode mode, long launchedAtMs) {
+        Session(
+                String sessionId,
+                TrustedPath.ConfirmationCard card,
+                Mode mode,
+                long launchedAtMs,
+                long timeoutMs) {
             this.sessionId = sessionId;
             this.card = card;
             this.mode = mode;
             this.launchedAtMs = launchedAtMs;
+            this.timeoutMs = timeoutMs;
         }
 
         boolean finishCountdown(TrustedPath.TypedGuardOutcome outcome, String reason) {
@@ -149,8 +181,12 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
             auditRefused(Mode.COUNTDOWN, "invalid_card", sha);
             return TrustedPath.TypedGuardOutcome.OBSCURED_OR_ERROR;
         }
+        if (card.catastrophicRequiresTypedYes()) {
+            auditRefused(Mode.COUNTDOWN, "catastrophic_requires_typed_yes", sha);
+            return TrustedPath.TypedGuardOutcome.OBSCURED_OR_ERROR;
+        }
 
-        Session session = openSession(card, Mode.COUNTDOWN);
+        Session session = openSession(card, Mode.COUNTDOWN, card.guardCountdownMs());
         if (session == null) {
             auditRefused(Mode.COUNTDOWN, "card_already_open", sha);
             return TrustedPath.TypedGuardOutcome.OBSCURED_OR_ERROR;
@@ -198,7 +234,7 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
             return null;
         }
 
-        Session session = openSession(card, Mode.TYPED_YES);
+        Session session = openSession(card, Mode.TYPED_YES, timeoutMs);
         if (session == null) {
             auditRefused(Mode.TYPED_YES, "card_already_open", sha);
             return null;
@@ -324,6 +360,20 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
         }
     }
 
+    /** Returns the confirmation timeout in ms for the active {@code sessionId}, or {@code -1L}. */
+    public long sessionTimeoutMs(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return -1L;
+        }
+        synchronized (lock) {
+            Session s = activeSession;
+            if (s == null || s.done || !s.sessionId.equals(sessionId)) {
+                return -1L;
+            }
+            return s.timeoutMs;
+        }
+    }
+
     /** Reports that the owner tapped the Cancel button on the card. First verdict wins. */
     public boolean onCancelTap(String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
@@ -422,7 +472,7 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
             } else if (proof == null) {
                 changed = s.finishTypedYes(null, "null_proof");
             } else {
-                changed = s.finishTypedYes(proof, "proof_submitted");
+                changed = s.finishTypedYes(proof, classifyTypedYesProofReason(proof));
             }
             if (changed) {
                 lock.notifyAll();
@@ -445,7 +495,7 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
         }
     }
 
-    private Session openSession(TrustedPath.ConfirmationCard card, Mode mode) {
+    private Session openSession(TrustedPath.ConfirmationCard card, Mode mode, long timeoutMs) {
         synchronized (lock) {
             if (activeSession != null) {
                 return null;
@@ -456,26 +506,32 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
             } catch (RuntimeException e) {
                 return null;
             }
-            Session s = new Session(mintSessionId(), card, mode, launchedAt);
+            Session s = new Session(mintSessionId(), card, mode, launchedAt, timeoutMs);
             activeSession = s;
             return s;
         }
     }
 
     private boolean invokeLauncher(Session session) {
-        boolean ok;
+        LaunchResult result;
         try {
-            ok = launcher.launch(session.sessionId);
+            result = launcher.launchDetailed(session.sessionId);
         } catch (RuntimeException e) {
             synchronized (lock) {
+                session.launchFailureReason = "launch_exception";
                 failClosedLocked(session, "launch_exception");
             }
+            auditLaunchFailed(session, "launch_exception");
             return false;
         }
-        if (!ok) {
+        if (result == null || !result.launched()) {
+            String detail = sanitizeReason(
+                    result == null || result.failureReason() == null ? "launch_failed" : result.failureReason());
             synchronized (lock) {
+                session.launchFailureReason = detail;
                 failClosedLocked(session, "launch_failed");
             }
+            auditLaunchFailed(session, detail);
             return false;
         }
         return true;
@@ -610,6 +666,16 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
         emitAudit(line);
     }
 
+    private void auditLaunchFailed(Session session, String reason) {
+        Map<String, Object> line = new LinkedHashMap<>();
+        line.put("event", "typed_confirm.launch_failed");
+        line.put("session_id", session.sessionId);
+        line.put("mode", session.mode.wire);
+        line.put("reason", sanitizeReason(reason));
+        line.put("announcement_sha256", session.card.announcementSha256());
+        emitAudit(line);
+    }
+
     private void auditCompleted(Session session) {
         Map<String, Object> line = new LinkedHashMap<>();
         line.put("event", "typed_confirm.completed");
@@ -622,12 +688,43 @@ public final class TypedConfirmationController implements TrustedPath.TypedConfi
                     : session.countdownOutcome;
             outcome = o.name();
         } else {
-            outcome = session.typedYesProof != null ? "PROOF_SUBMITTED" : "CANCELLED_OR_TIMEOUT";
+            outcome = classifyTypedYesProofOutcome(session.typedYesProof);
         }
         line.put("outcome", outcome);
         line.put("reason", session.outcomeReason == null ? "unknown" : session.outcomeReason);
+        if (session.launchFailureReason != null && !"launch_failed".equals(session.launchFailureReason)) {
+            line.put("launch_reason", session.launchFailureReason);
+        }
         line.put("announcement_sha256", session.card.announcementSha256());
         emitAudit(line);
+    }
+
+    private static String classifyTypedYesProofOutcome(TrustedPath.TypedYesProof proof) {
+        if (proof == null) {
+            return "CANCELLED_OR_TIMEOUT";
+        }
+        if (proof.windowObscured()) {
+            return "PROOF_SUBMITTED_OBSCURED";
+        }
+        if (proof.inputSource() != TrustedPath.TypedInputSource.IME_SINGLE_CHAR_COMMITS
+                || proof.singleCharCommitCount() <= 0) {
+            return "PROOF_SUBMITTED_TAINTED";
+        }
+        return "PROOF_SUBMITTED";
+    }
+
+    private static String classifyTypedYesProofReason(TrustedPath.TypedYesProof proof) {
+        if (proof == null) {
+            return "null_proof";
+        }
+        if (proof.windowObscured()) {
+            return "proof_submitted_obscured";
+        }
+        if (proof.inputSource() != TrustedPath.TypedInputSource.IME_SINGLE_CHAR_COMMITS
+                || proof.singleCharCommitCount() <= 0) {
+            return "proof_submitted_tainted";
+        }
+        return "proof_submitted";
     }
 
     private void emitAudit(Map<String, Object> line) {

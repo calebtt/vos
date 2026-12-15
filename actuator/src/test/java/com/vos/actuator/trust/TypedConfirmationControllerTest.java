@@ -543,6 +543,153 @@ public class TypedConfirmationControllerTest {
         assertEquals(2, dispatches.get());
     }
 
+    @Test
+    public void runGuardCountdownRefusesCatastrophicCardAndAuditsRefusal() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        List<Map<String, Object>> audits = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger launchCount = new AtomicInteger();
+
+        TypedConfirmationController controller = new TypedConfirmationController(
+                sid -> {
+                    launchCount.incrementAndGet();
+                    return true;
+                },
+                clock::get,
+                () -> false,
+                audits::add);
+
+        assertEquals(TrustedPath.TypedGuardOutcome.OBSCURED_OR_ERROR,
+                controller.runGuardCountdown(catastrophicCard()));
+        assertEquals("launcher must not be invoked for catastrophic card on countdown path",
+                0, launchCount.get());
+        assertFalse(controller.hasActiveSession());
+        assertTrue(audits.stream().anyMatch(m ->
+                "typed_confirm.refused".equals(m.get("event"))
+                        && "countdown".equals(m.get("mode"))
+                        && "catastrophic_requires_typed_yes".equals(m.get("outcome"))
+                        && SAMPLE_SHA.equals(m.get("announcement_sha256"))));
+    }
+
+    @Test
+    public void auditCompletedDistinguishesCleanObscuredAndTaintedProofsWithoutText() throws Exception {
+        AtomicLong clock = new AtomicLong(40_000L);
+        List<Map<String, Object>> audits = Collections.synchronizedList(new ArrayList<>());
+        BlockingQueue<String> launched = new LinkedBlockingQueue<>();
+
+        TypedConfirmationController controller = new TypedConfirmationController(
+                sid -> {
+                    launched.add(sid);
+                    return true;
+                },
+                clock::get,
+                () -> false,
+                audits::add,
+                3_000L);
+
+        TrustedPath.ConfirmationCard card = catastrophicCard();
+
+        // 1) Clean IME proof -> PROOF_SUBMITTED / proof_submitted.
+        Future<TrustedPath.TypedYesProof> cleanF =
+                executor.submit(() -> controller.awaitTypedYes(card, 12_000L));
+        String sidClean = launched.poll(2, TimeUnit.SECONDS);
+        assertNotNull(sidClean);
+        assertEquals(12_000L, controller.sessionTimeoutMs(sidClean));
+        assertTrue(controller.onCardShown(sidClean));
+        TypedYesInputGuard cleanGuard = new TypedYesInputGuard(
+                card.announcementSha256(), controller.sessionShownAtMs(sidClean));
+        cleanGuard.onImeCommitText("y");
+        cleanGuard.onImeCommitText("e");
+        cleanGuard.onImeCommitText("s");
+        assertTrue(controller.submitTypedYes(sidClean, cleanGuard.submit(false, clock.get() + 500L)));
+        assertNotNull(cleanF.get(2, TimeUnit.SECONDS));
+        assertEquals(-1L, controller.sessionTimeoutMs(sidClean));
+
+        // 2) Obscured proof -> PROOF_SUBMITTED_OBSCURED / proof_submitted_obscured (never PROOF_SUBMITTED).
+        Future<TrustedPath.TypedYesProof> obsF =
+                executor.submit(() -> controller.awaitTypedYes(card, TrustedPath.CATASTROPHIC_TIMEOUT_MS));
+        String sidObs = launched.poll(2, TimeUnit.SECONDS);
+        assertNotNull(sidObs);
+        assertTrue(controller.onCardShown(sidObs));
+        TypedYesInputGuard obsGuard = new TypedYesInputGuard(
+                card.announcementSha256(), controller.sessionShownAtMs(sidObs));
+        obsGuard.onImeCommitText("y");
+        obsGuard.onImeCommitText("e");
+        obsGuard.onImeCommitText("s");
+        assertTrue(controller.submitTypedYes(sidObs, obsGuard.submit(true, clock.get() + 500L)));
+        assertNotNull(obsF.get(2, TimeUnit.SECONDS));
+
+        // 3) Tainted proof (paste) -> PROOF_SUBMITTED_TAINTED / proof_submitted_tainted (never PROOF_SUBMITTED).
+        Future<TrustedPath.TypedYesProof> taintF =
+                executor.submit(() -> controller.awaitTypedYes(card, TrustedPath.CATASTROPHIC_TIMEOUT_MS));
+        String sidTaint = launched.poll(2, TimeUnit.SECONDS);
+        assertNotNull(sidTaint);
+        assertTrue(controller.onCardShown(sidTaint));
+        TypedYesInputGuard taintGuard = new TypedYesInputGuard(
+                card.announcementSha256(), controller.sessionShownAtMs(sidTaint));
+        taintGuard.onPaste("SECRET_TYPED_PAYLOAD");
+        assertTrue(controller.submitTypedYes(sidTaint, taintGuard.submit(false, clock.get() + 500L)));
+        assertNotNull(taintF.get(2, TimeUnit.SECONDS));
+
+        assertTrue(audits.stream().anyMatch(m ->
+                "typed_confirm.completed".equals(m.get("event"))
+                        && sidClean.equals(m.get("session_id"))
+                        && "PROOF_SUBMITTED".equals(m.get("outcome"))
+                        && "proof_submitted".equals(m.get("reason"))));
+        assertTrue(audits.stream().anyMatch(m ->
+                "typed_confirm.completed".equals(m.get("event"))
+                        && sidObs.equals(m.get("session_id"))
+                        && "PROOF_SUBMITTED_OBSCURED".equals(m.get("outcome"))
+                        && "proof_submitted_obscured".equals(m.get("reason"))));
+        assertTrue(audits.stream().anyMatch(m ->
+                "typed_confirm.completed".equals(m.get("event"))
+                        && sidTaint.equals(m.get("session_id"))
+                        && "PROOF_SUBMITTED_TAINTED".equals(m.get("outcome"))
+                        && "proof_submitted_tainted".equals(m.get("reason"))));
+
+        for (Map<String, Object> line : audits) {
+            assertFalse("typed payload leaked in audit", line.toString().contains("SECRET_TYPED_PAYLOAD"));
+        }
+    }
+
+    @Test
+    public void backgroundLaunchRefusalFailsFastAndAuditsBackgroundReason() {
+        AtomicLong clock = new AtomicLong(1_000L);
+        List<Map<String, Object>> audits = Collections.synchronizedList(new ArrayList<>());
+
+        TypedConfirmationController.CardLauncher bgBlockedLauncher = new TypedConfirmationController.CardLauncher() {
+            @Override
+            public boolean launch(String sessionId) {
+                return launchDetailed(sessionId).launched();
+            }
+
+            @Override
+            public TypedConfirmationController.LaunchResult launchDetailed(String sessionId) {
+                return TypedConfirmationController.LaunchResult.failed("background_start_not_allowed");
+            }
+        };
+
+        TypedConfirmationController controller = new TypedConfirmationController(
+                bgBlockedLauncher,
+                clock::get,
+                () -> false,
+                audits::add,
+                5_000L);
+
+        // Must fail fast without advancing clock to showTimeoutMs.
+        assertEquals(TrustedPath.TypedGuardOutcome.OBSCURED_OR_ERROR,
+                controller.runGuardCountdown(countdownCard(5_000L)));
+        assertNull(controller.awaitTypedYes(catastrophicCard(), TrustedPath.CATASTROPHIC_TIMEOUT_MS));
+        assertFalse(controller.hasActiveSession());
+
+        assertEquals(2, audits.stream().filter(m ->
+                "typed_confirm.launch_failed".equals(m.get("event"))
+                        && "background_start_not_allowed".equals(m.get("reason"))).count());
+        assertEquals(2, audits.stream().filter(m ->
+                "typed_confirm.completed".equals(m.get("event"))
+                        && "launch_failed".equals(m.get("reason"))
+                        && "background_start_not_allowed".equals(m.get("launch_reason"))).count());
+    }
+
     private static TrustedPath.ConfirmationCard countdownCard(long countdownMs) {
         return new TrustedPath.ConfirmationCard(
                 "VOS confirm — Sending to Alex: \"On my way\"",
