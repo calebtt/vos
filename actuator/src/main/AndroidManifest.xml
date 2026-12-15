@@ -137,6 +137,15 @@
             android:label="@string/vault_label"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Actuator-owned typed confirmation card (FLAG_SECURE, non-exported, §5.5 step 6b, #71). -->
+        <activity
+            android:name=".TrustedConfirmActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="@string/confirm_label"
+            android:taskAffinity="com.vos.actuator.confirm"
+            android:windowSoftInputMode="adjustResize" />
+
         <receiver
             android:name=".ChatNotification$Reply"
             android:exported="false" />
