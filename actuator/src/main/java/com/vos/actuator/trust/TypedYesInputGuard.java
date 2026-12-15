@@ -11,6 +11,10 @@ import java.util.Objects;
  * commit character-by-character) and forwards every input hook here:
  * <ul>
  *   <li>Single-character {@code InputConnection.commitText} advances the clean IME buffer.</li>
+ *   <li>Composing updates ({@code setComposingText}) do not advance the clean buffer; keyboards
+ *       that ignore {@code TYPE_TEXT_FLAG_NO_SUGGESTIONS} / {@code TYPE_TEXT_VARIATION_VISIBLE_PASSWORD}
+ *       and compose then commit a whole word (e.g. {@code commitText("yes", 1)} or
+ *       {@code finishComposingText()}) cannot confirm and fail closed as intended by §5.5 step 6b.</li>
  *   <li>Multi-character commits (clipboard paste, glide/word suggestion, bulk injection),
  *       {@code KeyEvent}s (including {@code adb shell input text}), {@code ACTION_SET_TEXT},
  *       accessibility writes, gestures/F7 {@code vos-inject}, direct replies, bubbles, and
@@ -26,6 +30,7 @@ public final class TypedYesInputGuard {
     private final StringBuilder buffer = new StringBuilder();
     private int singleCharCommitCount = 0;
     private TrustedPath.TypedInputSource taintSource = null;
+    private boolean cancelledByKeyEvent = false;
 
     public TypedYesInputGuard(String boundAnnouncementSha256, long cardShownUptimeMs) {
         if (boundAnnouncementSha256 == null || boundAnnouncementSha256.isBlank()) {
@@ -51,10 +56,11 @@ public final class TypedYesInputGuard {
         }
     }
 
-    /** Records a single-character IME backspace ({@code deleteSurroundingText(1, 0)}). */
+    /** Records a single-code-point IME backspace at the end of the text. */
     public synchronized void onImeBackspace() {
         if (buffer.length() > 0) {
-            buffer.deleteCharAt(buffer.length() - 1);
+            int lastCp = Character.codePointBefore(buffer, buffer.length());
+            buffer.delete(buffer.length() - Character.charCount(lastCp), buffer.length());
             if (singleCharCommitCount > 0) {
                 singleCharCommitCount--;
             }
@@ -63,12 +69,23 @@ public final class TypedYesInputGuard {
 
     /** Records a raw {@code KeyEvent} (how {@code adb shell input text} and hardware injection arrive). */
     public synchronized void onKeyEventText(CharSequence text) {
+        cancelledByKeyEvent = true;
         markTainted(TrustedPath.TypedInputSource.ADB_KEY_EVENT, text);
     }
 
     /** True once a printable {@code KeyEvent} has arrived (caller should cancel the confirm card immediately). */
     public synchronized boolean isCancelledByKeyEvent() {
-        return taintSource == TrustedPath.TypedInputSource.ADB_KEY_EVENT;
+        return cancelledByKeyEvent || taintSource == TrustedPath.TypedInputSource.ADB_KEY_EVENT;
+    }
+
+    /** Returns the current buffered text tracked by this guard. */
+    public synchronized String bufferedText() {
+        return buffer.toString();
+    }
+
+    /** True once any disallowed source or edit has tainted this guard session. */
+    public synchronized boolean isTainted() {
+        return taintSource != null;
     }
 
     /** Records clipboard paste ({@code onTextContextMenuItem(android.R.id.paste)}). */
@@ -95,6 +112,7 @@ public final class TypedYesInputGuard {
         buffer.setLength(0);
         singleCharCommitCount = 0;
         taintSource = null;
+        cancelledByKeyEvent = false;
     }
 
     /**

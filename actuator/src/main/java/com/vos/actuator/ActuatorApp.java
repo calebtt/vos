@@ -1,8 +1,10 @@
 package com.vos.actuator;
 
+import android.app.Activity;
 import android.app.Application;
 import android.app.KeyguardManager;
 import android.content.Intent;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -33,6 +35,7 @@ import com.vos.actuator.trust.DeferQueue;
 import com.vos.actuator.trust.GcmDeferQueueSealer;
 import com.vos.actuator.trust.OwnerPresence;
 import com.vos.actuator.trust.TrustedPath;
+import com.vos.actuator.trust.TypedConfirmationController;
 import com.vos.actuator.ui.AppMemory;
 import com.vos.actuator.ui.ScreenSettler;
 import com.vos.actuator.ui.UiAgentBridge;
@@ -66,10 +69,50 @@ public final class ActuatorApp extends Application {
     private ModeController modeController;
     private OwnerPresence ownerPresence;
     private final Indicator indicator = new Indicator(new IndicatorView());
+    private final java.util.Set<Activity> resumedActivities =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 
     @Override
     public void onCreate() {
         super.onCreate();
+        registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
+            @Override
+            public void onActivityCreated(Activity activity, Bundle savedInstanceState) { }
+
+            @Override
+            public void onActivityStarted(Activity activity) { }
+
+            @Override
+            public void onActivityResumed(Activity activity) {
+                synchronized (resumedActivities) {
+                    resumedActivities.add(activity);
+                }
+            }
+
+            @Override
+            public void onActivityPaused(Activity activity) {
+                synchronized (resumedActivities) {
+                    resumedActivities.remove(activity);
+                }
+            }
+
+            @Override
+            public void onActivityStopped(Activity activity) {
+                synchronized (resumedActivities) {
+                    resumedActivities.remove(activity);
+                }
+            }
+
+            @Override
+            public void onActivitySaveInstanceState(Activity activity, Bundle outState) { }
+
+            @Override
+            public void onActivityDestroyed(Activity activity) {
+                synchronized (resumedActivities) {
+                    resumedActivities.remove(activity);
+                }
+            }
+        });
         audit = new JsonlAudit(this);
         sessionGuard = new BinderGuard("ActuatorService", Ipc.SESSION_PACKAGE,
                 AndroidGuardPlatform.ownCertSha256(this), GrantTable.of(Ipc.SESSION_PACKAGE, Grant.SESSION_CORE),
@@ -313,6 +356,7 @@ public final class ActuatorApp extends Application {
     private OwnerMemory ownerMemory;
     private NotificationReader notificationReader;
     private NotificationReplier notificationReplier;
+    private volatile TypedConfirmationController typedConfirmationController;
     private volatile ActuatorTrustCoordinator trustCoordinator;
     private FailedTextResendManager failedTextResendManager;
     private TimerScheduler timerScheduler;
@@ -498,13 +542,50 @@ public final class ActuatorApp extends Application {
     }
 
     /**
+     * True iff at least one actuator {@link Activity} (for example {@link ChatActivity}) is
+     * currently resumed in the foreground. Used by {@link TrustedConfirmActivity#launcher} to fail
+     * closed fast when Android's background activity launch restrictions would otherwise silently
+     * drop {@code startActivity} (preferring an explicit resumed-activity set over
+     * {@code ActivityManager.getMyMemoryState}, which system-bound services such as
+     * {@link HandsService} or {@link VosAssistService} can elevate even with no visible activity).
+     */
+    boolean hasResumedActivity() {
+        synchronized (resumedActivities) {
+            return !resumedActivities.isEmpty();
+        }
+    }
+
+    /**
+     * Actuator-owned typed confirmation card controller (§5.5 step 6b, #71).
+     *
+     * <p>The confirmation card currently shows only when an actuator activity (for example
+     * {@link ChatActivity} typed chat) is in the foreground. Typed/Quiet confirmations started
+     * while another app is in front fail closed immediately ({@code background_start_not_allowed} /
+     * {@code launch_failed}) until a sanctioned background launch path is chosen.
+     */
+    public synchronized TypedConfirmationController typedConfirmationController() {
+        if (typedConfirmationController == null) {
+            typedConfirmationController = new TypedConfirmationController(
+                    TrustedConfirmActivity.launcher(this, this::hasResumedActivity),
+                    SystemClock::uptimeMillis,
+                    () -> Looper.getMainLooper().isCurrentThread(),
+                    line -> audit.record(line));
+        }
+        return typedConfirmationController;
+    }
+
+    /**
      * Single actuator-wide coordinator unifying {@code OriginGate}, Keystore-sealed
      * {@code DeferQueue}, and {@code TrustedPath} across {@code M2ToolBridge},
      * {@code FailedTextResendManager}, {@code TurnService}, {@code TypedChat}, and
      * {@code ModeController} (ADR-0005).
      *
-     * <p>Spoken house-voice TTS/VAD and typed confirmation UI adapters remain {@code null} (fail
-     * closed) until the Android hardware UI/audio adapters land on Phone B.
+     * <p>Typed confirmation UI is bound to {@link TypedConfirmationController} and
+     * {@link TrustedConfirmActivity} (§5.5 step 6b, #71). The card currently shows only when an
+     * actuator activity (such as {@link ChatActivity}) is in the foreground; typed/Quiet
+     * confirmations started while another app is in front fail closed until a sanctioned launch
+     * path is chosen. Spoken house-voice TTS/VAD and offline spoken-"yes" adapters remain
+     * {@code null} (fail closed) until the Android audio adapters land.
      */
     public synchronized ActuatorTrustCoordinator trustCoordinator() {
         if (trustCoordinator == null) {
@@ -534,7 +615,7 @@ public final class ActuatorApp extends Application {
                     null,
                     null,
                     null,
-                    null,
+                    typedConfirmationController(),
                     TrustedPath.VerifiedEarcon.NOOP);
             tc.attachNotificationReplier(notificationReplier());
             trustCoordinator = tc;

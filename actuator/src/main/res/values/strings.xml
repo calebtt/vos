@@ -44,4 +44,15 @@
     <string name="vault_saved_header">Saved Handles (values hidden)</string>
     <string name="vault_empty">No vault entries yet.</string>
     <string name="vault_delete">Delete</string>
+    <string name="confirm_label">VOS Confirmation</string>
+    <string name="confirm_header">VOS Actuator Confirmation</string>
+    <string name="confirm_countdown_subtitle">Tap Cancel or press any key to stop this action.</string>
+    <string name="confirm_catastrophic_subtitle">High-impact action. Confirm only if you requested it.</string>
+    <string name="confirm_countdown_seconds">Proceeding in %1$d s…</string>
+    <string name="confirm_countdown_completing">Completing…</string>
+    <string name="confirm_catastrophic_instruction">Type \"yes\" below within %1$d s to confirm, or tap Cancel.</string>
+    <string name="confirm_catastrophic_instruction_no_seconds">Type \"yes\" below to confirm, or tap Cancel.</string>
+    <string name="confirm_type_yes_hint">Type yes to confirm</string>
+    <string name="confirm_cancel">Cancel</string>
+    <string name="confirm_submit">Confirm</string>
 </resources>
